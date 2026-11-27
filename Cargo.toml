@@ -23,4 +23,4 @@ tempfile = "3.27.0"
 filetime = "0.2.29"
 
 [dev-dependencies]
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit"] }
