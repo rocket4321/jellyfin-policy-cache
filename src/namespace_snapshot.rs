@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::{
@@ -22,7 +22,7 @@ const MAX_SCAN_ISSUES: usize = 100;
 struct ScanLog {
     target: String,
     scan_type: Option<&'static str>,
-    started: DateTime<Utc>,
+    started: Timestamp,
     issues: Vec<String>,
     omitted_issues: usize,
     skipped: usize,
@@ -34,7 +34,7 @@ impl ScanLog {
         Self {
             target,
             scan_type: None,
-            started: Utc::now(),
+            started: Timestamp::now(),
             issues: Vec::new(),
             omitted_issues: 0,
             skipped: 0,
@@ -88,7 +88,7 @@ impl ScanLog {
             let n = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = dir.join(format!(
                 "{safe}.namespace-scan-{}-{}-{n}.log",
-                Utc::now().format("%Y%m%dT%H%M%S%.fZ"),
+                Timestamp::now().strftime("%Y%m%dT%H%M%S%.fZ"),
                 std::process::id()
             ));
 
@@ -104,8 +104,8 @@ impl ScanLog {
         if let Some(scan_type) = self.scan_type {
             writeln!(file, "Scan type: {scan_type}")?;
         }
-        writeln!(file, "Started: {}", self.started.to_rfc3339())?;
-        writeln!(file, "Finished: {}", Utc::now().to_rfc3339())?;
+        writeln!(file, "Started: {}", self.started)?;
+        writeln!(file, "Finished: {}", Timestamp::now())?;
         writeln!(file, "Outcome: {outcome}")?;
         writeln!(file, "Entries discovered: {count}")?;
         writeln!(file, "Skipped entries: {}", self.skipped)?;
@@ -337,7 +337,7 @@ pub struct NamespaceSnapshot {
     format_version: u32,
     pub master_id: String,
     mappings: Vec<MappingIdentity>,
-    pub saved_at: DateTime<Utc>,
+    pub saved_at: Timestamp,
     pub entries: Vec<NamespaceEntry>,
     #[serde(default)]
     reflection_scope: Option<ReflectionScope>,
@@ -648,8 +648,11 @@ fn modified_time(
         )
     })?;
 
-    let timestamp = DateTime::<Utc>::from(modified);
-    Ok((timestamp.timestamp(), timestamp.timestamp_subsec_nanos()))
+    let timestamp = Timestamp::try_from(modified).map_err(io::Error::other)?;
+    Ok((
+        timestamp.as_second(),
+        u32::try_from(timestamp.subsec_nanosecond()).map_err(std::io::Error::other)?,
+    ))
 }
 
 trait NamespaceScanVisitor {
@@ -959,7 +962,7 @@ fn scan_internal(master: &MasterConfig, report: &mut ScanLog) -> SnapshotResult<
         format_version: FORMAT_VERSION,
         master_id: master.id.clone(),
         mappings: mapping_identity(master),
-        saved_at: Utc::now(),
+        saved_at: Timestamp::now(),
         entries,
         reflection_scope: None,
     })
@@ -1168,7 +1171,7 @@ fn scan_reflection_internal(
         format_version: FORMAT_VERSION,
         master_id: master.id.clone(),
         mappings: mapping_identity(master),
-        saved_at: Utc::now(),
+        saved_at: Timestamp::now(),
         entries,
         reflection_scope: Some(ReflectionScope {
             root: root_local.to_string_lossy().into_owned(),
@@ -2133,14 +2136,14 @@ mod tests {
     #[test]
     fn reflection_size_enrichment_restores_only_missing_file_sizes() {
         use crate::library_snapshot::MasterFileMetadata;
-        use chrono::Utc;
+        use jiff::Timestamp;
         use std::collections::HashMap;
 
         let mut snapshot = NamespaceSnapshot {
             format_version: FORMAT_VERSION,
             master_id: "test".to_string(),
             mappings: Vec::new(),
-            saved_at: Utc::now(),
+            saved_at: Timestamp::now(),
             reflection_scope: None,
             entries: vec![
                 NamespaceEntry {
@@ -2180,21 +2183,21 @@ mod tests {
             "/media/movie.mkv".to_string(),
             MasterFileMetadata {
                 size: 1024,
-                modified: Utc::now(),
+                modified: Timestamp::now(),
             },
         );
         inventory.insert(
             "/media/empty.mkv".to_string(),
             MasterFileMetadata {
                 size: 0,
-                modified: Utc::now(),
+                modified: Timestamp::now(),
             },
         );
         inventory.insert(
             "/media/existing.mkv".to_string(),
             MasterFileMetadata {
                 size: 999,
-                modified: Utc::now(),
+                modified: Timestamp::now(),
             },
         );
 

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tracing::{debug, error, info, warn};
 
-use crate::cache::{CacheStore, modified_times_match};
+use crate::cache::{CacheStore, modified_times_match, modified_times_match_timestamp};
 use crate::config::{
     CacheConfig, Config, ParsedCacheLimits, ParsedStagingConfig, StagingCloseAction,
 };
@@ -1233,7 +1233,7 @@ impl StagingCache {
                 };
 
                 if entry.size != expected.size
-                    || !modified_times_match(entry.modified, expected.modified.into())
+                    || !modified_times_match_timestamp(entry.modified, expected.modified)
                 {
                     stale.push(key.clone());
                 }
@@ -2384,14 +2384,14 @@ mod tests {
             "/keep.mkv".to_string(),
             crate::library_snapshot::MasterFileMetadata {
                 size: 4,
-                modified: keep_modified.into(),
+                modified: jiff::Timestamp::try_from(keep_modified).unwrap(),
             },
         );
         inventory.insert(
             "/stale.mkv".to_string(),
             crate::library_snapshot::MasterFileMetadata {
                 size: 9999,
-                modified: keep_modified.into(),
+                modified: jiff::Timestamp::try_from(keep_modified).unwrap(),
             },
         );
 

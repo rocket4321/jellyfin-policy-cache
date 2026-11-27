@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -15,26 +15,26 @@ struct LibrarySnapshot {
     format_version: u32,
 
     // Jellyfin library
-    library_saved_at: DateTime<Utc>,
+    library_saved_at: Timestamp,
     library: MediaLibrary,
 
     #[serde(default)]
     master_files: std::collections::HashMap<String, MasterFileMetadata>,
 
     #[serde(default)]
-    master_metadata_saved_at: Option<DateTime<Utc>>,
+    master_metadata_saved_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MasterFileMetadata {
     pub size: u64,
-    pub modified: DateTime<Utc>,
+    pub modified: Timestamp,
 }
 
 #[derive(Debug, Clone)]
 pub struct LibrarySnapshotMetadata {
-    pub library_saved_at: DateTime<Utc>,
-    pub master_metadata_saved_at: Option<DateTime<Utc>>,
+    pub library_saved_at: Timestamp,
+    pub master_metadata_saved_at: Option<Timestamp>,
 }
 
 pub fn snapshot_path(base_dir: &Path, master_id: &str) -> PathBuf {
@@ -157,7 +157,7 @@ pub fn build_master_file_inventory_skipping_missing(
             item.path.clone(),
             MasterFileMetadata {
                 size: metadata.len(),
-                modified: DateTime::<Utc>::from(modified),
+                modified: Timestamp::try_from(modified)?,
             },
         );
     }
@@ -335,7 +335,7 @@ fn build_master_file_inventory_with_options(
             item.path.clone(),
             MasterFileMetadata {
                 size: metadata.len(),
-                modified: DateTime::<Utc>::from(modified),
+                modified: Timestamp::try_from(modified)?,
             },
         );
     }
@@ -363,10 +363,10 @@ pub fn save(
     let path = snapshot_path(base_dir, master_id);
     let snapshot = LibrarySnapshot {
         format_version: SNAPSHOT_FORMAT_VERSION,
-        library_saved_at: Utc::now(),
+        library_saved_at: Timestamp::now(),
         library: library.clone(),
         master_files: master_files.clone(),
-        master_metadata_saved_at: Some(Utc::now()),
+        master_metadata_saved_at: Some(Timestamp::now()),
     };
 
     let json = serde_json::to_vec_pretty(&snapshot)?;
@@ -404,7 +404,7 @@ pub fn save_library_preserving_master_files(
 
     let snapshot = LibrarySnapshot {
         format_version: SNAPSHOT_FORMAT_VERSION,
-        library_saved_at: Utc::now(),
+        library_saved_at: Timestamp::now(),
         library: library.clone(),
         master_files,
         master_metadata_saved_at,
@@ -503,10 +503,11 @@ mod tests {
             "/media/test.mkv".to_string(),
             MasterFileMetadata {
                 size: 123456789,
-                modified: chrono::DateTime::<chrono::Utc>::from(
+                modified: Timestamp::try_from(
                     std::time::SystemTime::UNIX_EPOCH
                         + std::time::Duration::from_secs(1_700_000_000),
-                ),
+                )
+                .unwrap(),
             },
         );
 
@@ -534,9 +535,10 @@ mod tests {
         assert_eq!(loaded_file.size, 123456789);
         assert_eq!(
             loaded_file.modified,
-            chrono::DateTime::<chrono::Utc>::from(
+            Timestamp::try_from(
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             )
+            .unwrap()
         );
 
         std::fs::remove_dir_all(base_dir).unwrap();
@@ -555,7 +557,7 @@ mod tests {
 
         let snapshot = serde_json::json!({
             "format_version": 999,
-            "library_saved_at": Utc::now(),
+            "library_saved_at": Timestamp::now(),
             "library": {
                 "items": [],
                 "next_up": []
@@ -638,7 +640,7 @@ mod tests {
         assert_ne!(recorded.size, 999_999);
 
         let recorded_modified = recorded.modified;
-        let actual_modified = chrono::DateTime::<chrono::Utc>::from(metadata.modified().unwrap());
+        let actual_modified = Timestamp::try_from(metadata.modified().unwrap()).unwrap();
 
         assert_eq!(recorded_modified, actual_modified);
 
@@ -664,7 +666,7 @@ mod tests {
             "/media/movie.mkv".to_string(),
             MasterFileMetadata {
                 size: 1234,
-                modified: Utc::now(),
+                modified: Timestamp::now(),
             },
         );
 

@@ -2,7 +2,7 @@ use crate::config::{
     ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig, CommandSpec, ManualCommandPolicy,
     MasterAvailabilityConfig, parse_duration,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::{
     collections::HashMap,
     os::unix::process::CommandExt,
@@ -25,9 +25,9 @@ pub struct MasterAvailabilitySnapshot {
     pub state: String,
     pub manual_offline: bool,
     pub orchestrator_started: bool,
-    pub last_transition_at: Option<DateTime<Utc>>,
+    pub last_transition_at: Option<Timestamp>,
     pub last_detected_online: Option<bool>,
-    pub last_detected_at: Option<DateTime<Utc>>,
+    pub last_detected_at: Option<Timestamp>,
     /// Seconds since the master last had an active file lease. `None` while
     /// leases are held or when idle tracking has not started.
     pub idle_seconds: Option<u64>,
@@ -41,9 +41,9 @@ struct MasterState {
     manual_offline: bool,
     orchestrator_started: bool,
     active_leases: usize,
-    last_transition_at: Option<DateTime<Utc>>,
+    last_transition_at: Option<Timestamp>,
     last_detected_online: Option<bool>,
-    last_detected_at: Option<DateTime<Utc>>,
+    last_detected_at: Option<Timestamp>,
     idle_since: Option<std::time::Instant>,
     idle_deactivations: u64,
 }
@@ -263,7 +263,7 @@ impl MasterAvailabilityManager {
         let mut state = entry.state.lock().await;
         state.manual_offline = true;
         state.state = "manual_offline".into();
-        state.last_transition_at = Some(Utc::now());
+        state.last_transition_at = Some(Timestamp::now());
 
         Ok(())
     }
@@ -287,12 +287,12 @@ impl MasterAvailabilityManager {
 
         let mut state = entry.state.lock().await;
         state.last_detected_online = Some(ready);
-        state.last_detected_at = Some(Utc::now());
+        state.last_detected_at = Some(Timestamp::now());
 
         if !ready {
             state.manual_offline = true;
             state.state = "manual_offline".into();
-            state.last_transition_at = Some(Utc::now());
+            state.last_transition_at = Some(Timestamp::now());
 
             return Err(format!(
                 "master '{id}' mount test failed; master remains manually offline"
@@ -301,7 +301,7 @@ impl MasterAvailabilityManager {
 
         state.manual_offline = false;
         state.state = "available".into();
-        state.last_transition_at = Some(Utc::now());
+        state.last_transition_at = Some(Timestamp::now());
 
         Ok(())
     }
@@ -380,16 +380,16 @@ impl MasterAvailabilityManager {
 
         let mut state = entry.state.lock().await;
         state.last_detected_online = Some(ready);
-        state.last_detected_at = Some(Utc::now());
+        state.last_detected_at = Some(Timestamp::now());
 
         if !ready {
             state.state = "unavailable".into();
-            state.last_transition_at = Some(Utc::now());
+            state.last_transition_at = Some(Timestamp::now());
             return Ok(false);
         }
 
         state.state = "available".into();
-        state.last_transition_at = Some(Utc::now());
+        state.last_transition_at = Some(Timestamp::now());
         state.active_leases = state.active_leases.saturating_add(1);
         state.idle_since = None;
 
@@ -425,7 +425,7 @@ impl MasterAvailabilityManager {
         {
             let mut state = entry.state.lock().await;
             state.last_detected_online = Some(ready);
-            state.last_detected_at = Some(Utc::now());
+            state.last_detected_at = Some(Timestamp::now());
 
             if ready {
                 if manual {
@@ -433,7 +433,7 @@ impl MasterAvailabilityManager {
                 }
 
                 state.state = "available".into();
-                state.last_transition_at = Some(Utc::now());
+                state.last_transition_at = Some(Timestamp::now());
                 return Ok(false);
             }
         }
@@ -457,7 +457,7 @@ impl MasterAvailabilityManager {
                 "unavailable"
             }
             .into();
-            state.last_transition_at = Some(Utc::now());
+            state.last_transition_at = Some(Timestamp::now());
 
             return Err(format!(
                 "wake command policy does not permit activation of '{id}'"
@@ -467,7 +467,7 @@ impl MasterAvailabilityManager {
         {
             let mut state = entry.state.lock().await;
             state.state = "starting".into();
-            state.last_transition_at = Some(Utc::now());
+            state.last_transition_at = Some(Timestamp::now());
         }
 
         let activation_result: Result<bool, String> = async {
@@ -509,7 +509,7 @@ impl MasterAvailabilityManager {
                 {
                     let mut state = entry.state.lock().await;
                     state.last_detected_online = Some(ready);
-                    state.last_detected_at = Some(Utc::now());
+                    state.last_detected_at = Some(Timestamp::now());
                 }
 
                 if ready {
@@ -534,7 +534,7 @@ impl MasterAvailabilityManager {
             Ok(was_woken) => {
                 state.manual_offline = false;
                 state.state = "available".into();
-                state.last_transition_at = Some(Utc::now());
+                state.last_transition_at = Some(Timestamp::now());
                 Ok(was_woken)
             }
             Err(error) => {
@@ -544,7 +544,7 @@ impl MasterAvailabilityManager {
                     "unavailable"
                 }
                 .into();
-                state.last_transition_at = Some(Utc::now());
+                state.last_transition_at = Some(Timestamp::now());
                 Err(error)
             }
         }
@@ -605,7 +605,7 @@ impl MasterAvailabilityManager {
             let mut state = entry.state.lock().await;
             state.manual_offline = true;
             state.state = "shutting_down".into();
-            state.last_transition_at = Some(Utc::now());
+            state.last_transition_at = Some(Timestamp::now());
         }
 
         if let Err(error) = run_command(id, "deactivate", &shutdown.command, command_timeout).await
@@ -619,7 +619,7 @@ impl MasterAvailabilityManager {
             }
 
             state.state = "shutdown_failed".into();
-            state.last_transition_at = Some(Utc::now());
+            state.last_transition_at = Some(Timestamp::now());
 
             return Err(format!("shutdown command for '{id}' failed: {error}"));
         }
@@ -633,7 +633,7 @@ impl MasterAvailabilityManager {
             {
                 let mut state = entry.state.lock().await;
                 state.last_detected_online = Some(ready);
-                state.last_detected_at = Some(Utc::now());
+                state.last_detected_at = Some(Timestamp::now());
             }
 
             if !ready {
@@ -672,7 +672,7 @@ impl MasterAvailabilityManager {
 
                     state.orchestrator_started = false;
                     state.idle_since = None;
-                    state.last_transition_at = Some(Utc::now());
+                    state.last_transition_at = Some(Timestamp::now());
 
                     return Ok(());
                 }
@@ -688,7 +688,7 @@ impl MasterAvailabilityManager {
                 }
 
                 state.state = "shutdown_unconfirmed".into();
-                state.last_transition_at = Some(Utc::now());
+                state.last_transition_at = Some(Timestamp::now());
 
                 return Err(format!(
                     "shutdown of master '{id}' was requested, but deactivation could not be confirmed before timeout"

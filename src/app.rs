@@ -12,8 +12,8 @@ use crate::config::{CacheConfig, Config, LibraryRetryConfig, MasterConfig, ViewC
 pub enum LibrarySource {
     Live,
     Snapshot {
-        library_saved_at: chrono::DateTime<chrono::Utc>,
-        master_metadata_saved_at: Option<chrono::DateTime<chrono::Utc>>,
+        library_saved_at: jiff::Timestamp,
+        master_metadata_saved_at: Option<jiff::Timestamp>,
         master_files:
             std::collections::HashMap<String, crate::library_snapshot::MasterFileMetadata>,
     },
@@ -3279,7 +3279,7 @@ mod tests {
             LibrarySource::Snapshot {
                 library_saved_at, ..
             } => {
-                assert!(library_saved_at <= chrono::Utc::now());
+                assert!(library_saved_at <= jiff::Timestamp::now());
             }
             LibrarySource::Live => {
                 panic!("expected snapshot source");

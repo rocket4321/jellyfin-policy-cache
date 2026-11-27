@@ -471,14 +471,15 @@ fn refresh_schedule_status(state: &RefreshState) -> serde_json::Map<String, serd
 
     let (scheduled_utc, remaining) = match state.next_scheduled_refresh {
         Some(deadline) => {
-            let timestamp = chrono::DateTime::<chrono::Utc>::from(deadline)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let timestamp = jiff::Timestamp::try_from(deadline)
+                .ok()
+                .map(|timestamp| format!("{timestamp:.0}"));
             let remaining = deadline
                 .duration_since(std::time::SystemTime::now())
                 .unwrap_or_default();
 
             (
-                serde_json::Value::String(timestamp),
+                timestamp.map_or(serde_json::Value::Null, serde_json::Value::String),
                 serde_json::Value::String(format_duration(remaining)),
             )
         }
@@ -1357,7 +1358,7 @@ async fn refresh_one_master_snapshot(
                 &mut master_status.jellyfin_library_snapshot,
                 &mut master_status.master_metadata_snapshot,
             ] {
-                dataset.last_attempt_at = Some(chrono::Utc::now());
+                dataset.last_attempt_at = Some(jiff::Timestamp::now());
                 dataset.last_attempt_outcome = Some("running".to_string());
                 dataset.last_attempt_message = None;
             }
@@ -1427,7 +1428,7 @@ async fn refresh_one_master_snapshot(
 
     match refresh_result {
         Ok(result) => {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let mut failed = false;
 
             {
@@ -1523,7 +1524,7 @@ async fn refresh_one_master_snapshot(
             }
         }
         Err(error) => {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
 
             {
                 let mut guard = status.lock().await;
@@ -6329,7 +6330,7 @@ async fn main() -> Result<(), String> {
         info!("PID: {}", status_guard.pid);
         info!(
             "Started: {}",
-            status_guard.started_at.format("%Y-%m-%d %H:%M:%S")
+            status_guard.started_at.strftime("%Y-%m-%d %H:%M:%S")
         );
 
         status_guard.state = status::ProcessState::Loading;
@@ -8996,8 +8997,7 @@ mod status_socket_regression_tests {
         assert_eq!(status["automatic_refresh_enabled"], true);
         assert_eq!(
             status["next_scheduled_refresh_utc"],
-            chrono::DateTime::<chrono::Utc>::from(deadline)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            format!("{:.0}", jiff::Timestamp::try_from(deadline).unwrap())
         );
         assert_eq!(status["next_scheduled_refresh_in"], "2h 15m");
     }

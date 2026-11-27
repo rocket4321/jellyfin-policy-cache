@@ -23,6 +23,14 @@ pub fn modified_times_match(
     difference.is_ok_and(|difference| difference <= MODIFIED_TIME_TOLERANCE)
 }
 
+pub fn modified_times_match_timestamp(
+    actual: std::time::SystemTime,
+    expected: jiff::Timestamp,
+) -> bool {
+    std::time::SystemTime::try_from(expected)
+        .is_ok_and(|expected| modified_times_match(actual, expected))
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedFile {
     pub master_id: String,
@@ -33,7 +41,7 @@ pub struct CachedFile {
 
 #[derive(Debug, Clone, Default)]
 pub struct CacheValidationReport {
-    pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub checked_at: Option<jiff::Timestamp>,
     pub files_checked: usize,
     pub valid_files: usize,
     pub invalid_files: usize,
@@ -372,7 +380,7 @@ impl CacheStore {
 
         let actual_modified = metadata.modified()?;
 
-        if !modified_times_match(actual_modified, expected.modified.into()) {
+        if !modified_times_match_timestamp(actual_modified, expected.modified) {
             return Ok(CacheFileState::Stale);
         }
 
@@ -386,14 +394,13 @@ impl CacheStore {
             crate::library_snapshot::MasterFileMetadata,
         >,
     ) -> std::io::Result<CacheValidationReport> {
-        use chrono::Utc;
         use std::fs::File;
         use std::io::Read;
 
         let validation_start = std::time::Instant::now();
 
         let mut report = CacheValidationReport {
-            checked_at: Some(Utc::now()),
+            checked_at: Some(jiff::Timestamp::now()),
             ..Default::default()
         };
 
@@ -480,12 +487,13 @@ impl CacheStore {
 
             match metadata.modified() {
                 Ok(actual_modified) => {
-                    if !modified_times_match(actual_modified, expected.modified.into()) {
+                    if !modified_times_match_timestamp(actual_modified, expected.modified) {
                         report.modified_mismatches += 1;
                         valid = false;
 
-                        let actual_modified =
-                            chrono::DateTime::<chrono::Utc>::from(actual_modified);
+                        let actual_modified = jiff::Timestamp::try_from(actual_modified)
+                            .map(|timestamp| timestamp.to_string())
+                            .unwrap_or_else(|_| format!("{actual_modified:?}"));
 
                         tracing::warn!(
                             "Cache validation: modified time mismatch for '{}': expected {}, found {}.",
@@ -881,7 +889,7 @@ pub(crate) fn prune_empty_parent_directories(cache_root: &Path, parent: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn test_cache() -> (tempfile::TempDir, CacheStore, crate::config::MasterConfig) {
         let temp = tempfile::tempdir().unwrap();
@@ -936,7 +944,7 @@ mod tests {
 
         let expected = crate::library_snapshot::MasterFileMetadata {
             size: 5,
-            modified: Utc::now(),
+            modified: Timestamp::now(),
         };
 
         let state = cache
@@ -957,7 +965,7 @@ mod tests {
         fs::write(&cache_path, b"12345").unwrap();
 
         let modified = fs::metadata(&cache_path).unwrap().modified().unwrap();
-        let modified = chrono::DateTime::<Utc>::from(modified);
+        let modified = Timestamp::try_from(modified).unwrap();
 
         let expected = crate::library_snapshot::MasterFileMetadata { size: 5, modified };
 
@@ -977,7 +985,7 @@ mod tests {
         fs::write(&cache_path, b"12345").unwrap();
 
         let modified = fs::metadata(&cache_path).unwrap().modified().unwrap();
-        let modified = chrono::DateTime::<Utc>::from(modified);
+        let modified = Timestamp::try_from(modified).unwrap();
 
         let expected = crate::library_snapshot::MasterFileMetadata { size: 99, modified };
 
@@ -996,11 +1004,11 @@ mod tests {
         fs::write(&cache_path, b"12345").unwrap();
 
         let cache_modified = fs::metadata(&cache_path).unwrap().modified().unwrap();
-        let cache_modified = chrono::DateTime::<Utc>::from(cache_modified);
+        let cache_modified = Timestamp::try_from(cache_modified).unwrap();
 
         let expected = crate::library_snapshot::MasterFileMetadata {
             size: 5,
-            modified: cache_modified + chrono::Duration::seconds(3),
+            modified: cache_modified + jiff::SignedDuration::from_secs(3),
         };
 
         let state = cache.file_state(&master, relative_path, &expected).unwrap();
@@ -1019,11 +1027,11 @@ mod tests {
         fs::write(&cache_path, b"12345").unwrap();
 
         let cache_modified = fs::metadata(&cache_path).unwrap().modified().unwrap();
-        let cache_modified = chrono::DateTime::<Utc>::from(cache_modified);
+        let cache_modified = Timestamp::try_from(cache_modified).unwrap();
 
         let expected = crate::library_snapshot::MasterFileMetadata {
             size: 5,
-            modified: cache_modified + chrono::Duration::seconds(1),
+            modified: cache_modified + jiff::SignedDuration::from_secs(1),
         };
 
         let state = cache.file_state(&master, relative_path, &expected).unwrap();
@@ -1064,7 +1072,7 @@ mod tests {
         fs::write(&valid_cache_path, b"12345").unwrap();
 
         let valid_modified = fs::metadata(&valid_cache_path).unwrap().modified().unwrap();
-        let valid_modified = chrono::DateTime::<Utc>::from(valid_modified);
+        let valid_modified = Timestamp::try_from(valid_modified).unwrap();
 
         let missing_master_relative_path = Path::new("media/missing.mkv");
         let missing_master_cache_path = temp

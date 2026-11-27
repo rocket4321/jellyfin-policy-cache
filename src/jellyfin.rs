@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -23,9 +23,9 @@ pub struct MediaItem {
     pub path: String,
     pub size: Option<u64>,
 
-    pub date_created: Option<DateTime<Utc>>,
-    pub date_last_content_added: Option<DateTime<Utc>>,
-    pub premiere_date: Option<DateTime<Utc>>,
+    pub date_created: Option<Timestamp>,
+    pub date_last_content_added: Option<Timestamp>,
+    pub premiere_date: Option<Timestamp>,
 
     pub series_id: Option<String>,
     pub series_name: Option<String>,
@@ -75,13 +75,13 @@ struct JellyfinItem {
     path: Option<String>,
 
     #[serde(rename = "DateCreated")]
-    date_created: Option<DateTime<Utc>>,
+    date_created: Option<Timestamp>,
 
     #[serde(rename = "DateLastContentAdded")]
-    date_last_content_added: Option<DateTime<Utc>>,
+    date_last_content_added: Option<Timestamp>,
 
     #[serde(rename = "PremiereDate")]
-    premiere_date: Option<DateTime<Utc>>,
+    premiere_date: Option<Timestamp>,
 
     #[serde(rename = "SeriesId")]
     series_id: Option<String>,

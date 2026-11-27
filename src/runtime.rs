@@ -1510,14 +1510,14 @@ mod tests {
             "/media/old.mkv".to_string(),
             crate::library_snapshot::MasterFileMetadata {
                 size: 3,
-                modified: chrono::Utc::now(),
+                modified: jiff::Timestamp::now(),
             },
         );
         inventory1.insert(
             "/media/new.mkv".to_string(),
             crate::library_snapshot::MasterFileMetadata {
                 size: 3,
-                modified: chrono::Utc::now(),
+                modified: jiff::Timestamp::now(),
             },
         );
 
@@ -1526,7 +1526,7 @@ mod tests {
             "/media/second.mkv".to_string(),
             crate::library_snapshot::MasterFileMetadata {
                 size: 6,
-                modified: chrono::Utc::now(),
+                modified: jiff::Timestamp::now(),
             },
         );
 
@@ -1852,7 +1852,7 @@ mod tests {
         ] {
             let source_path = master_dir.join(path.trim_start_matches("/media/"));
             let modified = std::fs::metadata(source_path).unwrap().modified().unwrap();
-            let modified = chrono::DateTime::<chrono::Utc>::from(modified);
+            let modified = jiff::Timestamp::try_from(modified).unwrap();
 
             inventory.insert(
                 path.to_string(),
@@ -2781,7 +2781,7 @@ mod tests {
         ] {
             let source_path = master_dir.join(path.trim_start_matches("/media/"));
             let modified = std::fs::metadata(source_path).unwrap().modified().unwrap();
-            let modified = chrono::DateTime::<chrono::Utc>::from(modified);
+            let modified = jiff::Timestamp::try_from(modified).unwrap();
 
             inventory.insert(
                 path.to_string(),

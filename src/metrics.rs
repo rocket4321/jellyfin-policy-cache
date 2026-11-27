@@ -401,7 +401,7 @@ pub fn render_prometheus(snapshot: &status::StatusSnapshot) -> String {
         &mut output,
         "jpc_process_start_time_seconds",
         &[],
-        snapshot.started_at.timestamp(),
+        snapshot.started_at.timestamp().as_second(),
     );
 
     family(
@@ -414,9 +414,9 @@ pub fn render_prometheus(snapshot: &status::StatusSnapshot) -> String {
         &mut output,
         "jpc_process_uptime_seconds",
         &[],
-        chrono::Local::now()
-            .signed_duration_since(snapshot.started_at)
-            .num_seconds()
+        jiff::ZonedDateTime::now()
+            .duration_since(&snapshot.started_at)
+            .as_secs()
             .max(0),
     );
 
@@ -611,7 +611,7 @@ pub fn render_prometheus(snapshot: &status::StatusSnapshot) -> String {
             &mut output,
             "jpc_namespace_scan_last_completed_timestamp_seconds",
             &labels,
-            scan.completed_at.timestamp(),
+            scan.completed_at.as_second(),
         );
         sample(
             &mut output,
@@ -971,7 +971,7 @@ pub fn render_prometheus(snapshot: &status::StatusSnapshot) -> String {
                 &mut output,
                 "jpc_cache_validation_last_attempt_timestamp_seconds",
                 &[("cache", cache_id.clone())],
-                at.timestamp(),
+                at.as_second(),
             );
         }
     }
@@ -1295,7 +1295,7 @@ mod tests {
     ) -> status::StatusSnapshot {
         status::StatusSnapshot {
             pid: 1234,
-            started_at: chrono::Local::now(),
+            started_at: jiff::ZonedDateTime::now(),
             state,
             uptime: "1 hour".to_string(),
             views: Vec::new(),
@@ -1342,7 +1342,7 @@ mod tests {
             refresh: None,
             namespace_scans: vec![status::NamespaceScanStatus {
                 target: "master-a".to_string(),
-                completed_at: chrono::DateTime::from_timestamp(1_700_000_200, 0).unwrap(),
+                completed_at: jiff::Timestamp::from_second(1_700_000_200).unwrap(),
                 outcome: "success".to_string(),
                 entries_discovered: 12,
                 skipped_entries: 3,

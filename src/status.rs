@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone, Serialize)]
 pub struct NamespaceScanStatus {
     pub target: String,
-    pub completed_at: DateTime<chrono::Utc>,
+    pub completed_at: Timestamp,
     pub outcome: String,
     pub entries_discovered: usize,
     pub skipped_entries: usize,
@@ -31,7 +31,7 @@ pub fn record_namespace_scan(
 ) {
     let status = NamespaceScanStatus {
         target: target.to_string(),
-        completed_at: chrono::Utc::now(),
+        completed_at: Timestamp::now(),
         outcome: outcome.to_string(),
         entries_discovered,
         skipped_entries,
@@ -78,7 +78,7 @@ pub struct MountCheckFindingStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct MountCheckStatus {
     pub state: MountCheckState,
-    pub checked_at: DateTime<chrono::Utc>,
+    pub checked_at: Timestamp,
     pub checks_run: usize,
     pub elapsed_ms: u64,
     pub findings: Vec<MountCheckFindingStatus>,
@@ -86,7 +86,7 @@ pub struct MountCheckStatus {
 
 pub struct RuntimeStatus {
     pub pid: u32,
-    pub started_at: DateTime<Local>,
+    pub started_at: ZonedDateTime,
     pub state: ProcessState,
     pub views: Vec<ViewStatus>,
     pub reflections: Vec<ReflectionStatus>,
@@ -132,7 +132,7 @@ pub struct CacheStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CacheValidationStatus {
-    pub checked_at: Option<DateTime<chrono::Utc>>,
+    pub checked_at: Option<Timestamp>,
     pub files_checked: usize,
     pub valid_files: usize,
     pub invalid_files: usize,
@@ -141,21 +141,21 @@ pub struct CacheValidationStatus {
     pub modified_mismatches: usize,
     pub unreadable_files: usize,
     pub permission_errors: usize,
-    pub last_attempt_at: Option<DateTime<chrono::Utc>>,
+    pub last_attempt_at: Option<Timestamp>,
     pub last_attempt_outcome: Option<String>,
     pub last_attempt_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotDatasetStatus {
-    pub last_attempt_at: Option<DateTime<chrono::Utc>>,
+    pub last_attempt_at: Option<Timestamp>,
     pub last_attempt_outcome: Option<String>,
     pub last_attempt_message: Option<String>,
-    pub last_successful_save_at: Option<DateTime<chrono::Utc>>,
+    pub last_successful_save_at: Option<Timestamp>,
 }
 
 impl SnapshotDatasetStatus {
-    pub fn new(last_successful_save_at: Option<DateTime<chrono::Utc>>) -> Self {
+    pub fn new(last_successful_save_at: Option<Timestamp>) -> Self {
         Self {
             last_attempt_at: None,
             last_attempt_outcome: None,
@@ -169,13 +169,13 @@ impl SnapshotDatasetStatus {
 pub struct MasterStatus {
     pub id: String,
     pub library_source: String,
-    pub library_snapshot_saved_at: Option<DateTime<chrono::Utc>>,
+    pub library_snapshot_saved_at: Option<Timestamp>,
     pub availability_state: String,
     pub manual_offline: bool,
     pub orchestrator_started: bool,
-    pub last_transition_at: Option<DateTime<chrono::Utc>>,
+    pub last_transition_at: Option<Timestamp>,
     pub last_detected_online: Option<bool>,
-    pub last_detected_at: Option<DateTime<chrono::Utc>>,
+    pub last_detected_at: Option<Timestamp>,
     /// Seconds since the master last had an active file lease; absent while
     /// leases are held.
     pub idle_seconds: Option<u64>,
@@ -198,7 +198,7 @@ pub struct PlaybackGateMetrics {
 pub struct StatusSnapshot {
     pub namespace_scans: Vec<NamespaceScanStatus>,
     pub pid: u32,
-    pub started_at: DateTime<Local>,
+    pub started_at: ZonedDateTime,
     pub state: ProcessState,
     pub uptime: String,
     pub views: Vec<ViewStatus>,
@@ -234,9 +234,9 @@ pub enum RefreshOutcome {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RefreshStatus {
-    pub last_attempt_at: DateTime<chrono::Utc>,
-    pub last_completed_at: Option<DateTime<chrono::Utc>>,
-    pub last_success_at: Option<DateTime<chrono::Utc>>,
+    pub last_attempt_at: Timestamp,
+    pub last_completed_at: Option<Timestamp>,
+    pub last_success_at: Option<Timestamp>,
     pub outcome: RefreshOutcome,
     pub message: Option<String>,
 }
@@ -245,7 +245,7 @@ impl RuntimeStatus {
     pub fn new(io_stats: crate::io_stats::SharedIoStats) -> Self {
         Self {
             pid: std::process::id(),
-            started_at: Local::now(),
+            started_at: ZonedDateTime::now(),
             state: ProcessState::Starting,
             views: Vec::new(),
             reflections: Vec::new(),
@@ -294,7 +294,7 @@ impl RuntimeStatus {
                 last_attempt_message: None,
             });
 
-        status.last_attempt_at = Some(chrono::Utc::now());
+        status.last_attempt_at = Some(Timestamp::now());
         status.last_attempt_outcome = Some(outcome.to_string());
         status.last_attempt_message = message;
     }
@@ -315,7 +315,7 @@ impl RuntimeStatus {
                 modified_mismatches: report.modified_mismatches,
                 unreadable_files: report.unreadable_files,
                 permission_errors: report.permission_errors,
-                last_attempt_at: Some(chrono::Utc::now()),
+                last_attempt_at: Some(Timestamp::now()),
                 last_attempt_outcome: Some("succeeded".to_string()),
                 last_attempt_message: None,
             },
@@ -335,8 +335,8 @@ impl RuntimeStatus {
         &mut self,
         id: &str,
         library_source: &str,
-        library_snapshot_saved_at: Option<DateTime<chrono::Utc>>,
-        master_metadata_saved_at: Option<DateTime<chrono::Utc>>,
+        library_snapshot_saved_at: Option<Timestamp>,
+        master_metadata_saved_at: Option<Timestamp>,
     ) {
         self.masters.push(MasterStatus {
             id: id.to_string(),
@@ -358,7 +358,7 @@ impl RuntimeStatus {
     pub fn snapshot(&self) -> StatusSnapshot {
         StatusSnapshot {
             pid: self.pid,
-            started_at: self.started_at,
+            started_at: self.started_at.clone(),
             state: self.state,
             uptime: self.uptime(),
             views: self.views.clone(),
@@ -456,7 +456,7 @@ impl RuntimeStatus {
         if let Some(view) = self.views.iter_mut().find(|view| view.id == report.view_id) {
             view.mount_check = Some(MountCheckStatus {
                 state,
-                checked_at: chrono::Utc::now(),
+                checked_at: Timestamp::now(),
                 checks_run: report.checks_run,
                 elapsed_ms: report.elapsed.as_millis() as u64,
                 findings,
@@ -465,7 +465,10 @@ impl RuntimeStatus {
     }
 
     pub fn uptime_seconds(&self) -> u64 {
-        (Local::now() - self.started_at).num_seconds().max(0) as u64
+        ZonedDateTime::now()
+            .duration_since(&self.started_at)
+            .as_secs()
+            .max(0) as u64
     }
 
     pub fn uptime(&self) -> String {
@@ -494,7 +497,7 @@ impl RuntimeStatus {
             .and_then(|refresh| refresh.last_success_at);
 
         self.refresh = Some(RefreshStatus {
-            last_attempt_at: chrono::Utc::now(),
+            last_attempt_at: Timestamp::now(),
             last_completed_at: None,
             last_success_at,
             outcome: RefreshOutcome::Running,
@@ -503,7 +506,7 @@ impl RuntimeStatus {
     }
 
     pub fn finish_refresh(&mut self, outcome: RefreshOutcome, message: Option<String>) {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let refresh = self.refresh.get_or_insert(RefreshStatus {
             last_attempt_at: now,
             last_completed_at: None,

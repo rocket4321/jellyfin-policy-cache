@@ -819,7 +819,7 @@ fn add_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn test_media_item(
         id: &str,
@@ -833,7 +833,7 @@ mod tests {
             name: id.to_string(),
             path: format!("/media/{id}.mkv"),
             size: Some(1),
-            date_created: Some(Utc::now()),
+            date_created: Some(Timestamp::now()),
             date_last_content_added: None,
             premiere_date: None,
             series_id: Some(series_name.unwrap_or("series").to_string()),
@@ -845,7 +845,7 @@ mod tests {
             play_count: 0,
         }
     }
-    fn test_movie_item(id: &str, date_created: chrono::DateTime<Utc>) -> MediaItem {
+    fn test_movie_item(id: &str, date_created: Timestamp) -> MediaItem {
         MediaItem {
             id: id.to_string(),
             item_type: MediaType::Movie,
@@ -961,20 +961,12 @@ mod tests {
         let newer = test_media_item("newer", Some("Alpha"), Some(1), Some(2));
 
         let older = MediaItem {
-            date_last_content_added: Some(
-                chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
-            ),
+            date_last_content_added: Some("2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap()),
             ..older
         };
 
         let newer = MediaItem {
-            date_last_content_added: Some(
-                chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
-            ),
+            date_last_content_added: Some("2026-02-01T00:00:00Z".parse::<Timestamp>().unwrap()),
             ..newer
         };
 
@@ -1003,9 +995,7 @@ mod tests {
 
     #[test]
     fn missing_dates_sort_last_in_both_directions() {
-        let date = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let mut dated = test_movie_item("dated", date);
         dated.date_last_content_added = Some(date);
@@ -1069,13 +1059,9 @@ mod tests {
 
     #[test]
     fn recently_added_respects_series_media_type_filter() {
-        let older = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let older = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
-        let newer = chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let newer = "2026-02-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let movie = test_movie_item("movie-a", newer);
         let series = MediaItem {
@@ -1083,9 +1069,7 @@ mod tests {
             date_created: Some(older),
             ..test_movie_item(
                 "series-a",
-                chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
+                "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap(),
             )
         };
 
@@ -1126,9 +1110,7 @@ mod tests {
 
     #[test]
     fn recently_added_selection_is_stable_when_library_order_changes() {
-        let date_created = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_created = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let movie_a = test_movie_item("movie-a", date_created);
         let movie_b = test_movie_item("movie-b", date_created);
@@ -1179,9 +1161,7 @@ mod tests {
     }
     #[test]
     fn pinned_filter_selection_is_stable_when_library_order_changes() {
-        let date_created = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_created = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let movie_a = test_movie_item("movie-a", date_created);
         let movie_b = test_movie_item("movie-b", date_created);
@@ -1239,13 +1219,9 @@ mod tests {
 
     #[test]
     fn repeated_selection_of_unchanged_library_is_identical() {
-        let date_a = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_a = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
-        let date_b = chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_b = "2026-02-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let movie_a = test_movie_item("movie-a", date_a);
         let movie_b = test_movie_item("movie-b", date_b);
@@ -1284,17 +1260,11 @@ mod tests {
 
     #[test]
     fn recently_added_selection_changes_when_new_movie_is_added() {
-        let date_a = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_a = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
-        let date_b = chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_b = "2026-02-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
-        let date_new = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_new = "2026-03-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let movie_a = test_movie_item("movie-a", date_a);
         let movie_b = test_movie_item("movie-b", date_b);
@@ -1726,9 +1696,7 @@ mod tests {
 
     #[test]
     fn pinned_duplicate_ids_do_not_consume_limit_slots() {
-        let date_created = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let date_created = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         let movie_a = test_movie_item("movie-a", date_created);
         let movie_b = test_movie_item("movie-b", date_created);
@@ -1778,7 +1746,7 @@ mod inventory_tests {
                     (*path).to_string(),
                     MasterFileMetadata {
                         size: 100,
-                        modified: chrono::Utc::now(),
+                        modified: jiff::Timestamp::now(),
                     },
                 )
             })
