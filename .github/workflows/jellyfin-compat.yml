@@ -1,0 +1,134 @@
+name: Jellyfin compatibility
+
+# Runs the JPC Jellyfin client against a real Jellyfin server and checks the
+# parts of the API that JPC depends on: library listing (paths and sizes),
+# next-up, and /Sessions with NowPlayingItem.Path and PlayState.IsPaused.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # weekly, Monday 04:17 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/jellyfin.rs
+      - src/playback_gate.rs
+      - scripts/jellyfin_ci.py
+      - .github/workflows/jellyfin-compat.yml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  contract:
+    name: Jellyfin ${{ matrix.jellyfin }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.experimental || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - jellyfin: latest
+          # PLACEHOLDER: add the oldest Jellyfin release you claim to support.
+          # Verify the tag exists on Docker Hub first, for example:
+          # - jellyfin: "10.10.7"
+          - jellyfin: unstable
+            experimental: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev pkg-config ffmpeg
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Generate tiny test media
+        run: |
+          mkdir -p "ci-media/movies/Test Movie (2024)" "ci-media/tv/Test Show/Season 01"
+          make_video() {
+            ffmpeg -loglevel error -y \
+              -f lavfi -i "testsrc=size=320x240:rate=10:duration=6" \
+              -f lavfi -i "sine=frequency=440:duration=6" \
+              -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest "$1"
+          }
+          make_video "ci-media/movies/Test Movie (2024)/Test Movie (2024).mkv"
+          make_video "ci-media/tv/Test Show/Season 01/Test Show - S01E01.mkv"
+          find ci-media -type f -print
+
+      - name: Start Jellyfin ${{ matrix.jellyfin }}
+        run: |
+          docker run -d --name jellyfin -p 8096:8096 \
+            -v "$PWD/ci-media:/media:ro" \
+            "jellyfin/jellyfin:${{ matrix.jellyfin }}"
+
+      - name: Configure Jellyfin and scan the libraries
+        run: python3 scripts/jellyfin_ci.py setup --media-root /media --expect-items 2 --github-env
+
+      - name: Library listing and next-up contract
+        run: cargo test --locked -- --ignored --nocapture live_library live_next_up
+
+      - name: Session reporting while playing
+        env:
+          JPC_TEST_EXPECT_PLAYING: "1"
+        run: |
+          rm -f ready.txt
+          python3 scripts/jellyfin_ci.py play --mode playing --ready-file ready.txt --interval 1 &
+          player=$!
+          for _ in $(seq 1 60); do [ -f ready.txt ] && break; sleep 0.5; done
+          test -f ready.txt || { echo "::error::playback simulation did not start"; exit 1; }
+          sleep 2
+          status=0
+          cargo test --locked live_sessions -- --ignored --nocapture || status=$?
+          kill -TERM "$player" 2>/dev/null || true
+          wait "$player" || true
+          exit $status
+
+      - name: Session reporting while paused
+        env:
+          JPC_TEST_EXPECT_PLAYING: "0"
+        run: |
+          rm -f ready.txt
+          python3 scripts/jellyfin_ci.py play --mode paused --ready-file ready.txt --interval 1 &
+          player=$!
+          for _ in $(seq 1 60); do [ -f ready.txt ] && break; sleep 0.5; done
+          test -f ready.txt || { echo "::error::playback simulation did not start"; exit 1; }
+          sleep 2
+          status=0
+          cargo test --locked live_sessions -- --ignored --nocapture || status=$?
+          kill -TERM "$player" 2>/dev/null || true
+          wait "$player" || true
+          exit $status
+
+      - name: Session reporting after playback stops
+        env:
+          JPC_TEST_EXPECT_PLAYING: "0"
+        run: |
+          sleep 2
+          cargo test --locked live_sessions -- --ignored --nocapture
+
+      - name: Collect Jellyfin logs
+        if: always()
+        run: docker logs jellyfin > jellyfin.log 2>&1 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jellyfin-${{ matrix.jellyfin }}-logs
+          path: |
+            jellyfin.log
+            jellyfin-ci-state.json
+          if-no-files-found: ignore
+
+      - name: Stop Jellyfin
+        if: always()
+        run: docker rm -f jellyfin || true
