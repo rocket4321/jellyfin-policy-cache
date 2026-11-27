@@ -9,6 +9,10 @@ use crate::config::JellyfinConfig;
 const PAGE_SIZE: usize = 5000;
 const NEXT_UP_PAGE_SIZE: usize = 200;
 
+fn media_browser_authorization(api_key: &str) -> String {
+    format!("MediaBrowser Token=\"{api_key}\"")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaLibrary {
     pub items: Vec<MediaItem>,
@@ -191,7 +195,7 @@ impl JellyfinApi {
             let response = self
                 .client
                 .get(&url)
-                .header("X-Emby-Token", &self.api_key)
+                .header("Authorization", media_browser_authorization(&self.api_key))
                 .query(&[
                     ("UserId", self.user_id.as_str()),
                     ("Recursive", "true"),
@@ -278,7 +282,7 @@ impl JellyfinApi {
             let response = self
                 .client
                 .get(&url)
-                .header("X-Emby-Token", &self.api_key)
+                .header("Authorization", media_browser_authorization(&self.api_key))
                 .query(&[
                     ("Limit", NEXT_UP_PAGE_SIZE.to_string()),
                     ("StartIndex", start_index.to_string()),
@@ -346,7 +350,7 @@ impl JellyfinApi {
         let response = self
             .client
             .get(&url)
-            .header("X-Emby-Token", &self.api_key)
+            .header("Authorization", media_browser_authorization(&self.api_key))
             .send()
             .await?
             .error_for_status()?;
@@ -362,4 +366,141 @@ struct NextUpResponse {
 
     #[serde(rename = "TotalRecordCount", default)]
     total_record_count: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JellyfinApi, MediaType, media_browser_authorization};
+    use crate::config::JellyfinConfig;
+    use std::collections::HashSet;
+    use std::error::Error;
+    use std::path::PathBuf;
+
+    #[test]
+    fn media_browser_authorization_formats_token_header() {
+        assert_eq!(
+            media_browser_authorization("test-api-key"),
+            r#"MediaBrowser Token="test-api-key""#
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the two local Jellyfin integration-test servers"]
+    async fn live_jellyfin_compatibility() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("tests/jellyfin/.data"));
+
+        let expected_paths: HashSet<&str> = [
+            "/media/movies/JPC Test Movie (2020)/JPC Test Movie (2020).mp4",
+            "/media/tv/JPC Test Series (2020)/Season 01/JPC Test Series S01E01.mp4",
+            "/media/tv/JPC Test Series (2020)/Season 01/JPC Test Series S01E02.mp4",
+        ]
+        .into_iter()
+        .collect();
+
+        let selected_version = match std::env::var("JPC_JELLYFIN_VERSION") {
+            Ok(version) if ["10.11.11", "12.0.0"].contains(&version.as_str()) => {
+                Some(version)
+            }
+            Ok(version) => {
+                return Err(format!("Unsupported JPC_JELLYFIN_VERSION: {version}").into());
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error.into()),
+        };
+
+        for version in ["10.11.11", "12.0.0"]
+            .into_iter()
+            .filter(|version| {
+                selected_version
+                    .as_deref()
+                    .is_none_or(|selected| selected == *version)
+            })
+        {
+            let credential_path = data_dir.join(format!("credentials-{version}.json"));
+            let credentials: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&credential_path)?)?;
+
+            let config = JellyfinConfig {
+                url: credentials["url"]
+                    .as_str()
+                    .ok_or("credential URL missing")?
+                    .to_string(),
+                api_key: credentials["api_key"]
+                    .as_str()
+                    .ok_or("credential API key missing")?
+                    .to_string(),
+                user_id: credentials["user_id"]
+                    .as_str()
+                    .ok_or("credential user ID missing")?
+                    .to_string(),
+                request_timeout: Some("30s".to_string()),
+            };
+
+            eprintln!("Testing Jellyfin {version}");
+
+            let api = JellyfinApi::new(&config)?;
+            let library = api.load_library().await?;
+
+            let movies = library
+                .items
+                .iter()
+                .filter(|item| item.item_type == MediaType::Movie)
+                .count();
+            let series = library
+                .items
+                .iter()
+                .filter(|item| item.item_type == MediaType::Series)
+                .count();
+            let episodes = library
+                .items
+                .iter()
+                .filter(|item| item.item_type == MediaType::Episode)
+                .count();
+
+            assert_eq!(
+                (movies, series, episodes),
+                (1, 1, 2),
+                "unexpected inventory on Jellyfin {version}"
+            );
+
+            let actual_paths: HashSet<&str> = library
+                .items
+                .iter()
+                .map(|item| item.path.as_str())
+                .filter(|path| expected_paths.contains(path))
+                .collect();
+
+            assert_eq!(
+                actual_paths, expected_paths,
+                "expected media paths missing on Jellyfin {version}"
+            );
+
+            eprintln!("  load_library: PASS");
+
+            let next_up = api.load_next_up().await?;
+            eprintln!("  load_next_up: PASS ({} items)", next_up.len());
+
+            let sessions = api.load_sessions().await?;
+            assert!(
+                sessions.is_array(),
+                "/Sessions did not return an array on Jellyfin {version}"
+            );
+            eprintln!("  load_sessions: PASS");
+
+            let mut invalid_config = config.clone();
+            invalid_config.api_key = "jpc-deliberately-invalid-token".to_string();
+            let invalid_api = JellyfinApi::new(&invalid_config)?;
+
+            assert!(
+                invalid_api.load_library().await.is_err(),
+                "invalid API key unexpectedly succeeded on Jellyfin {version}"
+            );
+            eprintln!("  invalid API key: PASS");
+        }
+
+        eprintln!("Live Jellyfin compatibility test passed.");
+        Ok(())
+    }
 }
