@@ -104,7 +104,8 @@ impl ViewFilesystem {
     }
 
     fn request_allowed(&self, req: &Request) -> bool {
-        read_lock(&self.access, "ViewFilesystem.access").allows_uid(req.uid())
+        req.uid()
+            .is_some_and(|uid| read_lock(&self.access, "ViewFilesystem.access").allows_uid(uid))
     }
 
     pub fn set_availability_manager(
@@ -1587,7 +1588,14 @@ impl ViewFilesystem {
 }
 
 impl Filesystem for ViewFilesystem {
-    fn open(&self, req: &Request, ino: INodeNo, _flags: fuser::OpenFlags, reply: fuser::ReplyOpen) {
+    fn open(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _flags: fuser::OpenFlags,
+        _is_flock_owner: bool,
+        reply: fuser::ReplyOpen,
+    ) {
         if !self.request_allowed(req) {
             reply.error(fuser::Errno::EACCES);
             return;
@@ -7078,12 +7086,11 @@ mod tests {
                     return None;
                 };
 
-                let implements_filesystem =
-                    item_impl.trait_.as_ref().is_some_and(|(_, path, _)| {
-                        path.segments
-                            .last()
-                            .is_some_and(|segment| segment.ident == "Filesystem")
-                    });
+                let implements_filesystem = item_impl.trait_.as_ref().is_some_and(|(path, _)| {
+                    path.segments
+                        .last()
+                        .is_some_and(|segment| segment.ident == "Filesystem")
+                });
 
                 let implements_view_filesystem = matches!(
                     &*item_impl.self_ty,

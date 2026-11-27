@@ -1268,7 +1268,6 @@ mod tests {
         io_stats::IoStats,
         jellyfin::{MediaItem, MediaLibrary, MediaType},
     };
-    use filetime::FileTime;
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
@@ -1687,11 +1686,10 @@ mod tests {
             .modified()
             .unwrap();
 
-        filetime::set_file_mtime(
-            cache_master_dir.join("unchanged.mkv"),
-            FileTime::from_system_time(unchanged_modified),
-        )
-        .unwrap();
+        std::fs::File::open(cache_master_dir.join("unchanged.mkv"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(unchanged_modified))
+            .unwrap();
 
         std::fs::write(cache_master_dir.join("refresh.mkv"), b"stale").unwrap();
 
@@ -2601,11 +2599,10 @@ mod tests {
             .modified()
             .unwrap();
 
-        filetime::set_file_mtime(
-            cache_master_dir.join("unchanged.mkv"),
-            FileTime::from_system_time(unchanged_modified),
-        )
-        .unwrap();
+        std::fs::File::open(cache_master_dir.join("unchanged.mkv"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(unchanged_modified))
+            .unwrap();
 
         std::fs::write(cache_master_dir.join("refresh.mkv"), b"stale").unwrap();
 

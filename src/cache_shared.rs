@@ -793,11 +793,10 @@ share_cached_files_across_views: false
 
         // Both the actual cached file and its inventory timestamp may differ
         // from the master by up to the shared two-second tolerance.
-        filetime::set_file_mtime(
-            &cached,
-            filetime::FileTime::from_system_time(within_tolerance),
-        )
-        .unwrap();
+        std::fs::File::open(&cached)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(within_tolerance))
+            .unwrap();
         let cached_modified = std::fs::metadata(&cached).unwrap().modified().unwrap();
 
         let mut inventory = SharedCacheInventory::new();
@@ -816,19 +815,17 @@ share_cached_files_across_views: false
         assert!(inventory.has_verified_alternative_for_cache(&media, &cache_b, &master));
 
         // A cached file outside the tolerance must not be accepted.
-        filetime::set_file_mtime(
-            &cached,
-            filetime::FileTime::from_system_time(outside_tolerance),
-        )
-        .unwrap();
+        std::fs::File::open(&cached)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(outside_tolerance))
+            .unwrap();
         assert!(!inventory.has_verified_alternative_for_cache(&media, &cache_b, &master));
 
         // The inventory timestamp must independently satisfy the tolerance.
-        filetime::set_file_mtime(
-            &cached,
-            filetime::FileTime::from_system_time(within_tolerance),
-        )
-        .unwrap();
+        std::fs::File::open(&cached)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(within_tolerance))
+            .unwrap();
         let mut stale_inventory = SharedCacheInventory::new();
         stale_inventory
             .add_copy(

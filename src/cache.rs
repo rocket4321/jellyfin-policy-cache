@@ -690,10 +690,8 @@ impl CacheStore {
                 ));
             }
 
-            filetime::set_file_mtime(
-                &temporary,
-                filetime::FileTime::from_system_time(source_modified),
-            )?;
+            std::fs::File::open(&temporary)?
+                .set_times(std::fs::FileTimes::new().set_modified(source_modified))?;
 
             temporary_file.sync_all()?;
             drop(temporary_file);

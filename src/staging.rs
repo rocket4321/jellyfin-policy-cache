@@ -685,8 +685,8 @@ impl StagingCache {
         if entry.atime_persisted_at.elapsed() >= ACCESS_TIME_PERSIST_INTERVAL {
             entry.atime_persisted_at = Instant::now();
 
-            if let Err(error) =
-                filetime::set_file_atime(path, filetime::FileTime::from_system_time(now))
+            if let Err(error) = std::fs::File::open(path)
+                .and_then(|file| file.set_times(std::fs::FileTimes::new().set_accessed(now)))
             {
                 debug!(
                     "Could not persist access time for {}: {error}",
@@ -969,7 +969,8 @@ impl StagingCache {
             writer.sync_all().map_err(CopyError::io)?;
             drop(writer);
 
-            filetime::set_file_mtime(&temporary, filetime::FileTime::from_system_time(modified))
+            std::fs::File::open(&temporary)
+                .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(modified)))
                 .map_err(CopyError::io)?;
 
             if self.should_cancel(job) {

@@ -2888,11 +2888,10 @@ mod tests {
             let cache_path = cache_root.join("master-a").join(&relative_path);
             std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
             std::fs::write(&cache_path, b"12345").unwrap();
-            filetime::set_file_mtime(
-                &cache_path,
-                filetime::FileTime::from_system_time(master_modified),
-            )
-            .unwrap();
+            std::fs::File::open(&cache_path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(master_modified))
+                .unwrap();
 
             let metadata = std::fs::metadata(&cache_path).unwrap();
             inventory
@@ -2979,7 +2978,9 @@ mod tests {
             let path = root.join("master-a").join(&relative_path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, b"matching-content").unwrap();
-            filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(master_modified))
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(master_modified))
                 .unwrap();
 
             let metadata = std::fs::metadata(&path).unwrap();
@@ -4263,8 +4264,11 @@ mod tests {
         let master_file = master_dir.join("existing.mkv");
         std::fs::write(&master_file, b"master").unwrap();
 
-        let master_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-        filetime::set_file_mtime(&master_file, master_mtime).unwrap();
+        let master_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(&master_file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(master_mtime))
+            .unwrap();
 
         let cache_file = cache_dir
             .join("test_master")
@@ -4273,8 +4277,11 @@ mod tests {
         std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
         std::fs::write(&cache_file, b"cached").unwrap();
 
-        let cache_mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
-        filetime::set_file_mtime(&cache_file, cache_mtime).unwrap();
+        let cache_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::open(&cache_file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(cache_mtime))
+            .unwrap();
 
         let master = MasterConfig {
             exclude: Vec::new(),
@@ -4409,9 +4416,7 @@ mod tests {
         assert_eq!(copied_size, 6);
         assert_eq!(std::fs::read(&cache_file).unwrap(), b"master");
         assert_eq!(
-            filetime::FileTime::from_last_modification_time(
-                &std::fs::metadata(&cache_file).unwrap()
-            ),
+            std::fs::metadata(&cache_file).unwrap().modified().unwrap(),
             master_mtime
         );
 
