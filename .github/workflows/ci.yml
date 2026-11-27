@@ -40,6 +40,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Show Rust toolchain and lockfile
+        run: |
+          cargo --version
+          rustc --version
+          grep -A 2 -E '^name = "(url|form_urlencoded)"$' Cargo.lock
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
 
