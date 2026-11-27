@@ -3,6 +3,7 @@ name = "jellyfin-policy-cache"
 version = "0.1.41"
 edition = "2024"
 rust-version = "1.88"
+license = "AGPL-3.0-only"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

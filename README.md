@@ -3492,3 +3492,15 @@ When a staged file becomes selected for a policy cache, it can be promoted into 
 - `reload full` applies configuration changes.
 - `reload full force` retains its existing reload-force behavior. It does not bypass the cache reconciliation deletion limit.
 - Staging cache definitions are applied on `reload full`: limits and copy settings update in place; a changed `path` creates a new staging cache object (copies in flight on the old one finish or cancel on their own). A reload fails before changing any view if a staging directory cannot be created.
+
+## License
+
+This project is licensed under the GNU Affero General Public License
+version 3.0 only (AGPL-3.0-only). See [LICENSE](LICENSE).
+
+The AGPL permits commercial use. It requires source-code availability
+under its terms in the circumstances described in the license,
+including when users interact remotely with a modified version.
+
+This project is independent of Jellyfin and is not affiliated with
+or endorsed by the Jellyfin project.
