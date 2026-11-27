@@ -1956,13 +1956,13 @@ mod tests {
             equal_priority_diff
                 .removed
                 .iter()
-                .any(|entry| { entry.1 == *"media/refresh.mkv" })
+                .any(|entry| { entry.1 == std::path::Path::new("media/refresh.mkv") })
         );
         assert!(
             equal_priority_diff
                 .removed
                 .iter()
-                .any(|entry| { entry.1 == *"media/removed.mkv" })
+                .any(|entry| { entry.1 == std::path::Path::new("media/removed.mkv") })
         );
 
         // A higher-priority candidate must win even when another file

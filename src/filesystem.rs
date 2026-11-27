@@ -3041,7 +3041,9 @@ mod tests {
                 .unwrap()
                 .nodes
                 .values()
-                .any(|node| { node.relative_path == *"Movies/Test/movie.mkv" })
+                .any(|node| {
+                    node.relative_path == std::path::Path::new("Movies/Test/movie.mkv")
+                })
         );
     }
     #[test]
@@ -3116,7 +3118,7 @@ mod tests {
 
         let movie = nodes
             .values()
-            .find(|node| node.relative_path == *"Movies/Test/movie.mkv")
+            .find(|node| node.relative_path == std::path::Path::new("Movies/Test/movie.mkv"))
             .unwrap();
 
         assert_eq!(movie.attr.uid, 1234);
@@ -3205,7 +3207,7 @@ mod tests {
 
             let old = nodes
                 .values()
-                .find(|node| node.relative_path == *"Movies/old.mkv")
+                .find(|node| node.relative_path == std::path::Path::new("Movies/old.mkv"))
                 .expect("initial old.mkv node should exist");
 
             old.ino
@@ -3218,13 +3220,13 @@ mod tests {
 
         let refreshed_old_inode = nodes
             .values()
-            .find(|node| node.relative_path == *"Movies/old.mkv")
+            .find(|node| node.relative_path == std::path::Path::new("Movies/old.mkv"))
             .expect("refreshed old.mkv node should exist")
             .ino;
 
         let new_inode = nodes
             .values()
-            .find(|node| node.relative_path == *"Movies/new.mkv")
+            .find(|node| node.relative_path == std::path::Path::new("Movies/new.mkv"))
             .expect("new.mkv node should exist")
             .ino;
 
@@ -3443,12 +3445,16 @@ mod tests {
 
         let movie = nodes
             .values()
-            .find(|node| node.mapping_index == 0 && node.relative_path == *"foo.mkv")
+            .find(|node| {
+                node.mapping_index == 0 && node.relative_path == std::path::Path::new("foo.mkv")
+            })
             .expect("movie mapping must retain foo.mkv");
 
         let tv = nodes
             .values()
-            .find(|node| node.mapping_index == 1 && node.relative_path == *"foo.mkv")
+            .find(|node| {
+                node.mapping_index == 1 && node.relative_path == std::path::Path::new("foo.mkv")
+            })
             .expect("TV mapping must retain foo.mkv");
 
         assert_ne!(movie.ino, tv.ino);
@@ -3539,12 +3545,16 @@ mod tests {
 
         let movie = nodes
             .values()
-            .find(|node| node.mapping_index == 0 && node.relative_path == *"foo.mkv")
+            .find(|node| {
+                node.mapping_index == 0 && node.relative_path == std::path::Path::new("foo.mkv")
+            })
             .expect("snapshot must restore movie foo.mkv");
 
         let tv = nodes
             .values()
-            .find(|node| node.mapping_index == 1 && node.relative_path == *"foo.mkv")
+            .find(|node| {
+                node.mapping_index == 1 && node.relative_path == std::path::Path::new("foo.mkv")
+            })
             .expect("snapshot must restore TV foo.mkv");
 
         assert_ne!(movie.ino, tv.ino);
