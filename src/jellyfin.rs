@@ -400,9 +400,7 @@ mod tests {
         .collect();
 
         let selected_version = match std::env::var("JPC_JELLYFIN_VERSION") {
-            Ok(version) if ["10.11.11", "12.0.0"].contains(&version.as_str()) => {
-                Some(version)
-            }
+            Ok(version) if ["10.11.11", "12.0.0"].contains(&version.as_str()) => Some(version),
             Ok(version) => {
                 return Err(format!("Unsupported JPC_JELLYFIN_VERSION: {version}").into());
             }
@@ -410,14 +408,11 @@ mod tests {
             Err(error) => return Err(error.into()),
         };
 
-        for version in ["10.11.11", "12.0.0"]
-            .into_iter()
-            .filter(|version| {
-                selected_version
-                    .as_deref()
-                    .is_none_or(|selected| selected == *version)
-            })
-        {
+        for version in ["10.11.11", "12.0.0"].into_iter().filter(|version| {
+            selected_version
+                .as_deref()
+                .is_none_or(|selected| selected == *version)
+        }) {
             let credential_path = data_dir.join(format!("credentials-{version}.json"));
             let credentials: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&credential_path)?)?;
