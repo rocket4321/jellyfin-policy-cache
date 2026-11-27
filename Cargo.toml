@@ -13,7 +13,7 @@ libc = "0.2.189"
 sd-notify = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-tls"] }
 regex = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "process", "io-util"] }
 chrono = { version = "0.4", features = ["serde"] }
