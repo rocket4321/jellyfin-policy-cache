@@ -29,6 +29,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install cargo-about
+        run: cargo install --locked --features cli cargo-about
+
+      - name: Generate third-party license report
+        run: cargo about generate about.hbs > THIRD-PARTY-LICENSES.html
+
       - name: Test
         run: |
           echo user_allow_other | sudo tee -a /etc/fuse.conf
@@ -40,7 +46,7 @@ jobs:
           name="jellyfin-policy-cache-${GITHUB_REF_NAME}-x86_64-linux"
           mkdir -p "dist/$name"
           cp target/release/jellyfin-policy-cache README.md config.sample.yaml "dist/$name/"
-          cp LICENSE* CHANGELOG.md "dist/$name/" 2>/dev/null || true
+          cp LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "dist/$name/"
           tar -C dist -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 
@@ -49,4 +55,5 @@ jobs:
           files: |
             jellyfin-policy-cache-*.tar.gz
             jellyfin-policy-cache-*.tar.gz.sha256
+            THIRD-PARTY-LICENSES.html
           generate_release_notes: true
