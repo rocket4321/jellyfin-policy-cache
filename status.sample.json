@@ -1,0 +1,200 @@
+{
+  "automatic_refresh_enabled": false,
+  "cache_validations": {
+    "cache_main": {
+      "checked_at": "2026-11-24T04:01:51.518704678Z",
+      "files_checked": 579,
+      "invalid_files": 0,
+      "last_attempt_at": "2026-11-24T04:01:51.690030187Z",
+      "last_attempt_message": null,
+      "last_attempt_outcome": "succeeded",
+      "missing_files": 0,
+      "modified_mismatches": 0,
+      "permission_errors": 0,
+      "size_mismatches": 0,
+      "unreadable_files": 0,
+      "valid_files": 579
+    }
+  },
+  "caches": [
+    {
+      "file_count": 600,
+      "id": "cache_main",
+      "path": "/media/ext2/jellyfin-policy-cache",
+      "size": 571336602276
+    },
+    {
+      "file_count": 0,
+      "id": "staging_main",
+      "path": "/media/ext2/jellyfin-policy-cache-stage",
+      "size": 0
+    }
+  ],
+  "full_reload_error": null,
+  "io_stats": {
+    "bytes_copied": 20902420401,
+    "cache_read_bytes": 557056,
+    "cache_read_errors": 0,
+    "cache_read_throughput_bytes_per_sec": 323687410.9876471,
+    "cache_read_time_ms": 1,
+    "cache_reads": 34,
+    "copy_errors": 0,
+    "copy_throughput_bytes_per_sec": 152533543.3780875,
+    "copy_time_ms": 137034,
+    "files_copied": 21,
+    "master_read_bytes": 32768,
+    "master_read_errors": 0,
+    "master_read_throughput_bytes_per_sec": 862885.2710450668,
+    "master_read_time_ms": 37,
+    "master_reads": 2,
+    "peak_active_cache_reads": 1,
+    "peak_active_copies": 1,
+    "peak_active_master_reads": 1
+  },
+  "masters": [
+    {
+      "availability_state": "available",
+      "id": "jellyfin_main",
+      "idle_deactivations": 0,
+      "idle_seconds": 22,
+      "jellyfin_library_snapshot": {
+        "last_attempt_at": "2026-11-24T04:02:25.749888984Z",
+        "last_attempt_message": null,
+        "last_attempt_outcome": "success",
+        "last_successful_save_at": "2026-11-24T04:03:22.595299206Z"
+      },
+      "last_detected_at": "2026-11-24T04:03:22.648797239Z",
+      "last_detected_online": true,
+      "last_transition_at": "2026-11-24T04:03:22.648797836Z",
+      "library_snapshot_saved_at": "2026-11-23T23:14:43.300576347Z",
+      "library_source": "live",
+      "manual_offline": false,
+      "master_metadata_snapshot": {
+        "last_attempt_at": "2026-11-24T04:02:25.749889680Z",
+        "last_attempt_message": null,
+        "last_attempt_outcome": "success",
+        "last_successful_save_at": "2026-11-24T04:03:22.595299206Z"
+      },
+      "orchestrator_started": false
+    }
+  ],
+  "namespace_scans": [
+    {
+      "completed_at": "2026-11-24T04:02:25.420568050Z",
+      "directory_cycles": 0,
+      "entries_discovered": 30061,
+      "error": null,
+      "outcome": "success",
+      "skipped_entries": 0,
+      "target": "reflection:reflect_exfat3"
+    }
+  ],
+  "next_scheduled_refresh_in": null,
+  "next_scheduled_refresh_utc": null,
+  "pid": 215193,
+  "playback_gate": {
+    "matches_total": 0,
+    "oldest_wait_seconds": 0,
+    "pending": 0,
+    "poll_errors_total": 0,
+    "timeouts_total": 0
+  },
+  "reconciliation_error": null,
+  "reflections": [
+    {
+      "id": "reflect_exfat3",
+      "master": "jellyfin_main",
+      "mount": "/media/jpc-exfat3",
+      "mounted": true
+    }
+  ],
+  "refresh": null,
+  "staging_caches": [
+    {
+      "bytes_copied": 0,
+      "copies_cancelled": 0,
+      "copies_completed": 0,
+      "copies_failed": 0,
+      "copies_in_progress": 0,
+      "copies_skipped": 0,
+      "copies_started": 0,
+      "evictions": 0,
+      "handles_swapped": 0,
+      "id": "staging_main",
+      "last_error": null,
+      "masters": [
+        {
+          "id": "jellyfin_main",
+          "idle_deactivations": 0,
+          "idle_seconds": 22
+        }
+      ],
+      "path": "/media/ext2/jellyfin-policy-cache-stage",
+      "promotions": 0,
+      "staged_bytes": 0,
+      "staged_files": 0
+    }
+  ],
+  "started_at": "2026-11-23T20:00:40.123260494-08:00",
+  "state": "Running",
+  "uptime": "5m 22s",
+  "views": [
+    {
+      "actual_count": 330,
+      "cache": "cache_main",
+      "cached_count": 309,
+      "id": "view_mobile_size_limited_1",
+      "master": "jellyfin_main",
+      "mount": "/media/jpc-mobile1",
+      "mount_check": {
+        "checked_at": "2026-11-24T04:02:25.747528454Z",
+        "checks_run": 30,
+        "elapsed_ms": 23,
+        "findings": [],
+        "state": "passed"
+      },
+      "mounted": true,
+      "selected_count": 330
+    },
+    {
+      "actual_count": 45,
+      "cache": "cache_main",
+      "cached_count": 45,
+      "id": "view_mobile_size_limited_2",
+      "master": "jellyfin_main",
+      "mount": "/media/ext1/syncthing/upnext2/test",
+      "mount_check": {
+        "checked_at": "2026-11-24T04:02:25.747555459Z",
+        "checks_run": 30,
+        "elapsed_ms": 3,
+        "findings": [],
+        "state": "passed"
+      },
+      "mounted": true,
+      "selected_count": 45
+    },
+    {
+      "actual_count": 485,
+      "cache": "cache_main",
+      "cached_count": 476,
+      "id": "view_main",
+      "master": "jellyfin_main",
+      "mount": "/media/jpc-main",
+      "mount_check": {
+        "checked_at": "2026-11-24T04:02:25.747595336Z",
+        "checks_run": 30,
+        "elapsed_ms": 24,
+        "findings": [
+          {
+            "check": "coverage",
+            "detail": "1 of 486 selected items are not in the namespace (no path mapping, or duplicate paths)",
+            "severity": "warn"
+          }
+        ],
+        "state": "warning"
+      },
+      "mounted": true,
+      "selected_count": 486
+    }
+  ]
+}

@@ -1,0 +1,1996 @@
+use crate::config::{
+    ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig, CommandSpec, ManualCommandPolicy,
+    MasterAvailabilityConfig, parse_duration,
+};
+use chrono::{DateTime, Utc};
+use std::{
+    collections::HashMap,
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    process::Command,
+    sync::Mutex as AsyncMutex,
+    task::JoinHandle,
+    time::timeout as tokio_timeout,
+};
+
+#[derive(Debug, Clone)]
+pub struct MasterAvailabilitySnapshot {
+    pub id: String,
+    pub state: String,
+    pub manual_offline: bool,
+    pub orchestrator_started: bool,
+    pub last_transition_at: Option<DateTime<Utc>>,
+    pub last_detected_online: Option<bool>,
+    pub last_detected_at: Option<DateTime<Utc>>,
+    /// Seconds since the master last had an active file lease. `None` while
+    /// leases are held or when idle tracking has not started.
+    pub idle_seconds: Option<u64>,
+    /// Count of automatic idle deactivations since this process started.
+    pub idle_deactivations: u64,
+}
+
+#[derive(Default)]
+struct MasterState {
+    state: String,
+    manual_offline: bool,
+    orchestrator_started: bool,
+    active_leases: usize,
+    last_transition_at: Option<DateTime<Utc>>,
+    last_detected_online: Option<bool>,
+    last_detected_at: Option<DateTime<Utc>>,
+    idle_since: Option<std::time::Instant>,
+    idle_deactivations: u64,
+}
+#[derive(Clone)]
+struct MasterAvailabilitySettings {
+    config: MasterAvailabilityConfig,
+    paths: Vec<PathBuf>,
+}
+
+struct AvailabilitySettings {
+    global: Arc<AvailabilityConfig>,
+    masters: HashMap<String, Arc<MasterAvailabilitySettings>>,
+}
+
+struct MasterEntry {
+    // Serializes activation, manual state changes, and shutdown.
+    operation: AsyncMutex<()>,
+    // Protects only short-lived state snapshots/updates, never external commands.
+    state: AsyncMutex<MasterState>,
+}
+
+pub struct MasterAvailabilityManager {
+    settings: std::sync::RwLock<AvailabilitySettings>,
+    // Entries are retained after removal so outstanding leases can be released.
+    entries: Mutex<HashMap<String, Arc<MasterEntry>>>,
+}
+
+fn settings_read_lock(
+    lock: &std::sync::RwLock<AvailabilitySettings>,
+) -> std::sync::RwLockReadGuard<'_, AvailabilitySettings> {
+    lock.read().unwrap_or_else(|poisoned| {
+        tracing::error!("Recovering poisoned master availability settings read lock");
+        poisoned.into_inner()
+    })
+}
+
+fn settings_write_lock(
+    lock: &std::sync::RwLock<AvailabilitySettings>,
+) -> std::sync::RwLockWriteGuard<'_, AvailabilitySettings> {
+    lock.write().unwrap_or_else(|poisoned| {
+        tracing::error!("Recovering poisoned master availability settings write lock");
+        poisoned.into_inner()
+    })
+}
+
+fn entries_lock(
+    lock: &Mutex<HashMap<String, Arc<MasterEntry>>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, Arc<MasterEntry>>> {
+    lock.lock().unwrap_or_else(|poisoned| {
+        tracing::error!("Recovering poisoned master availability entries lock");
+        poisoned.into_inner()
+    })
+}
+
+impl MasterAvailabilityManager {
+    pub fn new(global: AvailabilityConfig) -> Self {
+        Self {
+            settings: std::sync::RwLock::new(AvailabilitySettings {
+                global: Arc::new(global),
+                masters: HashMap::new(),
+            }),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn register_master(
+        &self,
+        id: impl Into<String>,
+        config: MasterAvailabilityConfig,
+        paths: Vec<PathBuf>,
+    ) {
+        let id = id.into();
+
+        {
+            let mut entries = entries_lock(&self.entries);
+            entries.entry(id.clone()).or_insert_with(|| {
+                Arc::new(MasterEntry {
+                    operation: AsyncMutex::new(()),
+                    state: AsyncMutex::new(MasterState {
+                        state: "unknown".into(),
+                        ..Default::default()
+                    }),
+                })
+            });
+        }
+
+        settings_write_lock(&self.settings)
+            .masters
+            .insert(id, Arc::new(MasterAvailabilitySettings { config, paths }));
+    }
+
+    pub fn replace_configuration(
+        &self,
+        global: AvailabilityConfig,
+        masters: Vec<(String, MasterAvailabilityConfig, Vec<PathBuf>)>,
+    ) {
+        let new_masters: HashMap<_, _> = masters
+            .into_iter()
+            .map(|(id, config, paths)| (id, Arc::new(MasterAvailabilitySettings { config, paths })))
+            .collect();
+
+        {
+            let mut entries = entries_lock(&self.entries);
+
+            for id in new_masters.keys() {
+                entries.entry(id.clone()).or_insert_with(|| {
+                    Arc::new(MasterEntry {
+                        operation: AsyncMutex::new(()),
+                        state: AsyncMutex::new(MasterState {
+                            state: "unknown".into(),
+                            ..Default::default()
+                        }),
+                    })
+                });
+            }
+        }
+
+        // Publish the new global and per-master configuration together.
+        // Existing MasterEntry objects and their runtime state are preserved.
+        *settings_write_lock(&self.settings) = AvailabilitySettings {
+            global: Arc::new(global),
+            masters: new_masters,
+        };
+    }
+
+    fn entry(&self, id: &str) -> Result<Arc<MasterEntry>, String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("unknown master '{id}'"))
+    }
+
+    fn settings_for(
+        &self,
+        id: &str,
+    ) -> Result<(Arc<AvailabilityConfig>, Arc<MasterAvailabilitySettings>), String> {
+        let settings = settings_read_lock(&self.settings);
+
+        let master = settings
+            .masters
+            .get(id)
+            .ok_or_else(|| format!("unknown master '{id}'"))?;
+
+        Ok((Arc::clone(&settings.global), Arc::clone(master)))
+    }
+
+    /// Whether playback-read matching may trigger automatic activation.
+    pub fn playback_read_activation_enabled(&self, id: &str) -> Result<bool, String> {
+        let (global, master) = self.settings_for(id)?;
+        Ok(global.enabled
+            && master.config.enabled
+            && master.config.activation == crate::config::ActivationPolicy::OnReadMiss)
+    }
+
+    /// Return the manual-offline flag without probing or changing master state.
+    pub async fn is_manual_offline(&self, id: &str) -> Result<bool, String> {
+        let entry = self.entry(id)?;
+        let _ = self.settings_for(id)?;
+        let state = entry.state.lock().await;
+        Ok(state.manual_offline)
+    }
+
+    pub async fn statuses(&self) -> Vec<MasterAvailabilitySnapshot> {
+        let ids: Vec<String> = settings_read_lock(&self.settings)
+            .masters
+            .keys()
+            .cloned()
+            .collect();
+
+        let entries: Vec<_> = {
+            let entries = entries_lock(&self.entries);
+            ids.into_iter()
+                .filter_map(|id| entries.get(&id).map(|entry| (id, Arc::clone(entry))))
+                .collect()
+        };
+
+        let mut result = Vec::with_capacity(entries.len());
+
+        for (id, entry) in entries {
+            // Do not probe mounts here: status queries must remain responsive during wake/shutdown.
+            let state = entry.state.lock().await;
+
+            result.push(MasterAvailabilitySnapshot {
+                id,
+                state: state.state.clone(),
+                manual_offline: state.manual_offline,
+                orchestrator_started: state.orchestrator_started,
+                last_transition_at: state.last_transition_at,
+                last_detected_online: state.last_detected_online,
+                last_detected_at: state.last_detected_at,
+                idle_seconds: if state.active_leases == 0 {
+                    state.idle_since.map(|since| since.elapsed().as_secs())
+                } else {
+                    None
+                },
+                idle_deactivations: state.idle_deactivations,
+            });
+        }
+
+        result
+    }
+
+    pub async fn activation_policy_async(&self, id: &str) -> Result<ActivationPolicy, String> {
+        let (_, master) = self.settings_for(id)?;
+        Ok(master.config.activation)
+    }
+
+    pub async fn set_manual_offline(&self, id: &str) -> Result<(), String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+
+        // Check that the master still exists in the active configuration.
+        let _ = self.settings_for(id)?;
+
+        let mut state = entry.state.lock().await;
+        state.manual_offline = true;
+        state.state = "manual_offline".into();
+        state.last_transition_at = Some(Utc::now());
+
+        Ok(())
+    }
+
+    pub async fn set_manual_online(&self, id: &str) -> Result<(), String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        let (global, master) = self.settings_for(id)?;
+        let config = &master.config;
+        let paths = master.paths.as_slice();
+
+        if !global.enabled {
+            return Err("master availability orchestration is disabled".into());
+        }
+
+        if !config.enabled {
+            return Err(format!("availability is disabled for master '{id}'"));
+        }
+
+        let ready = readiness_ready(id, "status-readiness", &global.readiness, &paths).await;
+
+        let mut state = entry.state.lock().await;
+        state.last_detected_online = Some(ready);
+        state.last_detected_at = Some(Utc::now());
+
+        if !ready {
+            state.manual_offline = true;
+            state.state = "manual_offline".into();
+            state.last_transition_at = Some(Utc::now());
+
+            return Err(format!(
+                "master '{id}' mount test failed; master remains manually offline"
+            ));
+        }
+
+        state.manual_offline = false;
+        state.state = "available".into();
+        state.last_transition_at = Some(Utc::now());
+
+        Ok(())
+    }
+
+    pub async fn ensure_online(&self, id: &str, manual: bool) -> Result<(), String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        let (global, master) = self.settings_for(id)?;
+        let config = &master.config;
+        let paths = master.paths.as_slice();
+
+        self.ensure_online_serialized(id, manual, &entry, &global, &config, &paths)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn ensure_online_and_acquire_lease(
+        &self,
+        id: &str,
+        manual: bool,
+    ) -> Result<(), String> {
+        self.ensure_online_and_acquire_lease_with_activation(id, manual)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn ensure_online_and_acquire_lease_with_activation(
+        &self,
+        id: &str,
+        manual: bool,
+    ) -> Result<bool, String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        let (global, master) = self.settings_for(id)?;
+        let config = &master.config;
+        let paths = master.paths.as_slice();
+
+        let was_woken = self
+            .ensure_online_serialized(id, manual, &entry, &global, &config, &paths)
+            .await?;
+
+        let mut state = entry.state.lock().await;
+        state.active_leases = state.active_leases.saturating_add(1);
+        state.idle_since = None;
+
+        Ok(was_woken)
+    }
+
+    /// Acquire a file lease only if the master is already ready.
+    ///
+    /// This method never runs lifecycle commands. It is intended for
+    /// cache fallback decisions where an offline master must remain offline.
+    pub async fn try_acquire_lease_if_online(&self, id: &str) -> Result<bool, String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        let (global, master) = self.settings_for(id)?;
+        let config = &master.config;
+        let paths = master.paths.as_slice();
+
+        if !global.enabled {
+            return Err("master availability orchestration is disabled".into());
+        }
+
+        if !config.enabled {
+            return Err(format!("availability is disabled for master '{id}'"));
+        }
+
+        {
+            let state = entry.state.lock().await;
+            if state.manual_offline {
+                return Ok(false);
+            }
+        }
+
+        let ready = readiness_ready(id, "availability-readiness", &global.readiness, &paths).await;
+
+        let mut state = entry.state.lock().await;
+        state.last_detected_online = Some(ready);
+        state.last_detected_at = Some(Utc::now());
+
+        if !ready {
+            state.state = "unavailable".into();
+            state.last_transition_at = Some(Utc::now());
+            return Ok(false);
+        }
+
+        state.state = "available".into();
+        state.last_transition_at = Some(Utc::now());
+        state.active_leases = state.active_leases.saturating_add(1);
+        state.idle_since = None;
+
+        Ok(true)
+    }
+
+    async fn ensure_online_serialized(
+        &self,
+        id: &str,
+        manual: bool,
+        entry: &MasterEntry,
+        global: &AvailabilityConfig,
+        config: &MasterAvailabilityConfig,
+        paths: &[PathBuf],
+    ) -> Result<bool, String> {
+        if !global.enabled {
+            return Err("master availability orchestration is disabled".into());
+        }
+
+        if !config.enabled {
+            return Err(format!("availability is disabled for master '{id}'"));
+        }
+
+        {
+            let state = entry.state.lock().await;
+            if state.manual_offline && !manual {
+                return Err(format!("master '{id}' is manually offline"));
+            }
+        }
+
+        let ready = readiness_ready(id, "activation-readiness", &global.readiness, paths).await;
+
+        {
+            let mut state = entry.state.lock().await;
+            state.last_detected_online = Some(ready);
+            state.last_detected_at = Some(Utc::now());
+
+            if ready {
+                if manual {
+                    state.manual_offline = false;
+                }
+
+                state.state = "available".into();
+                state.last_transition_at = Some(Utc::now());
+                return Ok(false);
+            }
+        }
+
+        let wake = config
+            .wake
+            .clone()
+            .ok_or_else(|| format!("master '{id}' is unavailable and has no wake command"))?;
+
+        let permitted = if manual {
+            wake.manual == ManualCommandPolicy::Enabled
+        } else {
+            wake.automatic == AutomaticCommandPolicy::Always
+        };
+
+        if !permitted {
+            let mut state = entry.state.lock().await;
+            state.state = if state.manual_offline {
+                "manual_offline"
+            } else {
+                "unavailable"
+            }
+            .into();
+            state.last_transition_at = Some(Utc::now());
+
+            return Err(format!(
+                "wake command policy does not permit activation of '{id}'"
+            ));
+        }
+
+        {
+            let mut state = entry.state.lock().await;
+            state.state = "starting".into();
+            state.last_transition_at = Some(Utc::now());
+        }
+
+        let activation_result: Result<bool, String> = async {
+            run_command(
+                id,
+                "activate",
+                &wake.command,
+                parse_duration(&wake.timeout)?,
+            )
+            .await?;
+
+            {
+                let mut state = entry.state.lock().await;
+                state.orchestrator_started = true;
+
+                if state.active_leases == 0 {
+                    state.idle_since = Some(std::time::Instant::now());
+                }
+            }
+
+            if let Some(verify) = wake.verify_command.as_ref() {
+                run_command(
+                    id,
+                    "activate-verify",
+                    verify,
+                    parse_duration(&wake.timeout)?,
+                )
+                .await?;
+            }
+
+            let timeout = parse_duration(&global.readiness.timeout)?;
+            let interval = parse_duration(&global.readiness.poll_interval)?;
+            let deadline = tokio::time::Instant::now() + timeout;
+
+            loop {
+                let ready =
+                    readiness_ready(id, "activation-readiness", &global.readiness, paths).await;
+
+                {
+                    let mut state = entry.state.lock().await;
+                    state.last_detected_online = Some(ready);
+                    state.last_detected_at = Some(Utc::now());
+                }
+
+                if ready {
+                    return Ok(true);
+                }
+
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("master '{id}' did not become ready before timeout"));
+                }
+
+                tokio::time::sleep(
+                    interval.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+                )
+                .await;
+            }
+        }
+        .await;
+
+        let mut state = entry.state.lock().await;
+
+        match activation_result {
+            Ok(was_woken) => {
+                state.manual_offline = false;
+                state.state = "available".into();
+                state.last_transition_at = Some(Utc::now());
+                Ok(was_woken)
+            }
+            Err(error) => {
+                state.state = if state.manual_offline {
+                    "manual_offline"
+                } else {
+                    "unavailable"
+                }
+                .into();
+                state.last_transition_at = Some(Utc::now());
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn shutdown_master(&self, id: &str, manual: bool) -> Result<(), String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        let (global, master) = self.settings_for(id)?;
+        let config = &master.config;
+        let paths = master.paths.as_slice();
+
+        if !global.enabled {
+            return Err("master availability orchestration is disabled".into());
+        }
+
+        if !config.enabled {
+            return Err(format!("availability is disabled for master '{id}'"));
+        }
+
+        let shutdown = config
+            .shutdown
+            .clone()
+            .ok_or_else(|| format!("master '{id}' has no shutdown command"))?;
+
+        {
+            let state = entry.state.lock().await;
+
+            if state.active_leases > 0 {
+                return Err(format!(
+                    "cannot shut down master '{id}': {} active file lease(s)",
+                    state.active_leases
+                ));
+            }
+
+            let permitted = if manual {
+                shutdown.manual == ManualCommandPolicy::Enabled
+            } else {
+                match shutdown.automatic {
+                    AutomaticCommandPolicy::Always => true,
+                    AutomaticCommandPolicy::Never => false,
+                    AutomaticCommandPolicy::WhenStarted => state.orchestrator_started,
+                }
+            };
+
+            if !permitted {
+                return Err(format!(
+                    "shutdown command policy does not permit deactivation of '{id}'"
+                ));
+            }
+        }
+
+        let command_timeout = parse_duration(&shutdown.timeout)?;
+        let deactivation_timeout = parse_duration(&global.deactivation.timeout)?;
+        let poll_interval = parse_duration(&global.readiness.poll_interval)?;
+
+        {
+            let mut state = entry.state.lock().await;
+            state.manual_offline = true;
+            state.state = "shutting_down".into();
+            state.last_transition_at = Some(Utc::now());
+        }
+
+        if let Err(error) = run_command(id, "deactivate", &shutdown.command, command_timeout).await
+        {
+            let mut state = entry.state.lock().await;
+
+            if !manual {
+                // A failed automatic attempt must not leave the manual override
+                // set; the next read can wake the master again.
+                state.manual_offline = false;
+            }
+
+            state.state = "shutdown_failed".into();
+            state.last_transition_at = Some(Utc::now());
+
+            return Err(format!("shutdown command for '{id}' failed: {error}"));
+        }
+
+        let deadline = tokio::time::Instant::now() + deactivation_timeout;
+
+        loop {
+            let ready =
+                readiness_ready(id, "deactivation-readiness", &global.readiness, &paths).await;
+
+            {
+                let mut state = entry.state.lock().await;
+                state.last_detected_online = Some(ready);
+                state.last_detected_at = Some(Utc::now());
+            }
+
+            if !ready {
+                let verification = match shutdown.verify_command.as_ref() {
+                    None => Ok(()),
+                    Some(command) => {
+                        let now = tokio::time::Instant::now();
+
+                        if now >= deadline {
+                            Err("deactivation deadline reached before verification".to_string())
+                        } else {
+                            run_command(
+                                id,
+                                "deactivate-verify",
+                                command,
+                                command_timeout.min(deadline.saturating_duration_since(now)),
+                            )
+                            .await
+                        }
+                    }
+                };
+
+                if verification.is_ok() {
+                    let mut state = entry.state.lock().await;
+
+                    if manual {
+                        state.state = "manual_offline".into();
+                    } else {
+                        // Automatic (idle) deactivation must not leave the manual
+                        // override set, or later reads could never reactivate the
+                        // master.
+                        state.manual_offline = false;
+                        state.state = "offline".into();
+                        state.idle_deactivations = state.idle_deactivations.saturating_add(1);
+                    }
+
+                    state.orchestrator_started = false;
+                    state.idle_since = None;
+                    state.last_transition_at = Some(Utc::now());
+
+                    return Ok(());
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+
+            if now >= deadline {
+                let mut state = entry.state.lock().await;
+
+                if !manual {
+                    state.manual_offline = false;
+                }
+
+                state.state = "shutdown_unconfirmed".into();
+                state.last_transition_at = Some(Utc::now());
+
+                return Err(format!(
+                    "shutdown of master '{id}' was requested, but deactivation could not be confirmed before timeout"
+                ));
+            }
+
+            tokio::time::sleep(poll_interval.min(deadline.saturating_duration_since(now))).await;
+        }
+    }
+
+    pub async fn acquire_lease(&self, id: &str) -> Result<(), String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+
+        // Reject new leases for masters removed by a reload.
+        let _ = self.settings_for(id)?;
+
+        let mut state = entry.state.lock().await;
+
+        if state.manual_offline {
+            return Err(format!(
+                "cannot acquire file lease for master '{id}': master is offline or shutting down"
+            ));
+        }
+
+        state.active_leases = state.active_leases.saturating_add(1);
+        state.idle_since = None;
+        Ok(())
+    }
+
+    pub async fn release_lease(&self, id: &str) -> Result<(), String> {
+        // Deliberately do not require active configuration here:
+        // a lease acquired before removal must still be releasable.
+        let entry = self.entry(id)?;
+        let mut state = entry.state.lock().await;
+
+        if state.active_leases == 0 {
+            return Err(format!("master '{id}' has no active lease to release"));
+        }
+
+        state.active_leases -= 1;
+
+        if state.active_leases == 0 {
+            state.idle_since = Some(std::time::Instant::now());
+        }
+
+        Ok(())
+    }
+
+    /// Deactivate automatically activated masters that have no file leases.
+    ///
+    /// `shutdown.idle_delay` is an optional grace period and defaults to zero.
+    /// Called periodically by the main loop. Only masters started by this
+    /// orchestrator are eligible for idle deactivation. After a failed attempt
+    /// the idle timer restarts so the command is not retried every tick.
+    pub async fn deactivate_idle_masters(&self) -> Vec<(String, Result<(), String>)> {
+        let candidates: Vec<(String, Duration)> = {
+            let settings = settings_read_lock(&self.settings);
+
+            if !settings.global.enabled {
+                return Vec::new();
+            }
+
+            settings
+                .masters
+                .iter()
+                .filter(|(_, master)| master.config.enabled)
+                .filter_map(|(id, master)| {
+                    let shutdown = master.config.shutdown.as_ref()?;
+                    if matches!(shutdown.automatic, AutomaticCommandPolicy::Never) {
+                        return None;
+                    }
+
+                    let delay = master.config.idle_delay().unwrap_or(Duration::ZERO);
+                    Some((id.clone(), delay))
+                })
+                .collect()
+        };
+
+        let mut results = Vec::new();
+
+        for (id, delay) in candidates {
+            let Ok(entry) = self.entry(&id) else {
+                continue;
+            };
+
+            let due = {
+                let state = entry.state.lock().await;
+
+                !state.manual_offline
+                    && state.active_leases == 0
+                    && state.orchestrator_started
+                    && state
+                        .idle_since
+                        .is_some_and(|since| since.elapsed() >= delay)
+            };
+
+            if !due {
+                continue;
+            }
+
+            tracing::info!(
+                "Master '{}' has been idle for at least {:?}; deactivating.",
+                id,
+                delay
+            );
+
+            let result = self.shutdown_master(&id, false).await;
+
+            if result.is_err() {
+                entry.state.lock().await.idle_since = Some(std::time::Instant::now());
+            }
+
+            results.push((id, result));
+        }
+
+        results
+    }
+
+    #[cfg(test)]
+    pub async fn active_leases(&self, id: &str) -> Result<usize, String> {
+        let entry = self.entry(id)?;
+        Ok(entry.state.lock().await.active_leases)
+    }
+}
+
+async fn readiness_ready(
+    master_id: &str,
+    operation: &'static str,
+    config: &crate::config::ReadinessConfig,
+    paths: &[PathBuf],
+) -> bool {
+    if config.filesystem.enabled {
+        if paths.is_empty() {
+            return false;
+        }
+        for path in paths {
+            match crate::mount_check::mount_present_exact(path) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => return false,
+            }
+        }
+    }
+    if let Some(command) = config.command.as_ref() {
+        let timeout = match parse_duration(&config.timeout) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        if run_command(master_id, operation, command, timeout)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn log_command_output<R>(
+    reader: R,
+    master_id: String,
+    operation: &'static str,
+    stream: &'static str,
+) where
+    R: AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+
+        match reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let output = line.trim_end_matches(&['\r', '\n'][..]);
+
+                if stream == "stderr" {
+                    tracing::warn!(
+                        master_id = %master_id,
+                        operation,
+                        stream,
+                        output,
+                        "Master command output"
+                    );
+                } else {
+                    tracing::info!(
+                        master_id = %master_id,
+                        operation,
+                        stream,
+                        output,
+                        "Master command output"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    master_id = %master_id,
+                    operation,
+                    stream,
+                    error = %error,
+                    "Failed reading master command output"
+                );
+                break;
+            }
+        }
+    }
+}
+
+struct ProcessGroupGuard {
+    pgid: i32,
+}
+
+impl ProcessGroupGuard {
+    fn terminate(&self) {
+        let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+
+        if result == -1 {
+            let error = std::io::Error::last_os_error();
+
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                tracing::warn!(
+                    pgid = self.pgid,
+                    error = %error,
+                    "Failed terminating master command process group"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+async fn join_command_output(
+    handle: JoinHandle<()>,
+    master_id: &str,
+    operation: &'static str,
+    stream: &'static str,
+) {
+    if let Err(error) = handle.await {
+        tracing::warn!(
+            master_id,
+            operation,
+            stream,
+            error = %error,
+            "Master command output task failed"
+        );
+    }
+}
+
+async fn run_command(
+    master_id: &str,
+    operation: &'static str,
+    command: &CommandSpec,
+    timeout: Duration,
+) -> Result<(), String> {
+    command.validate("command")?;
+
+    let program = command.program.as_str();
+    let started = tokio::time::Instant::now();
+
+    let mut process = Command::new(program);
+    process
+        .args(&command.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    process.as_std_mut().process_group(0);
+
+    let mut child = process.spawn().map_err(|error| {
+        tracing::error!(
+            master_id,
+            operation,
+            program,
+            error = %error,
+            "Could not start master command"
+        );
+        format!("could not start '{program}': {error}")
+    })?;
+
+    let pgid = child
+        .id()
+        .ok_or_else(|| format!("could not determine process ID for '{program}'"))?;
+
+    let pgid = i32::try_from(pgid)
+        .map_err(|_| format!("process ID for '{program}' exceeds the supported range"))?;
+
+    let _process_group = ProcessGroupGuard { pgid };
+
+    let stdout_task = child.stdout.take().map(|stdout| {
+        tokio::spawn(log_command_output(
+            stdout,
+            master_id.to_string(),
+            operation,
+            "stdout",
+        ))
+    });
+
+    let stderr_task = child.stderr.take().map(|stderr| {
+        tokio::spawn(log_command_output(
+            stderr,
+            master_id.to_string(),
+            operation,
+            "stderr",
+        ))
+    });
+
+    tracing::info!(master_id, operation, program, "Master command started");
+
+    let result = match tokio_timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            // The command leader has exited. Terminate any remaining
+            // descendants before waiting for their output pipes to close.
+            _process_group.terminate();
+
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+            tracing::info!(
+                master_id,
+                operation,
+                program,
+                %status,
+                elapsed_ms,
+                "Master command finished"
+            );
+
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("'{program}' exited with {status}"))
+            }
+        }
+        Ok(Err(error)) => {
+            _process_group.terminate();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+
+            tracing::error!(
+                master_id,
+                operation,
+                program,
+                error = %error,
+                "Failed waiting for master command"
+            );
+
+            Err(format!("failed waiting for '{program}': {error}"))
+        }
+        Err(_) => {
+            _process_group.terminate();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+
+            tracing::error!(
+                master_id,
+                operation,
+                program,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Master command timed out"
+            );
+
+            Err(format!("'{program}' timed out"))
+        }
+    };
+
+    if let Some(handle) = stdout_task {
+        join_command_output(handle, master_id, operation, "stdout").await;
+    }
+
+    if let Some(handle) = stderr_task {
+        join_command_output(handle, master_id, operation, "stderr").await;
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_for_reuses_shared_master_settings() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig::default());
+        manager.register_master("master", MasterAvailabilityConfig::default(), Vec::new());
+
+        let (_, first) = manager.settings_for("master").unwrap();
+        let (_, second) = manager.settings_for("master").unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn playback_read_activation_requires_enabled_on_read_miss_policy() {
+        let check = |global_enabled, master_enabled, activation, expected| {
+            let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+                enabled: global_enabled,
+                ..AvailabilityConfig::default()
+            });
+            manager.register_master(
+                "master",
+                MasterAvailabilityConfig {
+                    enabled: master_enabled,
+                    activation,
+                    ..MasterAvailabilityConfig::default()
+                },
+                Vec::new(),
+            );
+
+            assert_eq!(
+                manager.playback_read_activation_enabled("master").unwrap(),
+                expected
+            );
+        };
+
+        check(false, true, ActivationPolicy::OnReadMiss, false);
+        check(true, false, ActivationPolicy::OnReadMiss, false);
+        check(true, true, ActivationPolicy::Never, false);
+        check(true, true, ActivationPolicy::BeforeOperation, false);
+        check(true, true, ActivationPolicy::OnReadMiss, true);
+    }
+
+    #[test]
+    fn entries_lock_recovers_poisoned_entries_mutex() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig::default());
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.entries.lock().unwrap();
+            panic!("intentionally poison entries mutex");
+        }));
+        assert!(panic_result.is_err());
+
+        let entries = entries_lock(&manager.entries);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn settings_for_recovers_poisoned_settings_lock() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig::default());
+        manager.register_master("master", MasterAvailabilityConfig::default(), Vec::new());
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = manager.settings.write().unwrap();
+            panic!("intentionally poison settings lock");
+        }));
+        assert!(panic_result.is_err());
+
+        assert!(manager.settings_for("master").is_ok());
+    }
+
+    #[test]
+    fn master_availability_duration_uses_shared_parser() {
+        for (value, expected) in [
+            ("0", Duration::ZERO),
+            ("250ms", Duration::from_millis(250)),
+            ("2s", Duration::from_secs(2)),
+            ("3m", Duration::from_secs(180)),
+            ("1h", Duration::from_secs(3600)),
+        ] {
+            assert_eq!(parse_duration(value).unwrap(), expected);
+        }
+
+        for value in ["bad", "5", "5é"] {
+            assert!(
+                parse_duration(value).is_err(),
+                "expected {value:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_manual_online_keeps_offline_and_does_not_wake() {
+        let root = temporary_ready_directory("online-no-wake");
+        let missing = root.join("not-ready");
+        let wake_marker = root.join("wake-ran");
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                timeout: "100ms".into(),
+                poll_interval: "10ms".into(),
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    verify_source: true,
+                    require_readable: true,
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "test".into(),
+                    args: vec!["-d".into(), missing.to_string_lossy().into_owned()],
+                }),
+            },
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "master",
+            activation_config(crate::config::CommandSpec {
+                program: "touch".into(),
+                args: vec![wake_marker.to_string_lossy().into_owned()],
+            }),
+            vec![missing],
+        );
+        manager.set_manual_offline("master").await.unwrap();
+
+        assert!(manager.set_manual_online("master").await.is_err());
+        assert!(
+            !wake_marker.exists(),
+            "Online must not run the wake command"
+        );
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "master")
+            .expect("master status should exist");
+
+        assert!(status.manual_offline);
+        assert_eq!(status.state, "manual_offline");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_offline_blocks_automatic_activation() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            ..AvailabilityConfig::default()
+        });
+        manager.register_master(
+            "test",
+            MasterAvailabilityConfig {
+                enabled: true,
+                ..MasterAvailabilityConfig::default()
+            },
+            vec![],
+        );
+
+        manager.set_manual_offline("test").await.unwrap();
+        let result = manager.ensure_online("test", false).await;
+        assert!(result.is_err());
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .expect("master status should exist");
+
+        assert!(status.manual_offline);
+        assert_eq!(status.state, "manual_offline");
+    }
+
+    fn temporary_ready_directory(label: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "jpc-availability-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn shutdown_config(command: crate::config::CommandSpec) -> MasterAvailabilityConfig {
+        MasterAvailabilityConfig {
+            enabled: true,
+            shutdown: Some(crate::config::LifecycleCommandConfig {
+                command,
+                timeout: "1s".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_active_lease() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        manager.register_master(
+            "test",
+            shutdown_config(crate::config::CommandSpec {
+                program: "true".into(),
+                args: vec![],
+            }),
+            vec![],
+        );
+        manager.acquire_lease("test").await.unwrap();
+
+        let error = manager.shutdown_master("test", true).await.unwrap_err();
+        assert!(error.contains("active file lease"));
+        assert_eq!(manager.active_leases("test").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_disabled_manual_policy() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut config = shutdown_config(crate::config::CommandSpec {
+            program: "true".into(),
+            args: vec![],
+        });
+        config.shutdown.as_mut().unwrap().manual = crate::config::ManualCommandPolicy::Disabled;
+        manager.register_master("test", config, vec![]);
+
+        let error = manager.shutdown_master("test", true).await.unwrap_err();
+        assert!(error.contains("policy does not permit"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_succeeds_after_readiness_disappears() {
+        let path = temporary_ready_directory("success");
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            auto_refresh_after_staging_copy: false,
+            readiness: crate::config::ReadinessConfig {
+                poll_interval: "5ms".into(),
+                ..Default::default()
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "1s".into(),
+                ..Default::default()
+            },
+        });
+        manager.register_master(
+            "test",
+            shutdown_config(crate::config::CommandSpec {
+                program: "rmdir".into(),
+                args: vec![path.to_string_lossy().into_owned()],
+            }),
+            vec![path.clone()],
+        );
+
+        let result = manager.shutdown_master("test", true).await;
+        assert!(result.is_ok(), "unexpected shutdown result: {result:?}");
+        assert!(!path.exists());
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .expect("master status should exist");
+
+        assert!(status.manual_offline);
+        assert_eq!(status.state, "manual_offline");
+    }
+
+    #[tokio::test]
+    async fn shutdown_verification_failure_keeps_master_offline() {
+        let path = temporary_ready_directory("verify-failure");
+        let mut config = shutdown_config(crate::config::CommandSpec {
+            program: "rmdir".into(),
+            args: vec![path.to_string_lossy().into_owned()],
+        });
+        config.shutdown.as_mut().unwrap().verify_command = Some(crate::config::CommandSpec {
+            program: "false".into(),
+            args: vec![],
+        });
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            auto_refresh_after_staging_copy: false,
+            readiness: crate::config::ReadinessConfig {
+                poll_interval: "5ms".into(),
+                ..Default::default()
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "25ms".into(),
+                ..Default::default()
+            },
+        });
+        manager.register_master("test", config, vec![path.clone()]);
+
+        let error = manager.shutdown_master("test", true).await.unwrap_err();
+        assert!(error.contains("could not be confirmed before timeout"));
+        assert!(!path.exists());
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .expect("master status should exist");
+
+        assert!(status.manual_offline);
+        assert_eq!(status.state, "shutdown_unconfirmed");
+    }
+
+    #[tokio::test]
+    async fn shutdown_command_failure_keeps_master_offline() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        manager.register_master(
+            "test",
+            shutdown_config(crate::config::CommandSpec {
+                program: "false".into(),
+                args: vec![],
+            }),
+            vec![],
+        );
+
+        let error = manager.shutdown_master("test", true).await.unwrap_err();
+        assert!(error.contains("shutdown command"));
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .expect("master status should exist");
+
+        assert!(status.manual_offline);
+        assert_eq!(status.state, "shutdown_failed");
+    }
+
+    #[tokio::test]
+    async fn shutdown_times_out_if_master_remains_ready() {
+        let path = temporary_ready_directory("timeout");
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            auto_refresh_after_staging_copy: false,
+            readiness: crate::config::ReadinessConfig {
+                poll_interval: "5ms".into(),
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    verify_source: true,
+                    require_readable: true,
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "test".into(),
+                    args: vec!["-d".into(), path.to_string_lossy().into_owned()],
+                }),
+                ..Default::default()
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "20ms".into(),
+                ..Default::default()
+            },
+        });
+        manager.register_master(
+            "test",
+            shutdown_config(crate::config::CommandSpec {
+                program: "true".into(),
+                args: vec![],
+            }),
+            vec![path.clone()],
+        );
+
+        let error = manager.shutdown_master("test", true).await.unwrap_err();
+        assert!(error.contains("could not be confirmed before timeout"));
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .expect("master status should exist");
+
+        assert_eq!(status.state, "shutdown_unconfirmed");
+        assert!(status.manual_offline);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn activation_config(command: crate::config::CommandSpec) -> MasterAvailabilityConfig {
+        MasterAvailabilityConfig {
+            enabled: true,
+            activation: ActivationPolicy::OnReadMiss,
+            wake: Some(crate::config::LifecycleCommandConfig {
+                command,
+                timeout: "2s".into(),
+                automatic: AutomaticCommandPolicy::Always,
+                manual: ManualCommandPolicy::Enabled,
+                verify_command: None,
+                idle_delay: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn write_activation_helper(helper: &std::path::Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(helper, script).unwrap();
+        let mut permissions = std::fs::metadata(helper).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(helper, permissions).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_activation_calls_run_one_wake_command() {
+        let root = temporary_ready_directory("concurrent");
+        let ready = root.join("ready");
+        let count = root.join("wake-count");
+        let helper = root.join("wake-master");
+
+        write_activation_helper(
+            &helper,
+            &format!(
+                "#!/bin/sh\n\
+                 echo wake >> '{}'\n\
+                 sleep 0.15\n\
+                 mkdir -p '{}'\n",
+                count.display(),
+                ready.display(),
+            ),
+        );
+
+        let manager = Arc::new(MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                timeout: "2s".into(),
+                poll_interval: "10ms".into(),
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    verify_source: true,
+                    require_readable: true,
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "test".into(),
+                    args: vec!["-d".into(), ready.to_string_lossy().into_owned()],
+                }),
+            },
+            ..Default::default()
+        }));
+
+        manager.register_master(
+            "master",
+            activation_config(crate::config::CommandSpec {
+                program: helper.to_string_lossy().into_owned(),
+                args: vec![],
+            }),
+            vec![ready.clone()],
+        );
+
+        let callers = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(callers));
+        let mut tasks = Vec::new();
+
+        for _ in 0..callers {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager.ensure_online("master", false).await
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        let wakes = std::fs::read_to_string(&count).unwrap();
+        assert_eq!(wakes.lines().count(), 1, "wake command ran more than once");
+
+        // Subsequent calls after readiness must not invoke wake again.
+        manager.ensure_online("master", false).await.unwrap();
+        manager.ensure_online("master", false).await.unwrap();
+
+        let wakes = std::fs::read_to_string(&count).unwrap();
+        assert_eq!(wakes.lines().count(), 1);
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "master")
+            .expect("master status should exist");
+
+        assert_eq!(status.state, "available");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_activation_can_be_retried() {
+        let root = temporary_ready_directory("retry");
+        let ready = root.join("ready");
+        let count = root.join("wake-count");
+        let first_attempt = root.join("first-attempt");
+        let helper = root.join("wake-master");
+
+        write_activation_helper(
+            &helper,
+            &format!(
+                "#!/bin/sh\n\
+                 echo wake >> '{}'\n\
+                 if [ ! -e '{}' ]; then\n\
+                   touch '{}'\n\
+                   exit 1\n\
+                 fi\n\
+                 mkdir -p '{}'\n",
+                count.display(),
+                first_attempt.display(),
+                first_attempt.display(),
+                ready.display(),
+            ),
+        );
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                timeout: "1s".into(),
+                poll_interval: "10ms".into(),
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    verify_source: true,
+                    require_readable: true,
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "test".into(),
+                    args: vec!["-d".into(), ready.to_string_lossy().into_owned()],
+                }),
+            },
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "master",
+            activation_config(crate::config::CommandSpec {
+                program: helper.to_string_lossy().into_owned(),
+                args: vec![],
+            }),
+            vec![ready.clone()],
+        );
+
+        assert!(manager.ensure_online("master", false).await.is_err());
+
+        // A failed attempt must not permanently suppress another attempt.
+        manager.ensure_online("master", false).await.unwrap();
+
+        let wakes = std::fs::read_to_string(&count).unwrap();
+        assert_eq!(wakes.lines().count(), 2);
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "master")
+            .expect("master status should exist");
+
+        assert_eq!(status.state, "available");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_wake_does_not_leave_starting_status() {
+        let root = temporary_ready_directory("failed-status");
+        let ready = root.join("ready");
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                timeout: "100ms".into(),
+                poll_interval: "10ms".into(),
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    verify_source: true,
+                    require_readable: true,
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "test".into(),
+                    args: vec!["-d".into(), ready.to_string_lossy().into_owned()],
+                }),
+            },
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "master",
+            activation_config(crate::config::CommandSpec {
+                program: "false".into(),
+                args: vec![],
+            }),
+            vec![ready],
+        );
+
+        assert!(manager.ensure_online("master", false).await.is_err());
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "master")
+            .expect("master status should exist");
+
+        assert_eq!(
+            status.state, "unavailable",
+            "failed activation must not leave stale 'starting' status"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_only_readiness_does_not_probe_filesystem_paths() {
+        let root = temporary_ready_directory("command-only");
+        let helper = root.join("ready-check");
+
+        write_activation_helper(&helper, "#!/bin/sh\nexit 0\n");
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    verify_source: false,
+                    require_readable: false,
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: helper.to_string_lossy().into_owned(),
+                    args: vec![],
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let missing_path = root.join("does-not-exist");
+        manager.register_master(
+            "master",
+            MasterAvailabilityConfig {
+                enabled: true,
+                wake: None,
+                ..Default::default()
+            },
+            vec![missing_path],
+        );
+
+        manager.ensure_online("master", false).await.unwrap();
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "master")
+            .expect("master status should exist");
+
+        assert_eq!(status.state, "available");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_acquire_lease_if_online_acquires_when_ready() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "true".into(),
+                    args: vec![],
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "test",
+            MasterAvailabilityConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![],
+        );
+
+        assert!(manager.try_acquire_lease_if_online("test").await.unwrap());
+        assert_eq!(manager.active_leases("test").await.unwrap(), 1);
+
+        manager.release_lease("test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_acquire_lease_if_online_does_not_wake_when_offline() {
+        let root = temporary_ready_directory("no-wake");
+        let wake_marker = root.join("wake-ran");
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "false".into(),
+                    args: vec![],
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "test",
+            MasterAvailabilityConfig {
+                enabled: true,
+                wake: Some(crate::config::LifecycleCommandConfig {
+                    command: crate::config::CommandSpec {
+                        program: "touch".into(),
+                        args: vec![wake_marker.to_string_lossy().into_owned()],
+                    },
+                    timeout: "1s".into(),
+                    automatic: AutomaticCommandPolicy::Always,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![],
+        );
+
+        assert!(!manager.try_acquire_lease_if_online("test").await.unwrap());
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
+        assert!(!wake_marker.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_acquire_lease_if_online_respects_manual_offline() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "true".into(),
+                    args: vec![],
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "test",
+            MasterAvailabilityConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![],
+        );
+
+        manager.set_manual_offline("test").await.unwrap();
+
+        assert!(!manager.try_acquire_lease_if_online("test").await.unwrap());
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .unwrap();
+
+        assert!(status.manual_offline);
+        assert_eq!(status.state, "manual_offline");
+    }
+
+    #[tokio::test]
+    async fn try_acquire_lease_if_online_rejects_disabled_availability() {
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: false,
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "test",
+            MasterAvailabilityConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![],
+        );
+
+        assert!(manager.try_acquire_lease_if_online("test").await.is_err());
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            ..Default::default()
+        });
+
+        manager.register_master(
+            "test",
+            MasterAvailabilityConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            vec![],
+        );
+
+        assert!(manager.try_acquire_lease_if_online("test").await.is_err());
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
+    }
+
+    fn idle_deactivation_manager(
+        path: &std::path::Path,
+        idle_delay: Option<&str>,
+    ) -> MasterAvailabilityManager {
+        let mut config = shutdown_config(crate::config::CommandSpec {
+            program: "rmdir".into(),
+            args: vec![path.to_string_lossy().into_owned()],
+        });
+        let shutdown = config.shutdown.as_mut().unwrap();
+        shutdown.automatic = AutomaticCommandPolicy::Always;
+        shutdown.idle_delay = idle_delay.map(str::to_string);
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                poll_interval: "5ms".into(),
+                ..Default::default()
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "1s".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        manager.register_master("test", config, vec![path.to_path_buf()]);
+        manager
+    }
+
+    async fn mark_test_master_automatically_started(manager: &MasterAvailabilityManager) {
+        let entry = manager.entry("test").unwrap();
+        let mut state = entry.state.lock().await;
+        state.orchestrator_started = true;
+        state.idle_since = Some(std::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn idle_deactivation_defaults_to_zero_delay() {
+        let path = temporary_ready_directory("idle-zero-delay");
+        let manager = idle_deactivation_manager(&path, None);
+        mark_test_master_automatically_started(&manager).await;
+
+        let results = manager.deactivate_idle_masters().await;
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].1.is_ok(),
+            "unexpected idle deactivation result: {:?}",
+            results[0].1
+        );
+        assert!(!path.exists());
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .unwrap();
+        assert!(!status.orchestrator_started);
+        assert_eq!(status.idle_deactivations, 1);
+    }
+
+    #[tokio::test]
+    async fn idle_deactivation_respects_configured_delay() {
+        let path = temporary_ready_directory("idle-configured-delay");
+        let manager = idle_deactivation_manager(&path, Some("60s"));
+        mark_test_master_automatically_started(&manager).await;
+
+        let results = manager.deactivate_idle_masters().await;
+        assert!(results.is_empty());
+        assert!(path.exists());
+
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_deactivation_does_not_stop_master_not_started_by_orchestrator() {
+        let path = temporary_ready_directory("idle-not-orchestrator-started");
+        let manager = idle_deactivation_manager(&path, None);
+        let entry = manager.entry("test").unwrap();
+        entry.state.lock().await.idle_since = Some(std::time::Instant::now());
+
+        let results = manager.deactivate_idle_masters().await;
+        assert!(results.is_empty());
+        assert!(path.exists());
+
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

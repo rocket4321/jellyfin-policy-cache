@@ -1,0 +1,95 @@
+access: all
+
+metrics:
+  cache_stats_ttl: "5s"
+  # token_file: metrics.token
+
+availability:
+
+refresh:
+  interval: 0
+  lockout: 20s
+  read_delay: 10s
+  read_completion_threshold: 1MiB
+
+library_snapshots:
+  enabled: true
+  path: "/path/to/jellyfin-policy-cache-snapshots"
+  refresh_interval: "6h"
+
+library_retry:
+  initial_delay: "15s"
+  max_delay: "10m"
+  multiplier: 2.0
+  max_attempts: 0
+  timeout: "0s"
+
+masters:
+  - id: jellyfin_main
+    type: jellyfin
+    jellyfin:
+      url: "http://192.168.1.101:8096"
+      api_key: "test"
+      user_id: "test"
+    path_mappings:
+      - jellyfin: "/media"
+        local: "/media/exfat"
+
+    # Optional: wake the master on a read miss and shut it down again after it
+    # has had no open files for a while (useful with a staging cache below).
+    # availability:
+    #   enabled: true
+    #   activation: on-read-miss
+    #   wake:
+    #     command: { program: "/usr/local/bin/wake-master" }
+    #     automatic: always
+    #   shutdown:
+    #     command: { program: "/usr/local/bin/shutdown-master" }
+    #     automatic: when-started
+    #     idle_delay: 5m
+
+caches:
+  - id: cache_main
+    path: "/path/to/jellyfin-policy-cache"
+    limits:
+      minimum_free_space: "50GiB"
+      maximum_size: "50GiB"
+      maximum_file_size: "25GiB"
+      limit: 10
+
+  # Optional staging cache: files opened from the master that are not cached
+  # are copied here while being read, then open handles switch to the copy.
+  - id: staging_main
+    path: "/path/to/jellyfin-policy-staging"
+    role: staging
+    limits:
+      maximum_size: "200GiB"
+      minimum_free_space: "20GiB"
+    staging:
+      copy_rate_limit: "80MiB"
+      max_concurrent_copies: 1
+      on_all_handles_closed: finish
+
+views:
+  - id: view_secondary
+    mount: "./mount-secondary"
+    master: jellyfin_main
+    cache: cache_main
+    cache_tiers: [cache_main, staging_main]
+    rules:
+      - name: selected-seasons
+        type: season_episodes
+        priority: 30
+        seasons: [1]
+        limit_series: 50        # max number of series
+        limit_per_series: 3     # max files per series
+        limit: 100               # total files, same as the other rules
+
+reflections:
+  - id: reflect_exfat
+    mount: "./mount"
+    master: jellyfin_main
+    root: "/media/exfat"
+    subpaths:
+      - "media"
+

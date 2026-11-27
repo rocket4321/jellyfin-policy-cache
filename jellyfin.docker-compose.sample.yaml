@@ -1,0 +1,22 @@
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    user: 101:1001
+    ports:
+      - 1900:1900/udp
+      - 8096:8096
+    volumes:
+      - type: bind
+        source: /path/to/jellyfin/config
+        target: /config
+      - type: bind
+# Original path before jpc
+#        source: /media/ext
+# Virtual FS created by jpc - recommend use after snapshots created
+        source: /media/jpc-ext
+        target: /media
+        read_only: true
+    restart: 'no'
+

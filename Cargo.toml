@@ -1,0 +1,26 @@
+[package]
+name = "jellyfin-policy-cache"
+version = "0.1.37"
+edition = "2024"
+rust-version = "1.88"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+fuser = "0.18.0"
+libc = "0.2.189"
+sd-notify = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = { package = "yaml_serde", version = "0.10" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+regex = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "process", "io-util"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+serde_json = "1.0.151"
+tempfile = "3.27.0"
+filetime = "0.2.29"
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
