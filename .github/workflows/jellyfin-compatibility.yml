@@ -1,0 +1,85 @@
+name: Jellyfin Compatibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jellyfin-compatibility-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compatibility:
+    name: Jellyfin ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "10.11.11"
+            compose_file: tests/jellyfin/compose-11.yaml
+            startup_script: tests/jellyfin/checkpoint-a-11.sh
+          - version: "12.0.0"
+            compose_file: tests/jellyfin/compose.yaml
+            startup_script: tests/jellyfin/checkpoint-a.sh
+
+    env:
+      JPC_JELLYFIN_VERSION: ${{ matrix.version }}
+      JPC_JELLYFIN_TEST_DATA: tests/jellyfin/.data
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fuse3 libfuse3-dev pkg-config
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Generate synthetic media fixtures
+        run: |
+          docker pull ghcr.io/jellyfin/jellyfin:12.0
+          bash tests/jellyfin/generate-fixtures.sh
+
+      - name: Start Jellyfin and check readiness (Checkpoint A)
+        run: bash "${{ matrix.startup_script }}"
+
+      - name: Provision administrator and API key (Checkpoint B)
+        run: python3 tests/jellyfin/provision.py
+
+      - name: Check library creation and inventory (Checkpoint C)
+        run: python3 tests/jellyfin/checkpoint-c.py
+
+      - name: Check authentication, outage, and restart (Checkpoint D)
+        run: python3 tests/jellyfin/checkpoint-d.py
+
+      - name: Run JPC Rust API compatibility test
+        run: |
+          cargo test --locked \
+            live_jellyfin_compatibility \
+            -- --ignored --nocapture
+
+      - name: Show Jellyfin logs on failure
+        if: failure()
+        run: |
+          docker compose -f "${{ matrix.compose_file }}" \
+            logs --no-color --tail=200
+
+      - name: Stop test Jellyfin and remove test volumes
+        if: always()
+        run: |
+          docker compose -f "${{ matrix.compose_file }}" \
+            down --volumes --remove-orphans
