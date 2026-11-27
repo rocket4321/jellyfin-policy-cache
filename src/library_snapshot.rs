@@ -414,17 +414,16 @@ pub fn save_library_preserving_master_files(
     write_snapshot_atomically(&path, &json)?;
     Ok(())
 }
-pub fn load_with_metadata(
-    base_dir: &Path,
-    master_id: &str,
-) -> Result<
+type SnapshotLoadResult = Result<
     (
         MediaLibrary,
         LibrarySnapshotMetadata,
         std::collections::HashMap<String, MasterFileMetadata>,
     ),
     Box<dyn std::error::Error>,
-> {
+>;
+
+pub fn load_with_metadata(base_dir: &Path, master_id: &str) -> SnapshotLoadResult {
     let path = snapshot_path(base_dir, master_id);
     let json = fs::read(&path)?;
 

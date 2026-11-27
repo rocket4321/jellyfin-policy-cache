@@ -397,7 +397,7 @@ share one staging cache.
 3. When a matching session is found, JPC can activate the master only if global availability and the master's availability are enabled and its activation policy is `on-read-miss`. A manual-offline override prevents automatic activation. Failed session polling does not authorize a master open.
 4. Once the master is available, JPC opens the file and retains a master lease in the FUSE handle. A staging copy is started or joined only when a current, unpaused Jellyfin session for the same master has a `NowPlayingItem.Path` exactly matching the file's requested Jellyfin path. This staging authorization check also applies to ordinary FUSE reads; those reads are not deferred while waiting for a session. Staging begins only after the actual file size matches the indexed master-file size. The staging worker acquires a separate master lease for the duration of its copy.
 5. When the copy completes, open handles for the file are switched to the staged copy. Reads are positional, so the reading process is not interrupted. Reads already in progress against the master finish before the corresponding handle releases its master lease.
-6. Once all dependent file leases have been released, the master becomes eligible for automatic idle deactivation if JPC automatically activated it and automatic shutdown is enabled. The optional `shutdown.idle_delay` controls the grace period before deactivation. When omitted, the delay defaults to zero.
+6. Once all dependent file leases have been released, the master becomes eligible for automatic idle deactivation if JPC automatically activated it and automatic shutdown is enabled. The optional `shutdown.idle_delay` controls the grace period before deactivation. When omitted, the delay defaults to 60 seconds.
 
 A playback session must match the exact requested path; a different file, paused session, or session belonging to another master cannot authorize a deferred read or staging copy. Failed or stale `/Sessions` data never authorizes staging. Ordinary reads and background scans continue to access the master normally, but do not start staging copies unless the exact active-session check succeeds.
 
@@ -1427,7 +1427,7 @@ availability:
   shutdown:
     command: { program: "/usr/local/bin/shutdown-master" }
     automatic: when-started
-     # Optional grace period; omitted means zero delay.
+     # Optional grace period; omitted means 60 seconds.
     idle_delay: 5m
 ```
 
@@ -1437,8 +1437,7 @@ The following conditions apply:
 - `shutdown.automatic` must be `always` or `when-started`. `never` disables automatic idle deactivation. 
 - A wake command with automatic: always must be configured so that JPC can automatically activate the master again when needed. 
 - All active file leases must be released before deactivation can begin. 
-- `shutdown.idle_delay` is optional and defaults to zero. When configured, it must be a valid positive duration. It specifies how long JPC waits after the master becomes idle before attempting deactivation. 
-- The idle supervisor checks periodically, so a zero delay means eligible at the next supervisor check, not necessarily instantaneous shutdown. 
+- `shutdown.idle_delay` is optional and defaults to 60 seconds. When configured, it must be a valid positive duration. It specifies how long JPC waits after the master becomes idle before attempting deactivation. 
 - Automatic deactivation is delayed while a refresh is running, then performed after the ongoing refresh attempt finishes.
 
 After successful automatic deactivation, the master is offline without a manual-offline override, allowing a subsequent operation to activate it again.

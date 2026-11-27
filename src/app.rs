@@ -388,49 +388,49 @@ async fn load_master_library_with_retry_and_source(
 
                 // Prefer a valid snapshot immediately after the first live
                 // failure, before retry limits or backoff can delay startup.
-                if attempts == 1 {
-                    if let Some(snapshot_config) = snapshot_config.filter(|config| config.enabled) {
-                        warn!(
-                            master = %master.id,
-                            error = %last_error,
-                            "Initial Jellyfin library load failed; attempting library snapshot fallback."
-                        );
+                if attempts == 1
+                    && let Some(snapshot_config) = snapshot_config.filter(|config| config.enabled)
+                {
+                    warn!(
+                        master = %master.id,
+                        error = %last_error,
+                        "Initial Jellyfin library load failed; attempting library snapshot fallback."
+                    );
 
-                        let snapshot_path = std::path::PathBuf::from(&snapshot_config.path);
-                        let snapshot_master_id = master.id.clone();
-                        let snapshot_result = tokio::task::spawn_blocking(move || {
-                            crate::library_snapshot::load_with_metadata(
-                                &snapshot_path,
-                                &snapshot_master_id,
-                            )
-                            .map_err(|error| error.to_string())
-                        })
-                        .await
-                        .map_err(|source| ApplicationError::BlockingTask { source })?;
+                    let snapshot_path = std::path::PathBuf::from(&snapshot_config.path);
+                    let snapshot_master_id = master.id.clone();
+                    let snapshot_result = tokio::task::spawn_blocking(move || {
+                        crate::library_snapshot::load_with_metadata(
+                            &snapshot_path,
+                            &snapshot_master_id,
+                        )
+                        .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|source| ApplicationError::BlockingTask { source })?;
 
-                        match snapshot_result {
-                            Ok((library, metadata, master_files)) => {
-                                info!(
-                                    master = %master.id,
-                                    library_saved_at = %metadata.library_saved_at,
-                                    "Using library snapshot after initial Jellyfin load failure."
-                                );
+                    match snapshot_result {
+                        Ok((library, metadata, master_files)) => {
+                            info!(
+                                master = %master.id,
+                                library_saved_at = %metadata.library_saved_at,
+                                "Using library snapshot after initial Jellyfin load failure."
+                            );
 
-                                return Ok((
-                                    library,
-                                    LibrarySource::Snapshot {
-                                        library_saved_at: metadata.library_saved_at,
-                                        master_metadata_saved_at: metadata.master_metadata_saved_at,
-                                        master_files,
-                                    },
-                                ));
-                            }
-                            Err(snapshot_error) => {
-                                warn!(
-                                    master = %master.id,
-                                    "Library snapshot unavailable or invalid; continuing Jellyfin retries: {snapshot_error}"
-                                );
-                            }
+                            return Ok((
+                                library,
+                                LibrarySource::Snapshot {
+                                    library_saved_at: metadata.library_saved_at,
+                                    master_metadata_saved_at: metadata.master_metadata_saved_at,
+                                    master_files,
+                                },
+                            ));
+                        }
+                        Err(snapshot_error) => {
+                            warn!(
+                                master = %master.id,
+                                "Library snapshot unavailable or invalid; continuing Jellyfin retries: {snapshot_error}"
+                            );
                         }
                     }
                 }
@@ -625,9 +625,42 @@ pub(crate) fn reconciliation_deletion_limit_exceeded(
     (candidate_count > allowed).then_some(allowed)
 }
 
+type CacheRank = (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>);
+type CacheRankKey = (String, std::path::PathBuf);
+type CacheRankMap = HashMap<CacheRankKey, CacheRank>;
+
 pub(crate) struct CacheOperations<'a> {
     pub(crate) masters: &'a HashMap<String, MasterConfig>,
     pub(crate) cache_tiers: &'a [CacheTier],
+}
+
+struct EvictionPlan<'a> {
+    tier: &'a CacheTier,
+    master_id: &'a str,
+    relative: &'a std::path::Path,
+    item_path: &'a str,
+    incoming_rank: CacheRank,
+    cache_ranks: &'a CacheRankMap,
+    candidates: &'a [crate::cache::CachedFile],
+    candidate_cursor: &'a mut usize,
+    planned: &'a mut Vec<(usize, crate::cache::CachedFile)>,
+    projected_size: &'a mut u64,
+    projected_files: &'a mut usize,
+    planned_bytes: &'a mut u64,
+    required_for: &'a str,
+}
+
+struct CacheItemContext<'a> {
+    tier: &'a CacheTier,
+    master: &'a MasterConfig,
+    item: &'a SelectedMedia,
+    cache_ranks: &'a CacheRankMap,
+    eviction_candidates: &'a [crate::cache::CachedFile],
+    eviction_cursor: &'a mut usize,
+    current_cache_size: &'a mut u64,
+    current_cache_files: &'a mut usize,
+    io_stats: &'a crate::io_stats::SharedIoStats,
+    shutdown_requested: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl CacheOperations<'_> {
@@ -635,10 +668,7 @@ impl CacheOperations<'_> {
         &self,
         tier: &CacheTier,
         shared_inventory: Option<&crate::cache_shared::SharedCacheInventory>,
-        cache_ranks: &std::collections::HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
+        cache_ranks: &CacheRankMap,
     ) -> Result<Vec<crate::cache::CachedFile>, std::io::Error> {
         let mut candidates = tier.store.cached_files()?;
 
@@ -672,25 +702,23 @@ impl CacheOperations<'_> {
         Ok(candidates)
     }
 
-    fn plan_cache_eviction(
-        &self,
-        tier: &CacheTier,
-        master_id: &str,
-        relative: &std::path::Path,
-        item_path: &str,
-        incoming_rank: (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        cache_ranks: &std::collections::HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
-        candidates: &[crate::cache::CachedFile],
-        candidate_cursor: &mut usize,
-        planned: &mut Vec<(usize, crate::cache::CachedFile)>,
-        projected_size: &mut u64,
-        projected_files: &mut usize,
-        planned_bytes: &mut u64,
-        required_for: &str,
-    ) -> Result<(), TierPlacementError> {
+    fn plan_cache_eviction(&self, plan: EvictionPlan<'_>) -> Result<(), TierPlacementError> {
+        let EvictionPlan {
+            tier,
+            master_id,
+            relative,
+            item_path,
+            incoming_rank,
+            cache_ranks,
+            candidates,
+            candidate_cursor,
+            planned,
+            projected_size,
+            projected_files,
+            planned_bytes,
+            required_for,
+        } = plan;
+
         let mut index = *candidate_cursor;
 
         // Candidates are already sorted lowest-rank first. Advance past
@@ -746,13 +774,7 @@ impl CacheOperations<'_> {
         Ok(())
     }
 
-    fn build_cache_rank_map(
-        &self,
-        selections: &[EffectiveCacheSelection],
-    ) -> HashMap<
-        (String, std::path::PathBuf),
-        (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-    > {
+    fn build_cache_rank_map(&self, selections: &[EffectiveCacheSelection]) -> CacheRankMap {
         let mut ranks = HashMap::new();
 
         for selection in selections {
@@ -1093,30 +1115,30 @@ impl CacheOperations<'_> {
 
             // When duplicate physical copies are disabled, a verified copy
             // anywhere else is sufficient; don't create another copy here.
-            if !tier.config.allow_duplicates {
-                if let Some(inventory) = shared_inventory {
-                    let media = crate::cache_shared::MediaKey::new(
-                        selection.master_id.clone(),
-                        relative.to_path_buf(),
-                    );
+            if !tier.config.allow_duplicates
+                && let Some(inventory) = shared_inventory
+            {
+                let media = crate::cache_shared::MediaKey::new(
+                    selection.master_id.clone(),
+                    relative.to_path_buf(),
+                );
 
-                    let master_path = master.resolve_local_path(std::path::Path::new(&item.path));
+                let master_path = master.resolve_local_path(std::path::Path::new(&item.path));
 
-                    if let Some(master_path) = master_path {
-                        if inventory.has_verified_alternative_for_cache_membership(
-                            &media,
-                            &tier.config.id,
-                            &crate::cache_shared::PhysicalCacheRoot::resolve(&tier.store.path)?,
-                            &master_path,
-                        ) {
-                            debug!(
-                                "Skipping duplicate cache placement: {} \
+                if let Some(master_path) = master_path
+                    && inventory.has_verified_alternative_for_cache_membership(
+                        &media,
+                        &tier.config.id,
+                        &crate::cache_shared::PhysicalCacheRoot::resolve(&tier.store.path)?,
+                        &master_path,
+                    )
+                {
+                    debug!(
+                        "Skipping duplicate cache placement: {} \
                                  (verified copy exists in another physical cache)",
-                                item.path
-                            );
-                            continue;
-                        }
-                    }
+                        item.path
+                    );
+                    continue;
                 }
             }
 
@@ -1163,18 +1185,18 @@ impl CacheOperations<'_> {
                 continue;
             }
 
-            let result = self.cache_item_with_count(
+            let result = self.cache_item_with_count(CacheItemContext {
                 tier,
                 master,
                 item,
-                &cache_ranks,
-                &eviction_candidates,
-                &mut eviction_cursor,
-                &mut tier_usage.0,
-                &mut tier_usage.1,
+                cache_ranks: &cache_ranks,
+                eviction_candidates: &eviction_candidates,
+                eviction_cursor: &mut eviction_cursor,
+                current_cache_size: &mut tier_usage.0,
+                current_cache_files: &mut tier_usage.1,
                 io_stats,
                 shutdown_requested,
-            );
+            });
 
             match result {
                 Ok((size, elapsed)) => {
@@ -1231,20 +1253,21 @@ impl CacheOperations<'_> {
 
     fn cache_item_with_count(
         &self,
-        tier: &CacheTier,
-        master: &MasterConfig,
-        item: &SelectedMedia,
-        cache_ranks: &std::collections::HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
-        eviction_candidates: &[crate::cache::CachedFile],
-        eviction_cursor: &mut usize,
-        current_cache_size: &mut u64,
-        current_cache_files: &mut usize,
-        io_stats: &crate::io_stats::SharedIoStats,
-        shutdown_requested: Option<&std::sync::atomic::AtomicBool>,
+        context: CacheItemContext<'_>,
     ) -> Result<(u64, std::time::Duration), TierPlacementError> {
+        let CacheItemContext {
+            tier,
+            master,
+            item,
+            cache_ranks,
+            eviction_candidates,
+            eviction_cursor,
+            current_cache_size,
+            current_cache_files,
+            io_stats,
+            shutdown_requested,
+        } = context;
+
         let jellyfin_path = std::path::Path::new(&item.path);
 
         let source = master.resolve_local_path(jellyfin_path).ok_or_else(|| {
@@ -1258,13 +1281,13 @@ impl CacheOperations<'_> {
         let size = source_metadata.len();
         let source_modified = source_metadata.modified()?;
 
-        if let Some(maximum) = tier.parsed_limits.maximum_file_size {
-            if size > maximum {
-                return Err(TierPlacementError::Rejected(format!(
-                    "file '{}' is {} bytes, maximum is {} bytes",
-                    item.path, size, maximum
-                )));
-            }
+        if let Some(maximum) = tier.parsed_limits.maximum_file_size
+            && size > maximum
+        {
+            return Err(TierPlacementError::Rejected(format!(
+                "file '{}' is {} bytes, maximum is {} bytes",
+                item.path, size, maximum
+            )));
         }
 
         let incoming_rank = (
@@ -1314,13 +1337,13 @@ impl CacheOperations<'_> {
 
         let maximum_size = tier.parsed_limits.maximum_size;
 
-        if let Some(maximum) = maximum_size {
-            if size > maximum {
-                return Err(TierPlacementError::Rejected(format!(
-                    "file '{}' is {} bytes, maximum cache size is {} bytes",
-                    item.path, size, maximum
-                )));
-            }
+        if let Some(maximum) = maximum_size
+            && size > maximum
+        {
+            return Err(TierPlacementError::Rejected(format!(
+                "file '{}' is {} bytes, maximum cache size is {} bytes",
+                item.path, size, maximum
+            )));
         }
 
         let minimum_free = tier.parsed_limits.minimum_free_space;
@@ -1340,42 +1363,42 @@ impl CacheOperations<'_> {
         // Satisfy the file-count limit first.
         if let Some(limit) = maximum_files {
             while projected_files >= limit {
-                self.plan_cache_eviction(
+                self.plan_cache_eviction(EvictionPlan {
                     tier,
-                    &master.id,
-                    &relative,
-                    &item.path,
+                    master_id: &master.id,
+                    relative: &relative,
+                    item_path: &item.path,
                     incoming_rank,
                     cache_ranks,
-                    eviction_candidates,
-                    &mut planning_cursor,
-                    &mut planned,
-                    &mut projected_size,
-                    &mut projected_files,
-                    &mut planned_bytes,
-                    "file-count limit",
-                )?;
+                    candidates: eviction_candidates,
+                    candidate_cursor: &mut planning_cursor,
+                    planned: &mut planned,
+                    projected_size: &mut projected_size,
+                    projected_files: &mut projected_files,
+                    planned_bytes: &mut planned_bytes,
+                    required_for: "file-count limit",
+                })?;
             }
         }
 
         // Then satisfy the size limit.
         if let Some(maximum) = maximum_size {
             while projected_size.saturating_add(size) > maximum {
-                self.plan_cache_eviction(
+                self.plan_cache_eviction(EvictionPlan {
                     tier,
-                    &master.id,
-                    &relative,
-                    &item.path,
+                    master_id: &master.id,
+                    relative: &relative,
+                    item_path: &item.path,
                     incoming_rank,
                     cache_ranks,
-                    eviction_candidates,
-                    &mut planning_cursor,
-                    &mut planned,
-                    &mut projected_size,
-                    &mut projected_files,
-                    &mut planned_bytes,
-                    "maximum cache size",
-                )?;
+                    candidates: eviction_candidates,
+                    candidate_cursor: &mut planning_cursor,
+                    planned: &mut planned,
+                    projected_size: &mut projected_size,
+                    projected_files: &mut projected_files,
+                    planned_bytes: &mut planned_bytes,
+                    required_for: "maximum cache size",
+                })?;
             }
         }
 
@@ -1651,20 +1674,20 @@ fn apply_selection_limits(
         }
     }
 
-    if let Some(limits) = limits {
-        if let Some(maximum_file_size) = limits.maximum_file_size {
-            selected.retain(|item| {
-                sizes
-                    .get(&item.item_id)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|files| files.iter().all(|(_, size)| *size <= maximum_file_size))
-            });
+    if let Some(limits) = limits
+        && let Some(maximum_file_size) = limits.maximum_file_size
+    {
+        selected.retain(|item| {
+            sizes
+                .get(&item.item_id)
+                .and_then(Option::as_ref)
+                .is_some_and(|files| files.iter().all(|(_, size)| *size <= maximum_file_size))
+        });
 
-            info!(
-                "{} maximum file size: {} bytes limit",
-                log_prefix, maximum_file_size
-            );
-        }
+        info!(
+            "{} maximum file size: {} bytes limit",
+            log_prefix, maximum_file_size
+        );
     }
 
     selected.sort_by(|a, b| {
@@ -2051,7 +2074,7 @@ impl Application {
             &self.library,
             &self.master,
             master_files,
-            &inventory_index,
+            inventory_index,
             "Snapshot view",
         );
     }
@@ -2122,13 +2145,7 @@ impl Application {
     }
 
     #[cfg(test)]
-    fn build_cache_rank_map(
-        &self,
-        selections: &[EffectiveCacheSelection],
-    ) -> HashMap<
-        (String, std::path::PathBuf),
-        (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-    > {
+    fn build_cache_rank_map(&self, selections: &[EffectiveCacheSelection]) -> CacheRankMap {
         CacheOperations {
             masters: &self.masters,
             cache_tiers: &self.cache_tiers,
@@ -2320,20 +2337,14 @@ impl Application {
     #[cfg(test)]
     pub(crate) fn maintain_cache_with_ranks(
         tier: &CacheTier,
-        cache_ranks: HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
+        cache_ranks: CacheRankMap,
     ) -> std::io::Result<(usize, u64)> {
         Self::maintain_cache_with_inventory(tier, cache_ranks, None, &HashMap::new())
     }
 
     fn maintain_cache_with_inventory(
         tier: &CacheTier,
-        cache_ranks: HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
+        cache_ranks: CacheRankMap,
         shared_inventory: Option<&crate::cache_shared::SharedCacheInventory>,
         masters: &HashMap<String, MasterConfig>,
     ) -> std::io::Result<(usize, u64)> {
@@ -2405,10 +2416,7 @@ impl Application {
 
     fn maintain_cache_with_ranks_and_evict<F>(
         tier: &CacheTier,
-        cache_ranks: HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
+        cache_ranks: CacheRankMap,
         shared_inventory: Option<(
             &crate::cache_shared::SharedCacheInventory,
             &HashMap<String, MasterConfig>,
@@ -2473,13 +2481,13 @@ impl Application {
 
         // Fail before deleting anything if even the logical size of every cached
         // file cannot bridge the free-space shortfall.
-        if let Some(minimum) = minimum_free_space {
-            if free_space.saturating_add(remaining_candidate_bytes) < minimum {
-                return Err(std::io::Error::other(format!(
-                    "cache '{}' cannot satisfy minimum_free_space; no files evicted",
-                    cache.id
-                )));
-            }
+        if let Some(minimum) = minimum_free_space
+            && free_space.saturating_add(remaining_candidate_bytes) < minimum
+        {
+            return Err(std::io::Error::other(format!(
+                "cache '{}' cannot satisfy minimum_free_space; no files evicted",
+                cache.id
+            )));
         }
 
         let mut evicted_files = 0usize;
@@ -2506,13 +2514,13 @@ impl Application {
             // Include the current candidate and all later candidates in the
             // feasibility estimate. Avoid further deletions if they cannot bridge
             // the current free-space shortfall.
-            if let Some(minimum) = minimum_free_space {
-                if free_space.saturating_add(remaining_candidate_bytes) < minimum {
-                    return Err(std::io::Error::other(format!(
-                        "cache '{}' cannot satisfy minimum_free_space; stopped evicting",
-                        cache.id
-                    )));
-                }
+            if let Some(minimum) = minimum_free_space
+                && free_space.saturating_add(remaining_candidate_bytes) < minimum
+            {
+                return Err(std::io::Error::other(format!(
+                    "cache '{}' cannot satisfy minimum_free_space; stopped evicting",
+                    cache.id
+                )));
             }
 
             info!(
@@ -2580,10 +2588,7 @@ impl Application {
         &self,
         master: &MasterConfig,
         item: &SelectedMedia,
-        cache_ranks: &std::collections::HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
+        cache_ranks: &CacheRankMap,
         current_cache_size: &mut u64,
         io_stats: &crate::io_stats::SharedIoStats,
     ) -> Result<(u64, std::time::Duration), std::io::Error> {
@@ -2593,18 +2598,22 @@ impl Application {
             self.build_eviction_candidates(&self.cache_tiers[0], None, cache_ranks)?;
         let mut eviction_cursor = 0usize;
 
-        self.cache_item_with_count(
-            &self.cache_tiers[0],
+        CacheOperations {
+            masters: &self.masters,
+            cache_tiers: &self.cache_tiers,
+        }
+        .cache_item_with_count(CacheItemContext {
+            tier: &self.cache_tiers[0],
             master,
             item,
             cache_ranks,
-            &eviction_candidates,
-            &mut eviction_cursor,
+            eviction_candidates: &eviction_candidates,
+            eviction_cursor: &mut eviction_cursor,
             current_cache_size,
-            &mut current_cache_files,
+            current_cache_files: &mut current_cache_files,
             io_stats,
-            None,
-        )
+            shutdown_requested: None,
+        })
         .map_err(|error| match error {
             TierPlacementError::Rejected(message) => std::io::Error::other(message),
             TierPlacementError::Io(error) => error,
@@ -2616,51 +2625,13 @@ impl Application {
         &self,
         tier: &CacheTier,
         shared_inventory: Option<&crate::cache_shared::SharedCacheInventory>,
-        cache_ranks: &std::collections::HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
+        cache_ranks: &CacheRankMap,
     ) -> Result<Vec<crate::cache::CachedFile>, std::io::Error> {
         CacheOperations {
             masters: &self.masters,
             cache_tiers: &self.cache_tiers,
         }
         .build_eviction_candidates(tier, shared_inventory, cache_ranks)
-    }
-
-    #[cfg(test)]
-    fn cache_item_with_count(
-        &self,
-        tier: &CacheTier,
-        master: &MasterConfig,
-        item: &SelectedMedia,
-        cache_ranks: &std::collections::HashMap<
-            (String, std::path::PathBuf),
-            (i32, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>),
-        >,
-        eviction_candidates: &[crate::cache::CachedFile],
-        eviction_cursor: &mut usize,
-        current_cache_size: &mut u64,
-        current_cache_files: &mut usize,
-        io_stats: &crate::io_stats::SharedIoStats,
-        shutdown_requested: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(u64, std::time::Duration), TierPlacementError> {
-        CacheOperations {
-            masters: &self.masters,
-            cache_tiers: &self.cache_tiers,
-        }
-        .cache_item_with_count(
-            tier,
-            master,
-            item,
-            cache_ranks,
-            eviction_candidates,
-            eviction_cursor,
-            current_cache_size,
-            current_cache_files,
-            io_stats,
-            shutdown_requested,
-        )
     }
 
     pub fn log_selection_summary(&self) {

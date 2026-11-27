@@ -491,15 +491,27 @@ fn refresh_schedule_status(state: &RefreshState) -> serde_json::Map<String, serd
     result
 }
 
-async fn run_status_server(
+struct StatusServerContext {
     provider: Arc<metrics::StatusSnapshotProvider>,
-    listener: tokio::net::UnixListener,
     socket_path: std::path::PathBuf,
     config_path: Arc<std::path::PathBuf>,
     refresh_tx: mpsc::Sender<RefreshRequest>,
+    manual_refresh_notify_tx: tokio::sync::watch::Sender<u64>,
     refresh_state: Arc<Mutex<RefreshState>>,
     availability: Arc<master_availability::MasterAvailabilityManager>,
-) {
+}
+
+async fn run_status_server(listener: tokio::net::UnixListener, context: StatusServerContext) {
+    let StatusServerContext {
+        provider,
+        socket_path,
+        config_path,
+        refresh_tx,
+        manual_refresh_notify_tx,
+        refresh_state,
+        availability,
+    } = context;
+
     use tokio::io::AsyncWriteExt;
 
     const STATUS_SOCKET_HELP: &str = "\
@@ -676,19 +688,17 @@ Commands are newline-terminated; each connection handles one request.
                 continue;
             }
 
-            if !force {
-                if let Some(remaining) = state.lockout_remaining() {
-                    let message = format!(
-                        "refresh request ignored: refresh lockout active ({} remaining)\n",
-                        format_duration(remaining)
-                    );
+            if !force && let Some(remaining) = state.lockout_remaining() {
+                let message = format!(
+                    "refresh request ignored: refresh lockout active ({} remaining)\n",
+                    format_duration(remaining)
+                );
 
-                    if let Err(error) = writer.write_all(message.as_bytes()).await {
-                        debug!("Failed to send refresh response: {error}");
-                    }
-
-                    continue;
+                if let Err(error) = writer.write_all(message.as_bytes()).await {
+                    debug!("Failed to send refresh response: {error}");
                 }
+
+                continue;
             }
 
             state.active_since = Some(std::time::Instant::now());
@@ -710,6 +720,10 @@ Commands are newline-terminated; each connection handles one request.
 
                 continue;
             }
+
+            manual_refresh_notify_tx.send_modify(|generation| {
+                *generation = generation.wrapping_add(1);
+            });
 
             if let Err(error) = writer.write_all(b"refresh accepted\n").await {
                 debug!("Failed to send refresh response: {error}");
@@ -829,7 +843,7 @@ Commands are newline-terminated; each connection handles one request.
 
             continue;
         }
-        if let Some(force) = parse_cache_reconcile_command(&request) {
+        if let Some(force) = parse_cache_reconcile_command(request) {
             info!("Manual cache reconciliation requested (force={force}).");
 
             if refresh_tx
@@ -854,7 +868,7 @@ Commands are newline-terminated; each connection handles one request.
             continue;
         }
 
-        if let Some(config_path) = parse_reload_what_if_command(&request, config_path.as_path()) {
+        if let Some(config_path) = parse_reload_what_if_command(request, config_path.as_path()) {
             info!(
                 "Manual reload what-if request received: {}",
                 config_path.display()
@@ -961,7 +975,7 @@ Commands are newline-terminated; each connection handles one request.
     }
 }
 
-async fn run_library_snapshot_task(
+struct LibrarySnapshotTask {
     snapshot_config: config::LibrarySnapshotConfig,
     retry_config: config::LibraryRetryConfig,
     masters: Vec<config::MasterConfig>,
@@ -970,8 +984,40 @@ async fn run_library_snapshot_task(
     status: Arc<Mutex<status::RuntimeStatus>>,
     retry_state: Arc<std::sync::Mutex<AutoRefreshRetryState>>,
     refresh_tx: mpsc::Sender<LibrarySnapshotRefresh>,
+}
+
+struct LibrarySnapshotContext<'a> {
+    snapshot_config: &'a config::LibrarySnapshotConfig,
+    retry_config: &'a config::LibraryRetryConfig,
+    availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+    availability_enabled: bool,
+    status: &'a Arc<Mutex<status::RuntimeStatus>>,
+    refresh_tx: &'a mpsc::Sender<LibrarySnapshotRefresh>,
+}
+
+async fn run_library_snapshot_task(
+    task: LibrarySnapshotTask,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let LibrarySnapshotTask {
+        snapshot_config,
+        retry_config,
+        masters,
+        availability_manager,
+        availability_enabled,
+        status,
+        retry_state,
+        refresh_tx,
+    } = task;
+
+    let context = LibrarySnapshotContext {
+        snapshot_config: &snapshot_config,
+        retry_config: &retry_config,
+        availability_manager: &availability_manager,
+        availability_enabled,
+        status: &status,
+        refresh_tx: &refresh_tx,
+    };
     if !snapshot_config.enabled {
         info!("Library snapshot background refresh disabled.");
         return;
@@ -992,14 +1038,9 @@ async fn run_library_snapshot_task(
         tokio::select! {
             _ = interval_timer.tick() => {
                 if !refresh_library_snapshots(
-                    &snapshot_config,
-                    &retry_config,
+                    &context,
                     &masters,
-                    &availability_manager,
-                    availability_enabled,
-                    &status,
                     &retry_state,
-                    &refresh_tx,
                     &mut shutdown_rx,
                 )
                 .await
@@ -1163,14 +1204,18 @@ async fn run_auto_refresh_task(
 
         let master_id = request.master.id.clone();
 
-        let outcome = refresh_one_master_snapshot(
-            &request.master,
-            &request.snapshot_config,
-            &request.retry_config,
-            &availability_manager,
+        let context = LibrarySnapshotContext {
+            snapshot_config: &request.snapshot_config,
+            retry_config: &request.retry_config,
+            availability_manager: &availability_manager,
             availability_enabled,
-            &status,
-            &refresh_tx,
+            status: &status,
+            refresh_tx: &refresh_tx,
+        };
+
+        let outcome = refresh_one_master_snapshot(
+            &context,
+            &request.master,
             Some(request.lease),
             &mut shutdown_rx,
         )
@@ -1233,14 +1278,9 @@ async fn run_auto_refresh_task(
 }
 
 async fn refresh_library_snapshots(
-    snapshot_config: &config::LibrarySnapshotConfig,
-    retry_config: &config::LibraryRetryConfig,
+    context: &LibrarySnapshotContext<'_>,
     masters: &[config::MasterConfig],
-    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
-    availability_enabled: bool,
-    status: &Arc<Mutex<status::RuntimeStatus>>,
     retry_state: &Arc<std::sync::Mutex<AutoRefreshRetryState>>,
-    refresh_tx: &mpsc::Sender<LibrarySnapshotRefresh>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     info!("Library snapshot background refresh started.");
@@ -1248,18 +1288,7 @@ async fn refresh_library_snapshots(
     let mut failure_count = 0usize;
 
     for master in masters {
-        let outcome = refresh_one_master_snapshot(
-            master,
-            snapshot_config,
-            retry_config,
-            availability_manager,
-            availability_enabled,
-            status,
-            refresh_tx,
-            None,
-            shutdown_rx,
-        )
-        .await;
+        let outcome = refresh_one_master_snapshot(context, master, None, shutdown_rx).await;
 
         {
             let mut state = retry_state
@@ -1301,16 +1330,19 @@ async fn refresh_library_snapshots(
 }
 
 async fn refresh_one_master_snapshot(
+    context: &LibrarySnapshotContext<'_>,
     master: &config::MasterConfig,
-    snapshot_config: &config::LibrarySnapshotConfig,
-    retry_config: &config::LibraryRetryConfig,
-    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
-    availability_enabled: bool,
-    status: &Arc<Mutex<status::RuntimeStatus>>,
-    refresh_tx: &mpsc::Sender<LibrarySnapshotRefresh>,
     supplied_lease: Option<staging::MasterLeaseGuard>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> MasterSnapshotRefreshOutcome {
+    let LibrarySnapshotContext {
+        snapshot_config,
+        retry_config,
+        availability_manager,
+        availability_enabled,
+        status,
+        refresh_tx,
+    } = context;
     if *shutdown_rx.borrow() {
         info!("Library snapshot background refresh stopping.");
         return MasterSnapshotRefreshOutcome::Stop;
@@ -1340,7 +1372,7 @@ async fn refresh_one_master_snapshot(
 
     // A supplied lease was acquired by the staging-copy path. Reuse it
     // rather than attempting to acquire a second lease.
-    if master_lease.is_none() && availability_enabled && master.availability.enabled {
+    if master_lease.is_none() && *availability_enabled && master.availability.enabled {
         match availability_manager
             .try_acquire_lease_if_online(&master.id)
             .await
@@ -2308,7 +2340,7 @@ fn reconcile_and_populate_caches_from_snapshot(
             &effective_selections,
             &snapshot.masters,
             &placement_views,
-            &cache,
+            cache,
         );
         if let Some(allowed_master_ids) = population_allowed_master_ids {
             population_selections
@@ -2353,17 +2385,17 @@ fn reconcile_and_populate_caches_from_snapshot(
 
         // Refresh only this physical root so subsequent caches see the
         // removals and copies made during this iteration.
-        if let Some(inventory) = shared_inventory.as_mut() {
-            if let Err(error) = inventory.refresh_cache_root(&snapshot.config, &cache.id) {
-                let message = format!(
-                    "Unable to refresh shared-cache inventory for '{}'; \
+        if let Some(inventory) = shared_inventory.as_mut()
+            && let Err(error) = inventory.refresh_cache_root(&snapshot.config, &cache.id)
+        {
+            let message = format!(
+                "Unable to refresh shared-cache inventory for '{}'; \
                          stopping reconciliation to avoid stale placement decisions: {error}",
-                    cache.id
-                );
-                error!("{message}");
-                reconciliation_errors.push(message);
-                return reconciliation_errors;
-            }
+                cache.id
+            );
+            error!("{message}");
+            reconciliation_errors.push(message);
+            return reconciliation_errors;
         }
     }
     reconciliation_errors
@@ -2764,17 +2796,29 @@ fn prepare_reflection_mount(
     Ok((filtered, jellyfin_root))
 }
 
+struct ReflectionMountServices<'a> {
+    read_refresh_tx: &'a tokio::sync::watch::Sender<Option<std::time::Instant>>,
+    io_stats: &'a io_stats::SharedIoStats,
+    scan_registry: status::NamespaceScanRegistry,
+    availability_manager: Arc<master_availability::MasterAvailabilityManager>,
+    auto_refresh_request_tx: &'a mpsc::UnboundedSender<AutoRefreshRequest>,
+    auto_refresh_retry_state: &'a Arc<std::sync::Mutex<AutoRefreshRetryState>>,
+}
+
 async fn mount_reflection(
     config: &Config,
     reflection: &config::ReflectionConfig,
     runtime_views: &[runtime::RuntimeView],
-    read_refresh_tx: &tokio::sync::watch::Sender<Option<std::time::Instant>>,
-    io_stats: &io_stats::SharedIoStats,
-    scan_registry: status::NamespaceScanRegistry,
-    availability_manager: std::sync::Arc<master_availability::MasterAvailabilityManager>,
-    auto_refresh_request_tx: &mpsc::UnboundedSender<AutoRefreshRequest>,
-    auto_refresh_retry_state: &Arc<std::sync::Mutex<AutoRefreshRetryState>>,
+    services: ReflectionMountServices<'_>,
 ) -> Result<(RuntimeReflection, fuser::BackgroundSession), String> {
+    let ReflectionMountServices {
+        read_refresh_tx,
+        io_stats,
+        scan_registry,
+        availability_manager,
+        auto_refresh_request_tx,
+        auto_refresh_retry_state,
+    } = services;
     let master_files = runtime_views
         .iter()
         .find(|view| view.application.master.id == reflection.master)
@@ -2822,11 +2866,13 @@ async fn mount_reflection(
         cache_stores.first().cloned(),
         cache_stores.clone(),
         &[],
-        read_refresh_tx.clone(),
-        threshold,
-        io_stats.clone(),
-        1000,
-        1000,
+        filesystem::ViewFilesystemOptions {
+            read_refresh_tx: read_refresh_tx.clone(),
+            read_completion_threshold: threshold,
+            io_stats: io_stats.clone(),
+            uid: 1000,
+            gid: 1000,
+        },
     );
     filesystem.set_availability_manager(availability_manager, tokio::runtime::Handle::current());
     filesystem.set_read_trigger_enabled(config.refresh.read_trigger_enabled());
@@ -3095,23 +3141,32 @@ fn prepare_reflection_refresh(
     }
 }
 
+struct ReflectionRefreshContext<'a> {
+    config: &'a Config,
+    runtime_views: &'a [runtime::RuntimeView],
+    registry: &'a status::NamespaceScanRegistry,
+    availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+}
+
 async fn refresh_reflection_namespaces(
-    config: &Config,
-    runtime_views: &[runtime::RuntimeView],
+    context: &ReflectionRefreshContext<'_>,
     reflections: &mut [RuntimeReflection],
     only_master: Option<&str>,
     only_reflection: Option<&str>,
     force: bool,
-    registry: status::NamespaceScanRegistry,
-    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
     already_leased_master_ids: HashSet<String>,
 ) -> Vec<String> {
+    let config = context.config;
+    let runtime_views = context.runtime_views;
+    let registry = context.registry;
+    let availability_manager = context.availability_manager;
+
     let mut failures = Vec::new();
     let only_master = only_master.map(str::to_owned);
     let only_reflection = only_reflection.map(str::to_owned);
 
-    for index in 0..reflections.len() {
-        let reflection = reflections[index].config.clone();
+    for runtime_reflection in reflections.iter_mut() {
+        let reflection = runtime_reflection.config.clone();
 
         if only_master
             .as_deref()
@@ -3123,8 +3178,8 @@ async fn refresh_reflection_namespaces(
             continue;
         }
 
-        let active_structure = reflections[index].active_structure.clone();
-        let active_entries = reflections[index].active_entries.clone();
+        let active_structure = runtime_reflection.active_structure.clone();
+        let active_entries = runtime_reflection.active_entries.clone();
         let master_files = runtime_views
             .iter()
             .find(|view| view.application.master.id == reflection.master)
@@ -3188,7 +3243,7 @@ async fn refresh_reflection_namespaces(
             Err(error) => {
                 let message = format!(
                     "Reflection '{}': blocking refresh task failed: {error}",
-                    reflections[index].config.id
+                    runtime_reflection.config.id
                 );
                 warn!("{message}");
                 failures.push(message);
@@ -3200,7 +3255,7 @@ async fn refresh_reflection_namespaces(
             ReflectionRefreshPreparation::StructureUnchanged { entry_count } => {
                 info!(
                     "Reflection '{}' namespace structure remains unchanged ({} entries).",
-                    reflections[index].config.id, entry_count
+                    runtime_reflection.config.id, entry_count
                 );
             }
             ReflectionRefreshPreparation::Failed(message) => {
@@ -3213,18 +3268,18 @@ async fn refresh_reflection_namespaces(
             } => {
                 if !force && filtered.entries == active_entries {
                     if fresh_scan_succeeded {
-                        reflections[index].active_structure =
+                        runtime_reflection.active_structure =
                             reflection_structure_from_entries(&filtered.entries);
                     }
                     info!(
                         "Reflection '{}' namespace unchanged ({} entries); skipping reload.",
-                        reflections[index].config.id,
+                        runtime_reflection.config.id,
                         filtered.entries.len()
                     );
                     continue;
                 }
 
-                let filesystem = reflections[index].filesystem.clone();
+                let filesystem = runtime_reflection.filesystem.clone();
                 let reload = tokio::task::spawn_blocking(move || {
                     let result = filesystem.reload_reflection_namespace(&filtered, &jellyfin_root);
                     (filtered, result)
@@ -3233,29 +3288,29 @@ async fn refresh_reflection_namespaces(
 
                 match reload {
                     Ok((filtered, Ok(()))) => {
-                        reflections[index].active_entries = filtered.entries.clone();
-                        reflections[index].active_structure =
+                        runtime_reflection.active_entries = filtered.entries.clone();
+                        runtime_reflection.active_structure =
                             reflection_structure_from_entries(&filtered.entries);
                         info!(
                             "Refreshed reflection '{}' ({} entries changed).",
-                            reflections[index].config.id,
+                            runtime_reflection.config.id,
                             filtered.entries.len()
                         );
                     }
                     Ok((_, Err(error))) => {
                         warn!(
                             "Could not refresh reflection '{}'; preserving active namespace: {error}",
-                            reflections[index].config.id
+                            runtime_reflection.config.id
                         );
                         failures.push(format!(
                             "Reflection '{}': namespace reload failed: {error}",
-                            reflections[index].config.id
+                            runtime_reflection.config.id
                         ));
                     }
                     Err(error) => {
                         let message = format!(
                             "Reflection '{}': namespace reload task failed: {error}",
-                            reflections[index].config.id
+                            runtime_reflection.config.id
                         );
                         warn!("{message}");
                         failures.push(message);
@@ -3292,14 +3347,13 @@ fn resolve_master_namespace_snapshot(
 
     match scanned {
         Ok(snapshot) => {
-            if snapshots_enabled {
-                if let Err(error) = namespace_snapshot::save_master(snapshot_dir, master, &snapshot)
-                {
-                    warn!(
-                        "Could not persist namespace snapshot for master '{}': {error}",
-                        master.id
-                    );
-                }
+            if snapshots_enabled
+                && let Err(error) = namespace_snapshot::save_master(snapshot_dir, master, &snapshot)
+            {
+                warn!(
+                    "Could not persist namespace snapshot for master '{}': {error}",
+                    master.id
+                );
             }
             Ok(snapshot)
         }
@@ -3343,17 +3397,31 @@ fn load_saved_master_namespace(
     filesystem.reload_master_namespace(&snapshot)
 }
 
-async fn build_view_filesystem_blocking(
-    application: app::Application,
+struct ViewFilesystemBuildContext<'a> {
     read_refresh_tx: tokio::sync::watch::Sender<Option<std::time::Instant>>,
     read_completion_threshold: u64,
     io_stats: io_stats::SharedIoStats,
     snapshots_enabled: bool,
-    snapshot_dir: &Path,
+    snapshot_dir: &'a Path,
     registry: status::NamespaceScanRegistry,
     availability_enabled: bool,
     availability_manager: Arc<master_availability::MasterAvailabilityManager>,
+}
+
+async fn build_view_filesystem_blocking(
+    application: app::Application,
+    context: ViewFilesystemBuildContext<'_>,
 ) -> Result<(app::Application, filesystem::ViewFilesystem), String> {
+    let ViewFilesystemBuildContext {
+        read_refresh_tx,
+        read_completion_threshold,
+        io_stats,
+        snapshots_enabled,
+        snapshot_dir,
+        registry,
+        availability_enabled,
+        availability_manager,
+    } = context;
     let needs_master_scan = application.view.namespace == config::NamespaceMode::AllMaster;
 
     // Initial AllMaster namespace scans must participate in master idle leases.
@@ -3406,11 +3474,13 @@ async fn build_view_filesystem_blocking(
             application.cache_store.clone(),
             application.cache_stores.clone(),
             &application.selected,
-            read_refresh_tx,
-            read_completion_threshold,
-            io_stats,
-            application.view.uid,
-            application.view.gid,
+            filesystem::ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold,
+                io_stats,
+                uid: application.view.uid,
+                gid: application.view.gid,
+            },
         );
 
         // Views take master file leases and can activate an unavailable
@@ -3742,17 +3812,29 @@ impl Drop for OperationLeaseGuard {
     }
 }
 
+struct ManualRefreshContext<'a> {
+    config: &'a Config,
+    refresh_state: &'a Arc<Mutex<RefreshState>>,
+    status: &'a Arc<Mutex<status::RuntimeStatus>>,
+    io_stats: &'a io_stats::SharedIoStats,
+    shutdown_requested: &'a Arc<AtomicBool>,
+    availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+}
+
 async fn handle_manual_refresh(
-    config: &Config,
-    runtime_views: &mut Vec<runtime::RuntimeView>,
+    context: ManualRefreshContext<'_>,
+    runtime_views: &mut [runtime::RuntimeView],
     runtime_reflections: &mut [RuntimeReflection],
-    refresh_state: &Arc<Mutex<RefreshState>>,
-    status: &Arc<Mutex<status::RuntimeStatus>>,
-    io_stats: &io_stats::SharedIoStats,
-    shutdown_requested: &Arc<AtomicBool>,
-    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
     force: bool,
 ) -> bool {
+    let ManualRefreshContext {
+        config,
+        refresh_state,
+        status,
+        io_stats,
+        shutdown_requested,
+        availability_manager,
+    } = context;
     info!(
         "{} refresh requested.",
         if force { "Forced" } else { "Manual" }
@@ -3791,14 +3873,16 @@ async fn handle_manual_refresh(
 
     refresh_failures.extend(
         refresh_reflection_namespaces(
-            config,
-            runtime_views,
+            &ReflectionRefreshContext {
+                config,
+                runtime_views,
+                registry: &scan_registry,
+                availability_manager,
+            },
             runtime_reflections,
             None,
             None,
             force,
-            scan_registry.clone(),
-            availability_manager,
             operation_leases.master_ids.iter().cloned().collect(),
         )
         .await,
@@ -4308,10 +4392,10 @@ async fn handle_maintain_cache_blocking(config: &Config, runtime_views: &[runtim
             }
         }
 
-        if let Some(tier) = cache_tier {
-            if !rank_sources.is_empty() {
-                plans.push((tier, rank_sources));
-            }
+        if let Some(tier) = cache_tier
+            && !rank_sources.is_empty()
+        {
+            plans.push((tier, rank_sources));
         }
     }
 
@@ -4899,6 +4983,15 @@ async fn handle_reload_what_if(
 
     info!("What-if evaluation complete. No runtime changes were made.");
 }
+struct FullReloadContext<'a> {
+    status: &'a Arc<Mutex<status::RuntimeStatus>>,
+    read_refresh_tx: &'a tokio::sync::watch::Sender<Option<std::time::Instant>>,
+    io_stats: &'a io_stats::SharedIoStats,
+    availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+    auto_refresh_request_tx: &'a mpsc::UnboundedSender<AutoRefreshRequest>,
+    auto_refresh_retry_state: &'a Arc<std::sync::Mutex<AutoRefreshRetryState>>,
+}
+
 async fn handle_reload_full(
     apply: bool,
     force: bool,
@@ -4906,13 +4999,16 @@ async fn handle_reload_full(
     runtime_views: &mut Vec<runtime::RuntimeView>,
     runtime_reflections: &mut Vec<RuntimeReflection>,
     sessions: &mut Vec<(String, fuser::BackgroundSession)>,
-    status: &Arc<Mutex<status::RuntimeStatus>>,
-    read_refresh_tx: &tokio::sync::watch::Sender<Option<std::time::Instant>>,
-    io_stats: &io_stats::SharedIoStats,
-    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
-    auto_refresh_request_tx: &mpsc::UnboundedSender<AutoRefreshRequest>,
-    auto_refresh_retry_state: &Arc<std::sync::Mutex<AutoRefreshRetryState>>,
+    context: FullReloadContext<'_>,
 ) -> Result<Option<(config::Config, Vec<(String, crate::jellyfin::JellyfinApi)>)>, String> {
+    let FullReloadContext {
+        status,
+        read_refresh_tx,
+        io_stats,
+        availability_manager,
+        auto_refresh_request_tx,
+        auto_refresh_retry_state,
+    } = context;
     if force {
         warn!("Full reload running with FORCE enabled.");
     } else {
@@ -4939,8 +5035,8 @@ async fn handle_reload_full(
                         &view.filesystem,
                         &result.config,
                         &view.application.master.id,
-                        &auto_refresh_request_tx,
-                        &auto_refresh_retry_state,
+                        auto_refresh_request_tx,
+                        auto_refresh_retry_state,
                     );
                 }
 
@@ -4949,8 +5045,8 @@ async fn handle_reload_full(
                         &reflection.filesystem,
                         &result.config,
                         &reflection.config.master,
-                        &auto_refresh_request_tx,
-                        &auto_refresh_retry_state,
+                        auto_refresh_request_tx,
+                        auto_refresh_retry_state,
                     );
                 }
                 let active_reflection_configs: Vec<(
@@ -5110,14 +5206,16 @@ async fn handle_reload_full(
                 // Refresh unchanged reflections, then mount new and changed ones.
                 reload_errors.extend(
                     refresh_reflection_namespaces(
-                        &result.config,
-                        runtime_views,
+                        &ReflectionRefreshContext {
+                            config: &result.config,
+                            runtime_views,
+                            registry: &scan_registry,
+                            availability_manager,
+                        },
                         runtime_reflections,
                         None,
                         None,
                         force,
-                        scan_registry.clone(),
-                        availability_manager,
                         HashSet::new(),
                     )
                     .await,
@@ -5139,12 +5237,14 @@ async fn handle_reload_full(
                         &result.config,
                         reflection,
                         runtime_views,
-                        read_refresh_tx,
-                        io_stats,
-                        scan_registry.clone(),
-                        std::sync::Arc::clone(&availability_manager),
-                        &auto_refresh_request_tx,
-                        &auto_refresh_retry_state,
+                        ReflectionMountServices {
+                            read_refresh_tx,
+                            io_stats,
+                            scan_registry: scan_registry.clone(),
+                            availability_manager: std::sync::Arc::clone(availability_manager),
+                            auto_refresh_request_tx,
+                            auto_refresh_retry_state,
+                        },
                     )
                     .await
                     {
@@ -5241,14 +5341,16 @@ async fn handle_reload_full(
 
                     let (application, filesystem) = match build_view_filesystem_blocking(
                         application,
-                        read_refresh_tx.clone(),
-                        result.read_completion_threshold,
-                        io_stats.clone(),
-                        result.config.library_snapshots.enabled,
-                        Path::new(&result.config.library_snapshots.path),
-                        scan_registry.clone(),
-                        result.config.availability.enabled,
-                        Arc::clone(availability_manager),
+                        ViewFilesystemBuildContext {
+                            read_refresh_tx: read_refresh_tx.clone(),
+                            read_completion_threshold: result.read_completion_threshold,
+                            io_stats: io_stats.clone(),
+                            snapshots_enabled: result.config.library_snapshots.enabled,
+                            snapshot_dir: Path::new(&result.config.library_snapshots.path),
+                            registry: scan_registry.clone(),
+                            availability_enabled: result.config.availability.enabled,
+                            availability_manager: Arc::clone(availability_manager),
+                        },
                     )
                     .await
                     {
@@ -5632,30 +5734,31 @@ async fn handle_refresh_reflections_request(
 ) -> bool {
     let only_reflection = id.as_deref();
 
-    if let Some(id) = only_reflection {
-        if !runtime_reflections
+    if let Some(id) = only_reflection
+        && !runtime_reflections
             .iter()
             .any(|reflection| reflection.config.id == id)
-        {
-            warn!(
-                "Reflection refresh requested for unknown reflection '{}'.",
-                id
-            );
-            return false;
-        }
+    {
+        warn!(
+            "Reflection refresh requested for unknown reflection '{}'.",
+            id
+        );
+        return false;
     }
 
     let scan_registry = { status.lock().await.namespace_scan_registry() };
 
     let _ = refresh_reflection_namespaces(
-        config,
-        runtime_views,
+        &ReflectionRefreshContext {
+            config,
+            runtime_views,
+            registry: &scan_registry,
+            availability_manager,
+        },
         runtime_reflections,
         None,
         only_reflection,
         force,
-        scan_registry,
-        availability_manager,
         HashSet::new(),
     )
     .await;
@@ -5693,24 +5796,44 @@ fn build_session_poll_apis(
         .collect()
 }
 
+struct ReloadAdoptionContext<'a> {
+    config: &'a mut Config,
+    snapshot_provider: &'a Arc<metrics::StatusSnapshotProvider>,
+    availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+    refresh_state: &'a Arc<Mutex<RefreshState>>,
+    refresh_interval: &'a mut std::time::Duration,
+    read_delay: &'a mut std::time::Duration,
+    refresh_deadline: &'a mut Option<tokio::time::Instant>,
+    read_refresh_deadline: &'a mut Option<tokio::time::Instant>,
+    snapshot_shutdown_tx: &'a mut tokio::sync::watch::Sender<bool>,
+    snapshot_task: &'a mut tokio::task::JoinHandle<()>,
+    snapshot_refresh_rx: &'a mut mpsc::Receiver<LibrarySnapshotRefresh>,
+    snapshot_refresh_tx: &'a mpsc::Sender<LibrarySnapshotRefresh>,
+    status: &'a Arc<Mutex<status::RuntimeStatus>>,
+    auto_refresh_retry_state: &'a Arc<std::sync::Mutex<AutoRefreshRetryState>>,
+}
+
 async fn adopt_reloaded_configuration(
     new_config: Config,
     session_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
-    config: &mut Config,
-    snapshot_provider: &Arc<metrics::StatusSnapshotProvider>,
-    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
-    refresh_state: &Arc<Mutex<RefreshState>>,
-    refresh_interval: &mut std::time::Duration,
-    read_delay: &mut std::time::Duration,
-    refresh_deadline: &mut Option<tokio::time::Instant>,
-    read_refresh_deadline: &mut Option<tokio::time::Instant>,
-    snapshot_shutdown_tx: &mut tokio::sync::watch::Sender<bool>,
-    snapshot_task: &mut tokio::task::JoinHandle<()>,
-    snapshot_refresh_rx: &mut mpsc::Receiver<LibrarySnapshotRefresh>,
-    snapshot_refresh_tx: &mpsc::Sender<LibrarySnapshotRefresh>,
-    status: &Arc<Mutex<status::RuntimeStatus>>,
-    auto_refresh_retry_state: &Arc<std::sync::Mutex<AutoRefreshRetryState>>,
+    context: ReloadAdoptionContext<'_>,
 ) -> Result<(), String> {
+    let ReloadAdoptionContext {
+        config,
+        snapshot_provider,
+        availability_manager,
+        refresh_state,
+        refresh_interval,
+        read_delay,
+        refresh_deadline,
+        read_refresh_deadline,
+        snapshot_shutdown_tx,
+        snapshot_task,
+        snapshot_refresh_rx,
+        snapshot_refresh_tx,
+        status,
+        auto_refresh_retry_state,
+    } = context;
     // Stop the old snapshot task before changing its configuration.
     let _ = snapshot_shutdown_tx.send(true);
 
@@ -5798,14 +5921,16 @@ async fn adopt_reloaded_configuration(
     *snapshot_shutdown_tx = new_shutdown_tx;
 
     *snapshot_task = tokio::spawn(run_library_snapshot_task(
-        config.library_snapshots.clone(),
-        config.library_retry.clone(),
-        config.masters.clone(),
-        Arc::clone(availability_manager),
-        config.availability.enabled,
-        status.clone(),
-        Arc::clone(auto_refresh_retry_state),
-        snapshot_refresh_tx.clone(),
+        LibrarySnapshotTask {
+            snapshot_config: config.library_snapshots.clone(),
+            retry_config: config.library_retry.clone(),
+            masters: config.masters.clone(),
+            availability_manager: Arc::clone(availability_manager),
+            availability_enabled: config.availability.enabled,
+            status: status.clone(),
+            retry_state: Arc::clone(auto_refresh_retry_state),
+            refresh_tx: snapshot_refresh_tx.clone(),
+        },
         new_shutdown_rx,
     ));
 
@@ -5948,16 +6073,27 @@ async fn handle_read_refresh_notification(
     }
 }
 
+struct SnapshotRefreshContext<'a> {
+    config: &'a Config,
+    status: &'a Arc<Mutex<status::RuntimeStatus>>,
+    io_stats: &'a io_stats::SharedIoStats,
+    shutdown_requested: &'a Arc<AtomicBool>,
+    availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+}
+
 async fn handle_snapshot_refresh(
     snapshot_refresh: LibrarySnapshotRefresh,
-    config: &Config,
-    runtime_views: &mut Vec<runtime::RuntimeView>,
+    context: SnapshotRefreshContext<'_>,
+    runtime_views: &mut [runtime::RuntimeView],
     _runtime_reflections: &mut [RuntimeReflection],
-    status: &Arc<Mutex<status::RuntimeStatus>>,
-    io_stats: &io_stats::SharedIoStats,
-    shutdown_requested: &Arc<AtomicBool>,
-    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
 ) {
+    let SnapshotRefreshContext {
+        config,
+        status,
+        io_stats,
+        shutdown_requested,
+        availability_manager,
+    } = context;
     if shutdown_requested.load(Ordering::Relaxed) {
         info!(
             "Discarding snapshot refresh for master '{}' because shutdown was requested.",
@@ -6478,6 +6614,8 @@ async fn main() -> Result<(), String> {
     let (refresh_tx, mut refresh_rx) = mpsc::channel::<RefreshRequest>(1);
     let (read_refresh_tx, mut read_refresh_rx) =
         tokio::sync::watch::channel::<Option<std::time::Instant>>(None);
+    let (manual_refresh_notify_tx, manual_refresh_notify_rx) =
+        tokio::sync::watch::channel::<u64>(0);
     let lockout = config
         .refresh
         .lockout_duration()
@@ -6536,13 +6674,16 @@ async fn main() -> Result<(), String> {
     ));
 
     let mut status_server = AbortOnDrop::new(tokio::spawn(run_status_server(
-        Arc::clone(&snapshot_provider),
         status_listener,
-        args.status_socket.clone(),
-        Arc::clone(&config_path),
-        refresh_tx.clone(),
-        Arc::clone(&refresh_state),
-        Arc::clone(&availability_manager),
+        StatusServerContext {
+            provider: Arc::clone(&snapshot_provider),
+            socket_path: args.status_socket.clone(),
+            config_path: Arc::clone(&config_path),
+            refresh_tx: refresh_tx.clone(),
+            manual_refresh_notify_tx: manual_refresh_notify_tx.clone(),
+            refresh_state: Arc::clone(&refresh_state),
+            availability: Arc::clone(&availability_manager),
+        },
     )));
 
     let mut http_server = http_listener.map(|listener| {
@@ -7029,14 +7170,16 @@ async fn main() -> Result<(), String> {
 
         let (application, filesystem) = build_view_filesystem_blocking(
             application,
-            read_refresh_tx.clone(),
-            read_completion_threshold,
-            io_stats.clone(),
-            config.library_snapshots.enabled,
-            Path::new(&config.library_snapshots.path),
-            scan_registry,
-            config.availability.enabled,
-            Arc::clone(&availability_manager),
+            ViewFilesystemBuildContext {
+                read_refresh_tx: read_refresh_tx.clone(),
+                read_completion_threshold,
+                io_stats: io_stats.clone(),
+                snapshots_enabled: config.library_snapshots.enabled,
+                snapshot_dir: Path::new(&config.library_snapshots.path),
+                registry: scan_registry,
+                availability_enabled: config.availability.enabled,
+                availability_manager: Arc::clone(&availability_manager),
+            },
         )
         .await
         .map_err(|error| {
@@ -7121,12 +7264,14 @@ async fn main() -> Result<(), String> {
             &config,
             reflection,
             &runtime_views,
-            &read_refresh_tx,
-            &io_stats,
-            scan_registry,
-            std::sync::Arc::clone(&availability_manager),
-            &auto_refresh_request_tx,
-            &auto_refresh_retry_state,
+            ReflectionMountServices {
+                read_refresh_tx: &read_refresh_tx,
+                io_stats: &io_stats,
+                scan_registry,
+                availability_manager: std::sync::Arc::clone(&availability_manager),
+                auto_refresh_request_tx: &auto_refresh_request_tx,
+                auto_refresh_retry_state: &auto_refresh_retry_state,
+            },
         )
         .await
         {
@@ -7228,14 +7373,16 @@ async fn main() -> Result<(), String> {
     let (snapshot_refresh_tx, mut snapshot_refresh_rx) = mpsc::channel::<LibrarySnapshotRefresh>(8);
 
     let mut snapshot_task = tokio::spawn(run_library_snapshot_task(
-        config.library_snapshots.clone(),
-        config.library_retry.clone(),
-        config.masters.clone(),
-        Arc::clone(&availability_manager),
-        config.availability.enabled,
-        status.clone(),
-        Arc::clone(&auto_refresh_retry_state),
-        snapshot_refresh_tx.clone(),
+        LibrarySnapshotTask {
+            snapshot_config: config.library_snapshots.clone(),
+            retry_config: config.library_retry.clone(),
+            masters: config.masters.clone(),
+            availability_manager: Arc::clone(&availability_manager),
+            availability_enabled: config.availability.enabled,
+            status: status.clone(),
+            retry_state: Arc::clone(&auto_refresh_retry_state),
+            refresh_tx: snapshot_refresh_tx.clone(),
+        },
         snapshot_shutdown_rx,
     ));
 
@@ -7276,6 +7423,7 @@ async fn main() -> Result<(), String> {
     let _idle_supervisor = {
         let manager = Arc::clone(&availability_manager);
         let status = Arc::clone(&status);
+        let mut manual_refresh_notify_rx = manual_refresh_notify_rx;
 
         AbortOnDrop::new(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -7284,7 +7432,10 @@ async fn main() -> Result<(), String> {
             loop {
                 interval.tick().await;
 
-                wait_for_refresh_completion(&status).await;
+                match wait_for_refresh_completion(&status, &mut manual_refresh_notify_rx).await {
+                    RefreshWaitResult::RefreshFinished => {}
+                    RefreshWaitResult::ManualRefreshRequested => continue,
+                }
 
                 for (master_id, result) in manager.deactivate_idle_masters().await {
                     match result {
@@ -7304,26 +7455,30 @@ async fn main() -> Result<(), String> {
                  Some(snapshot_refresh) = snapshot_refresh_rx.recv() => {
                      handle_snapshot_refresh(
                         snapshot_refresh,
-                        &config,
+                        SnapshotRefreshContext {
+                            config: &config,
+                            status: &status,
+                            io_stats: &io_stats,
+                            shutdown_requested: &shutdown_requested,
+                            availability_manager: &availability_manager,
+                        },
                         &mut runtime_views,
-                            &mut runtime_reflections,
-                        &status,
-                        &io_stats,
-                        &shutdown_requested,
-                        &availability_manager,
+                        &mut runtime_reflections,
                     ).await;
                  }
                 Some(auto_refresh) = auto_refresh_refresh_rx.recv() => {
                     handle_snapshot_refresh(
-                auto_refresh,
-                &config,
-                &mut runtime_views,
-                &mut runtime_reflections,
-                &status,
-                &io_stats,
-                &shutdown_requested,
-                &availability_manager,
-            ).await;
+                        auto_refresh,
+                        SnapshotRefreshContext {
+                            config: &config,
+                            status: &status,
+                            io_stats: &io_stats,
+                            shutdown_requested: &shutdown_requested,
+                            availability_manager: &availability_manager,
+                        },
+                        &mut runtime_views,
+                        &mut runtime_reflections,
+                    ).await;
         }
                 _ = shutdown_signal_rx.changed() => {
                      info!("Shutdown requested.");
@@ -7387,14 +7542,16 @@ async fn main() -> Result<(), String> {
                           }
                           RefreshRequest::Manual { force } => {
                               let succeeded = handle_manual_refresh(
-                                  &config,
+                                  ManualRefreshContext {
+                                      config: &config,
+                                      refresh_state: &refresh_state,
+                                      status: &status,
+                                      io_stats: &io_stats,
+                                      shutdown_requested: &shutdown_requested,
+                                      availability_manager: &availability_manager,
+                                  },
                                   &mut runtime_views,
                                   &mut runtime_reflections,
-                                  &refresh_state,
-                                  &status,
-                                  &io_stats,
-                                  &shutdown_requested,
-                                  &availability_manager,
                                   force,
                               ).await;
 
@@ -7442,16 +7599,18 @@ async fn main() -> Result<(), String> {
                      match handle_reload_full(
                          apply,
                          force,
-                            config_path.as_path(),
+                         config_path.as_path(),
                          &mut runtime_views,
                          &mut runtime_reflections,
                          &mut sessions,
-                         &status,
-                         &read_refresh_tx,
-                         &io_stats,
-                         &availability_manager,
-                        &auto_refresh_request_tx,
-                        &auto_refresh_retry_state,
+                         FullReloadContext {
+                             status: &status,
+                             read_refresh_tx: &read_refresh_tx,
+                             io_stats: &io_stats,
+                             availability_manager: &availability_manager,
+                             auto_refresh_request_tx: &auto_refresh_request_tx,
+                             auto_refresh_retry_state: &auto_refresh_retry_state,
+                         },
                      )
                      .await
                      {
@@ -7459,20 +7618,22 @@ async fn main() -> Result<(), String> {
                              if let Err(error) = adopt_reloaded_configuration(
                                  new_config,
                                  session_poll_apis,
-                                 &mut config,
-                                 &snapshot_provider,
-                                 &availability_manager,
-                                 &refresh_state,
-                                 &mut refresh_interval,
-                                 &mut read_delay,
-                                 &mut refresh_deadline,
-                                 &mut read_refresh_deadline,
-                                 &mut snapshot_shutdown_tx,
-                                 &mut snapshot_task,
-                                 &mut snapshot_refresh_rx,
-                                 &snapshot_refresh_tx,
-                                 &status,
-                                  &auto_refresh_retry_state,
+                                 ReloadAdoptionContext {
+                                     config: &mut config,
+                                     snapshot_provider: &snapshot_provider,
+                                     availability_manager: &availability_manager,
+                                     refresh_state: &refresh_state,
+                                     refresh_interval: &mut refresh_interval,
+                                     read_delay: &mut read_delay,
+                                     refresh_deadline: &mut refresh_deadline,
+                                     read_refresh_deadline: &mut read_refresh_deadline,
+                                     snapshot_shutdown_tx: &mut snapshot_shutdown_tx,
+                                     snapshot_task: &mut snapshot_task,
+                                     snapshot_refresh_rx: &mut snapshot_refresh_rx,
+                                     snapshot_refresh_tx: &snapshot_refresh_tx,
+                                     status: &status,
+                                     auto_refresh_retry_state: &auto_refresh_retry_state,
+                                 },
                              )
                              .await
                              {
@@ -7524,7 +7685,20 @@ async fn main() -> Result<(), String> {
     }
 }
 
-async fn wait_for_refresh_completion(status: &Mutex<status::RuntimeStatus>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshWaitResult {
+    RefreshFinished,
+    ManualRefreshRequested,
+}
+
+async fn wait_for_refresh_completion(
+    status: &Mutex<status::RuntimeStatus>,
+    manual_refresh_notify_rx: &mut tokio::sync::watch::Receiver<u64>,
+) -> RefreshWaitResult {
+    let log_interval = std::time::Duration::from_secs(5 * 60);
+    let mut next_log = tokio::time::Instant::now() + log_interval;
+    let mut notifications_open = true;
+
     loop {
         let refresh_running = {
             let guard = status.lock().await;
@@ -7535,10 +7709,25 @@ async fn wait_for_refresh_completion(status: &Mutex<status::RuntimeStatus>) {
         };
 
         if !refresh_running {
-            return;
+            return RefreshWaitResult::RefreshFinished;
         }
 
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::select! {
+            changed = manual_refresh_notify_rx.changed(), if notifications_open => {
+                match changed {
+                    Ok(()) => {
+                        info!("Accepted manual refresh command received; skipping this idle-deactivation attempt.");
+                        return RefreshWaitResult::ManualRefreshRequested;
+                    }
+                    Err(_) => notifications_open = false,
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            _ = tokio::time::sleep_until(next_log) => {
+                info!("Refresh is still running; idle master deactivation remains deferred.");
+                next_log = tokio::time::Instant::now() + log_interval;
+            }
+        }
     }
 }
 
@@ -7551,12 +7740,13 @@ mod idle_supervisor_tests {
     async fn idle_supervisor_waits_for_refresh_attempt_to_finish() {
         let io_stats: crate::io_stats::SharedIoStats = Default::default();
         let status = Arc::new(Mutex::new(status::RuntimeStatus::new(io_stats)));
+        let (_notify_tx, mut notify_rx) = tokio::sync::watch::channel(0u64);
 
         status.lock().await.begin_refresh();
 
         let waiting_status = Arc::clone(&status);
         let mut waiter = tokio::spawn(async move {
-            wait_for_refresh_completion(&waiting_status).await;
+            wait_for_refresh_completion(&waiting_status, &mut notify_rx).await
         });
 
         assert!(
@@ -7571,10 +7761,46 @@ mod idle_supervisor_tests {
             Some("test completion".into()),
         );
 
-        timeout(Duration::from_secs(2), &mut waiter)
-            .await
-            .expect("idle supervisor did not resume after refresh finished")
-            .expect("idle supervisor wait task panicked");
+        assert_eq!(
+            timeout(Duration::from_secs(2), &mut waiter)
+                .await
+                .expect("idle supervisor did not resume after refresh finished")
+                .expect("idle supervisor wait task panicked"),
+            RefreshWaitResult::RefreshFinished
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_notification_interrupts_idle_wait_without_cancelling_refresh() {
+        let io_stats: crate::io_stats::SharedIoStats = Default::default();
+        let status = Arc::new(Mutex::new(status::RuntimeStatus::new(io_stats)));
+        let (notify_tx, mut notify_rx) = tokio::sync::watch::channel(0u64);
+
+        status.lock().await.begin_refresh();
+
+        let waiting_status = Arc::clone(&status);
+        let waiter = tokio::spawn(async move {
+            wait_for_refresh_completion(&waiting_status, &mut notify_rx).await
+        });
+
+        notify_tx.send_modify(|generation| *generation += 1);
+
+        assert_eq!(
+            timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("manual notification did not interrupt idle wait")
+                .expect("idle supervisor wait task panicked"),
+            RefreshWaitResult::ManualRefreshRequested
+        );
+
+        let guard = status.lock().await;
+        assert!(
+            guard
+                .refresh
+                .as_ref()
+                .is_some_and(|refresh| matches!(refresh.outcome, status::RefreshOutcome::Running)),
+            "manual notification must not cancel the active refresh"
+        );
     }
 }
 
@@ -8009,22 +8235,26 @@ mod maintenance_dispatcher_tests {
             low_app.cache_store.clone(),
             low_app.cache_stores.clone(),
             &low_app.selected,
-            low_tx,
-            0,
-            io_stats.clone(),
-            1000,
-            1000,
+            filesystem::ViewFilesystemOptions {
+                read_refresh_tx: low_tx,
+                read_completion_threshold: 0,
+                io_stats: io_stats.clone(),
+                uid: 1000,
+                gid: 1000,
+            },
         );
         let high_fs = filesystem::ViewFilesystem::new_with_cache_stores(
             &master,
             high_app.cache_store.clone(),
             high_app.cache_stores.clone(),
             &high_app.selected,
-            high_tx,
-            0,
-            io_stats,
-            1000,
-            1000,
+            filesystem::ViewFilesystemOptions {
+                read_refresh_tx: high_tx,
+                read_completion_threshold: 0,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         );
 
         let runtime_views = vec![
@@ -8219,11 +8449,13 @@ mod maintenance_dispatcher_tests {
                 app_a.cache_store.clone(),
                 app_a.cache_stores.clone(),
                 &app_a.selected,
-                tx_a,
-                0,
-                io_stats.clone(),
-                1000,
-                1000,
+                filesystem::ViewFilesystemOptions {
+                    read_refresh_tx: tx_a,
+                    read_completion_threshold: 0,
+                    io_stats: io_stats.clone(),
+                    uid: 1000,
+                    gid: 1000,
+                },
             );
 
             let fs_b = filesystem::ViewFilesystem::new_with_cache_stores(
@@ -8231,11 +8463,13 @@ mod maintenance_dispatcher_tests {
                 app_b.cache_store.clone(),
                 app_b.cache_stores.clone(),
                 &app_b.selected,
-                tx_b,
-                0,
-                io_stats.clone(),
-                1000,
-                1000,
+                filesystem::ViewFilesystemOptions {
+                    read_refresh_tx: tx_b,
+                    read_completion_threshold: 0,
+                    io_stats: io_stats.clone(),
+                    uid: 1000,
+                    gid: 1000,
+                },
             );
 
             let view_a = runtime::RuntimeView {
@@ -8452,11 +8686,13 @@ mod maintenance_dispatcher_tests {
                 None,
                 Vec::new(),
                 &[],
-                read_refresh_tx,
-                0,
-                io_stats,
-                1000,
-                1000,
+                filesystem::ViewFilesystemOptions {
+                    read_refresh_tx,
+                    read_completion_threshold: 0,
+                    io_stats,
+                    uid: 1000,
+                    gid: 1000,
+                },
             );
             filesystem.set_staging(Some(Arc::clone(&original_cache)));
 
@@ -8704,14 +8940,19 @@ mod status_socket_regression_tests {
             Arc::clone(&availability),
             std::time::Duration::from_secs(5),
         ));
+        let (manual_refresh_notify_tx, _manual_refresh_notify_rx) =
+            tokio::sync::watch::channel::<u64>(0);
         let server = tokio::spawn(run_status_server(
-            provider,
             listener,
-            socket_path.clone(),
-            Arc::new(std::path::PathBuf::from("config.yaml")),
-            refresh_tx,
-            refresh_state,
-            availability,
+            StatusServerContext {
+                provider,
+                socket_path: socket_path.clone(),
+                config_path: Arc::new(std::path::PathBuf::from("config.yaml")),
+                refresh_tx,
+                manual_refresh_notify_tx,
+                refresh_state,
+                availability,
+            },
         ));
 
         let mut stream = {

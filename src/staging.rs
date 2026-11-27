@@ -141,6 +141,8 @@ pub struct ReadView {
 pub struct HandleBacking {
     state: RwLock<BackingState>,
     ticket: Mutex<Option<JobTicket>>,
+    authorized: AtomicBool,
+    last_authorization_check: Mutex<Option<Instant>>,
 }
 
 impl HandleBacking {
@@ -158,6 +160,8 @@ impl HandleBacking {
                 staged: staged.map(Arc::new),
             }),
             ticket: Mutex::new(None),
+            authorized: AtomicBool::new(false),
+            last_authorization_check: Mutex::new(None),
         })
     }
 
@@ -179,6 +183,8 @@ impl HandleBacking {
                 staged: staged.map(Arc::new),
             }),
             ticket: Mutex::new(None),
+            authorized: AtomicBool::new(false),
+            last_authorization_check: Mutex::new(None),
         })
     }
 
@@ -206,6 +212,65 @@ impl HandleBacking {
 
     pub fn set_ticket(&self, ticket: JobTicket) {
         *lock(&self.ticket, "HandleBacking.ticket") = Some(ticket);
+    }
+
+    /// Whether this handle has already passed playback authorization.
+    pub fn is_authorized(&self) -> bool {
+        self.authorized.load(Ordering::Acquire)
+    }
+
+    /// Begin an authorization check, throttled independently for this handle.
+    pub fn try_begin_authorization_check(&self) -> bool {
+        self.try_begin_authorization_check_at(Instant::now())
+    }
+
+    fn try_begin_authorization_check_at(&self, now: Instant) -> bool {
+        if self.authorized.load(Ordering::Acquire) {
+            return false;
+        }
+
+        const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+        let mut last = lock(
+            &self.last_authorization_check,
+            "HandleBacking.last_authorization_check",
+        );
+
+        if self.authorized.load(Ordering::Acquire) {
+            return false;
+        }
+
+        if last.is_some_and(|previous| now.duration_since(previous) < RECHECK_INTERVAL) {
+            return false;
+        }
+
+        *last = Some(now);
+        true
+    }
+
+    /// Cache successful authorization for the lifetime of this handle.
+    pub fn mark_authorized(&self) {
+        self.authorized.store(true, Ordering::Release);
+    }
+
+    /// Whether this handle is already registered with a staging copy.
+    pub fn has_ticket(&self) -> bool {
+        lock(&self.ticket, "HandleBacking.ticket").is_some()
+    }
+
+    /// Clear this handle's ticket only if it still belongs to the given job.
+    fn clear_ticket_for(&self, job: &Arc<CopyJob>) {
+        let ticket = {
+            let mut current = lock(&self.ticket, "HandleBacking.ticket");
+            if current
+                .as_ref()
+                .is_some_and(|ticket| Arc::ptr_eq(&ticket.job, job))
+            {
+                current.take()
+            } else {
+                None
+            }
+        };
+        drop(ticket);
     }
 
     /// Switch this handle to a staged copy and drop its master lease.
@@ -651,8 +716,24 @@ impl StagingCache {
                 return self.skip(SkipReason::Busy);
             }
 
-            job.attached.fetch_add(1, Ordering::SeqCst);
-            lock(&job.handles, "CopyJob.handles").push(Arc::downgrade(&request.backing));
+            let newly_attached = {
+                let mut handles = lock(&job.handles, "CopyJob.handles");
+                let backing = Arc::downgrade(&request.backing);
+                if handles.iter().any(|existing| existing.ptr_eq(&backing)) {
+                    false
+                } else {
+                    handles.push(backing);
+                    true
+                }
+            };
+
+            if newly_attached {
+                job.attached.fetch_add(1, Ordering::SeqCst);
+                request.backing.set_ticket(JobTicket {
+                    job: Arc::clone(&job),
+                    cache: Arc::clone(self),
+                });
+            }
 
             if let Some(callback) = request.auto_refresh {
                 let mut auto_refresh = lock(&job.auto_refresh, "CopyJob.auto_refresh");
@@ -661,11 +742,6 @@ impl StagingCache {
                 }
             }
 
-            request.backing.set_ticket(JobTicket {
-                job,
-                cache: Arc::clone(self),
-            });
-
             return StartOutcome::Attached;
         }
 
@@ -673,10 +749,10 @@ impl StagingCache {
         let (limits, staging) = (settings.limits.clone(), settings.staging);
         drop(settings);
 
-        if let Some(failed_at) = inner.failures.get(&key) {
-            if failed_at.elapsed() < staging.failure_backoff {
-                return self.skip(SkipReason::Backoff);
-            }
+        if let Some(failed_at) = inner.failures.get(&key)
+            && failed_at.elapsed() < staging.failure_backoff
+        {
+            return self.skip(SkipReason::Backoff);
         }
 
         if inner.jobs.len() >= staging.max_concurrent_copies {
@@ -975,16 +1051,28 @@ impl StagingCache {
         }
     }
 
-    fn finish_unsuccessful(&self, job: &CopyJob, failure: Option<String>) {
-        let mut inner = lock(&self.inner, "StagingCache.inner");
+    fn finish_unsuccessful(&self, job: &Arc<CopyJob>, failure: Option<String>) {
+        let handles = {
+            let mut inner = lock(&self.inner, "StagingCache.inner");
 
-        inner.jobs.remove(&job.key);
-        inner.reserved_bytes = inner.reserved_bytes.saturating_sub(job.size);
-        lock(&job.handles, "CopyJob.handles").clear();
+            inner.jobs.remove(&job.key);
+            inner.reserved_bytes = inner.reserved_bytes.saturating_sub(job.size);
 
-        if let Some(message) = failure {
-            inner.failures.insert(job.key.clone(), Instant::now());
-            inner.last_error = Some(format!("{}: {message}", job.key.1.display()));
+            let handles = lock(&job.handles, "CopyJob.handles")
+                .drain(..)
+                .filter_map(|weak| weak.upgrade())
+                .collect::<Vec<_>>();
+
+            if let Some(message) = failure {
+                inner.failures.insert(job.key.clone(), Instant::now());
+                inner.last_error = Some(format!("{}: {message}", job.key.1.display()));
+            }
+
+            handles
+        };
+
+        for handle in handles {
+            handle.clear_ticket_for(job);
         }
     }
 
@@ -1040,14 +1128,12 @@ impl StagingCache {
             return true;
         }
 
-        if let Some(minimum_free) = limits.minimum_free_space {
-            if let Ok(free) = self.store.filesystem_free_space() {
-                if free.saturating_sub(inner.reserved_bytes)
-                    < minimum_free.saturating_add(incoming_bytes)
-                {
-                    return true;
-                }
-            }
+        if let Some(minimum_free) = limits.minimum_free_space
+            && let Ok(free) = self.store.filesystem_free_space()
+            && free.saturating_sub(inner.reserved_bytes)
+                < minimum_free.saturating_add(incoming_bytes)
+        {
+            return true;
         }
 
         false
@@ -1595,6 +1681,40 @@ mod tests {
     }
 
     #[test]
+    fn authorization_checks_are_throttled_per_backing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authorization-test");
+        std::fs::write(&path, b"test").unwrap();
+        let file = Arc::new(File::open(path).unwrap());
+        let first = HandleBacking::new(Arc::clone(&file), "master", None, None);
+        let second = HandleBacking::new(Arc::clone(&file), "master", None, None);
+        let start = Instant::now();
+
+        assert!(first.try_begin_authorization_check_at(start));
+        assert!(!first.try_begin_authorization_check_at(start + Duration::from_millis(999)));
+        assert!(second.try_begin_authorization_check_at(start));
+        assert!(first.try_begin_authorization_check_at(start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn successful_authorization_skips_all_future_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authorization-test");
+        std::fs::write(&path, b"test").unwrap();
+        let file = Arc::new(File::open(path).unwrap());
+        let backing = HandleBacking::new(file, "master", None, None);
+
+        assert!(backing.try_begin_authorization_check());
+        backing.mark_authorized();
+
+        assert!(backing.is_authorized());
+        assert!(!backing.try_begin_authorization_check());
+        assert!(
+            !backing.try_begin_authorization_check_at(Instant::now() + Duration::from_secs(10))
+        );
+    }
+
+    #[test]
     fn copy_swaps_open_handle_to_staged_file() {
         let master_dir = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
@@ -1802,6 +1922,57 @@ mod tests {
         assert_eq!(cache.snapshot().copies_started, 1);
         assert_eq!(cache.snapshot().handles_swapped, 2);
     }
+    #[test]
+    fn repeated_attachment_of_same_backing_registers_and_swaps_once() {
+        let master_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let content = vec![5u8; 2 * COPY_CHUNK_BYTES];
+        let (file, modified) = master_file(master_dir.path(), "repeat.mkv", &content);
+        let config = staging_config(
+            "stage",
+            cache_dir.path(),
+            None,
+            StagingConfig {
+                copy_rate_limit: Some("1MiB".to_string()),
+                ..StagingConfig::default()
+            },
+        );
+        let cache = new_cache(&config);
+        let backing = HandleBacking::new(Arc::clone(&file), "master", None, None);
+        let size = content.len() as u64;
+
+        assert!(matches!(
+            cache.start_or_attach(
+                request("m", "repeat.mkv", &file, size, modified, &backing),
+                &no_lease
+            ),
+            StartOutcome::Started
+        ));
+
+        for _ in 0..10 {
+            assert!(matches!(
+                cache.start_or_attach(
+                    request("m", "repeat.mkv", &file, size, modified, &backing),
+                    &no_lease
+                ),
+                StartOutcome::Attached
+            ));
+        }
+
+        {
+            let inner = lock(&cache.inner, "test StagingCache.inner");
+            let job = inner
+                .jobs
+                .get(&("m".to_string(), PathBuf::from("repeat.mkv")))
+                .expect("copy job should still be running");
+            assert_eq!(job.attached.load(Ordering::SeqCst), 1);
+            assert_eq!(lock(&job.handles, "test CopyJob.handles").len(), 1);
+        }
+
+        wait_until(|| backing.source() == "cache");
+        assert_eq!(cache.snapshot().handles_swapped, 1);
+    }
+
     #[test]
     fn eligible_attached_request_triggers_auto_refresh_after_copy_with_original_lease() {
         let master_dir = tempfile::tempdir().unwrap();

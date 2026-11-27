@@ -364,10 +364,10 @@ pub fn current_mount(mount: &Path) -> std::io::Result<Option<MountEntry>> {
 
     let mut candidates = vec![mount.to_path_buf()];
 
-    if let Ok(real) = fs::canonicalize(mount) {
-        if real.as_path() != mount {
-            candidates.push(real);
-        }
+    if let Ok(real) = fs::canonicalize(mount)
+        && real.as_path() != mount
+    {
+        candidates.push(real);
     }
 
     Ok(find_mount(&contents, &candidates))

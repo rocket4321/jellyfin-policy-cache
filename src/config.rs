@@ -194,10 +194,10 @@ impl AccessPolicy {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if let Self::Users(users) = self {
-            if users.users.is_empty() {
-                return Err("users must contain at least one UID".to_string());
-            }
+        if let Self::Users(users) = self
+            && users.users.is_empty()
+        {
+            return Err("users must contain at least one UID".to_string());
         }
         Ok(())
     }
@@ -263,22 +263,12 @@ impl CommandSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 pub struct AvailabilityConfig {
     pub enabled: bool,
     pub auto_refresh_after_staging_copy: bool,
     pub readiness: ReadinessConfig,
     pub deactivation: DeactivationConfig,
-}
-
-impl Default for AvailabilityConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            auto_refresh_after_staging_copy: false,
-            readiness: ReadinessConfig::default(),
-            deactivation: DeactivationConfig::default(),
-        }
-    }
 }
 
 impl AvailabilityConfig {
@@ -364,43 +354,31 @@ impl Default for DeactivationConfig {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub enum AutomaticCommandPolicy {
     Always,
+    #[default]
     Never,
     WhenStarted,
 }
 
-impl Default for AutomaticCommandPolicy {
-    fn default() -> Self {
-        Self::Never
-    }
-}
-
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum ManualCommandPolicy {
+    #[default]
     Enabled,
     Disabled,
 }
 
-impl Default for ManualCommandPolicy {
-    fn default() -> Self {
-        Self::Enabled
-    }
-}
-
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub enum ActivationPolicy {
+    #[default]
     Never,
     BeforeOperation,
     OnReadMiss,
-}
-
-impl Default for ActivationPolicy {
-    fn default() -> Self {
-        Self::Never
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -488,6 +466,20 @@ impl MasterAvailabilityConfig {
         }
 
         if let Some(shutdown) = &self.shutdown {
+            if !matches!(shutdown.automatic, AutomaticCommandPolicy::Never) {
+                let wake_reactivates = self
+                    .wake
+                    .as_ref()
+                    .is_some_and(|wake| matches!(wake.automatic, AutomaticCommandPolicy::Always));
+
+                if !wake_reactivates {
+                    return Err(
+                        "automatic shutdown requires a wake command with automatic: always so the master can be reactivated on demand"
+                            .to_string(),
+                    );
+                }
+            }
+
             if let Some(value) = &shutdown.idle_delay {
                 let delay = parse_duration(value)
                     .map_err(|reason| format!("shutdown.idle_delay: {reason}"))?;
@@ -499,18 +491,6 @@ impl MasterAvailabilityConfig {
                 if matches!(shutdown.automatic, AutomaticCommandPolicy::Never) {
                     return Err(
                         "shutdown.idle_delay requires shutdown.automatic to be 'always' or 'when-started'"
-                            .to_string(),
-                    );
-                }
-
-                let wake_reactivates = self
-                    .wake
-                    .as_ref()
-                    .is_some_and(|wake| matches!(wake.automatic, AutomaticCommandPolicy::Always));
-
-                if !wake_reactivates {
-                    return Err(
-                        "shutdown.idle_delay requires a wake command with automatic: always so the master can be reactivated on demand"
                             .to_string(),
                     );
                 }
@@ -1405,15 +1385,11 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum ReadTrigger {
     Enabled,
+    #[default]
     Disabled,
-}
-
-impl Default for ReadTrigger {
-    fn default() -> Self {
-        Self::Disabled
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1783,11 +1759,7 @@ impl Config {
     pub fn views_for_cache(&self, cache_id: &str) -> Vec<&ViewConfig> {
         self.views
             .iter()
-            .filter(|view| {
-                self.effective_cache_tier_ids(view)
-                    .iter()
-                    .any(|tier_id| *tier_id == cache_id)
-            })
+            .filter(|view| self.effective_cache_tier_ids(view).contains(&cache_id))
             .collect()
     }
 
@@ -2056,13 +2028,13 @@ impl Config {
                             mount: view.mount.clone(),
                         });
                     }
-                } else if let Some(parent) = mount.parent() {
-                    if !parent.exists() || !parent.is_dir() {
-                        return Err(ConfigError::MissingViewMountParent {
-                            view_name: view.id.clone(),
-                            mount_parent: parent.display().to_string(),
-                        });
-                    }
+                } else if let Some(parent) = mount.parent()
+                    && (!parent.exists() || !parent.is_dir())
+                {
+                    return Err(ConfigError::MissingViewMountParent {
+                        view_name: view.id.clone(),
+                        mount_parent: parent.display().to_string(),
+                    });
                 }
                 debug!("    Mount path checked.");
             }
@@ -2148,13 +2120,13 @@ impl Config {
                 });
             }
 
-            if let Some(source_view_id) = &view.selection_from {
-                if self.view(source_view_id).is_none() {
-                    return Err(ConfigError::UnknownSelectionSource {
-                        view_name: view.id.clone(),
-                        source_view_id: source_view_id.clone(),
-                    });
-                }
+            if let Some(source_view_id) = &view.selection_from
+                && self.view(source_view_id).is_none()
+            {
+                return Err(ConfigError::UnknownSelectionSource {
+                    view_name: view.id.clone(),
+                    source_view_id: source_view_id.clone(),
+                });
             }
         }
         debug!("  Views validated.");
@@ -2451,25 +2423,26 @@ impl Config {
                         });
                     }
 
-                    for sort in [&rule.episode_sort, &rule.series_sort] {
-                        if let Some(sort) = sort {
-                            for criterion in sort {
-                                match criterion.by.as_str() {
-                                    "date_created"
-                                    | "date_last_content_added"
-                                    | "premiere_date"
-                                    | "episode_number"
-                                    | "season_number"
-                                    | "series_name"
-                                    | "played"
-                                    | "play_count" => {}
-                                    invalid => {
-                                        return Err(ConfigError::InvalidSortField {
-                                            view_name: view.id.clone(),
-                                            rule_name: rule.name.clone(),
-                                            field: invalid.to_string(),
-                                        });
-                                    }
+                    for sort in [&rule.episode_sort, &rule.series_sort]
+                        .into_iter()
+                        .flatten()
+                    {
+                        for criterion in sort {
+                            match criterion.by.as_str() {
+                                "date_created"
+                                | "date_last_content_added"
+                                | "premiere_date"
+                                | "episode_number"
+                                | "season_number"
+                                | "series_name"
+                                | "played"
+                                | "play_count" => {}
+                                invalid => {
+                                    return Err(ConfigError::InvalidSortField {
+                                        view_name: view.id.clone(),
+                                        rule_name: rule.name.clone(),
+                                        field: invalid.to_string(),
+                                    });
                                 }
                             }
                         }
@@ -4778,6 +4751,11 @@ refresh:
         config.validate_with_mount_checks(false)
     }
 
+    fn idle_availability_without_delay(automatic_wake: &str, automatic_shutdown: &str) -> String {
+        idle_availability(automatic_wake, automatic_shutdown, "5m")
+            .replace("        idle_delay: 5m\n", "")
+    }
+
     #[test]
     fn idle_delay_is_accepted_with_automatic_wake_and_shutdown() {
         assert!(validate_idle(&idle_availability("always", "when-started", "5m")).is_ok());
@@ -4791,6 +4769,16 @@ refresh:
     #[test]
     fn idle_delay_requires_automatic_wake() {
         assert!(validate_idle(&idle_availability("never", "when-started", "5m")).is_err());
+    }
+
+    #[test]
+    fn automatic_shutdown_requires_automatic_wake_without_idle_delay() {
+        assert!(validate_idle(&idle_availability_without_delay("never", "when-started")).is_err());
+    }
+
+    #[test]
+    fn automatic_shutdown_without_idle_delay_accepts_automatic_wake() {
+        assert!(validate_idle(&idle_availability_without_delay("always", "when-started")).is_ok());
     }
 
     #[test]

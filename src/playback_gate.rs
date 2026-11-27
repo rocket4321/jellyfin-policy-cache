@@ -81,6 +81,7 @@ struct PlaybackReadGate {
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     next_waiter: AtomicU64,
     session_poll_apis: Mutex<Arc<Vec<(String, crate::jellyfin::JellyfinApi)>>>,
+    session_poll_state: Mutex<SessionPollState>,
     poll_wake: Notify,
     matches_total: AtomicU64,
     timeouts_total: AtomicU64,
@@ -102,23 +103,41 @@ struct SessionPollState {
     poll_interval: Duration,
 }
 
-fn session_poll_state() -> &'static Mutex<SessionPollState> {
-    static STATE: OnceLock<Mutex<SessionPollState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        Mutex::new(SessionPollState {
+impl Default for SessionPollState {
+    fn default() -> Self {
+        Self {
             activity: HashMap::new(),
             snapshots: HashMap::new(),
             idle_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_secs(5),
-        })
-    })
+        }
+    }
+}
+
+fn record_relevant_request(state: &mut SessionPollState, master_id: &str) -> bool {
+    let was_active = state
+        .activity
+        .get(master_id)
+        .is_some_and(|last_activity| last_activity.elapsed() <= state.idle_timeout);
+
+    state.activity.insert(master_id.to_owned(), Instant::now());
+
+    if !was_active {
+        state.snapshots.remove(master_id);
+    }
+
+    !was_active
 }
 
 fn mark_relevant_request_on(global: &PlaybackReadGate, master_id: &str) {
-    lock(session_poll_state())
-        .activity
-        .insert(master_id.to_owned(), Instant::now());
-    global.poll_wake.notify_one();
+    let should_wake = {
+        let mut state = lock(&global.session_poll_state);
+        record_relevant_request(&mut state, master_id)
+    };
+
+    if should_wake {
+        global.poll_wake.notify_one();
+    }
 }
 
 pub fn mark_relevant_request(master_id: &str) {
@@ -135,9 +154,11 @@ pub fn mark_relevant_request(master_id: &str) {
     }
 }
 
-pub fn has_active_session(master_id: &str, jellyfin_path: &Path) -> bool {
-    let state = lock(session_poll_state());
-
+fn has_active_session_in_state(
+    state: &SessionPollState,
+    master_id: &str,
+    jellyfin_path: &Path,
+) -> bool {
     let recently_active = state
         .activity
         .get(master_id)
@@ -154,6 +175,12 @@ pub fn has_active_session(master_id: &str, jellyfin_path: &Path) -> bool {
         && snapshot
             .active_paths
             .contains(&jellyfin_path.to_string_lossy().into_owned())
+}
+
+pub fn has_active_session(master_id: &str, jellyfin_path: &Path) -> bool {
+    let global = gate();
+    let state = lock(&global.session_poll_state);
+    has_active_session_in_state(&state, master_id, jellyfin_path)
 }
 
 fn active_session_paths(sessions: &[serde_json::Value]) -> HashSet<String> {
@@ -180,7 +207,8 @@ fn active_session_paths(sessions: &[serde_json::Value]) -> HashSet<String> {
 
 #[cfg(test)]
 pub(crate) fn set_test_active_session(master_id: &str, jellyfin_path: &Path) {
-    let mut state = lock(session_poll_state());
+    let global = gate();
+    let mut state = lock(&global.session_poll_state);
     state.activity.insert(master_id.to_owned(), Instant::now());
     state.snapshots.insert(
         master_id.to_owned(),
@@ -199,6 +227,7 @@ fn gate() -> &'static Arc<PlaybackReadGate> {
             timeout: Mutex::new(Duration::from_secs(10)),
             runtime: Mutex::new(None),
             next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
@@ -331,10 +360,10 @@ fn defer_read_on(
         let mount = Arc::clone(mount);
         runtime.spawn(async move {
             tokio::time::sleep(mount.timeout).await;
-            if complete_timeout_request(&mount, &key, generation) {
-                if let Some(global) = mount.coordinator.upgrade() {
-                    global.timeouts_total.fetch_add(1, Ordering::Relaxed);
-                }
+            if complete_timeout_request(&mount, &key, generation)
+                && let Some(global) = mount.coordinator.upgrade()
+            {
+                global.timeouts_total.fetch_add(1, Ordering::Relaxed);
             }
         });
 
@@ -374,7 +403,11 @@ pub fn cancel_waiter(mount: &Arc<MountPlaybackGate>, waiter_id: u64) {
 
 /// Stop admission and complete every pending reply before the mount is unmounted.
 pub fn shutdown_mount(mount_id: &str) {
-    let mount = lock(&gate().mounts)
+    shutdown_mount_on(gate(), mount_id);
+}
+
+fn shutdown_mount_on(global: &PlaybackReadGate, mount_id: &str) {
+    let mount = lock(&global.mounts)
         .remove(mount_id)
         .and_then(|weak| weak.upgrade());
 
@@ -431,7 +464,7 @@ pub fn configure(
 
     *lock(&global.timeout) = timeout;
     {
-        let mut state = lock(session_poll_state());
+        let mut state = lock(&global.session_poll_state);
         state.idle_timeout = timeout;
         state.poll_interval = poll_interval;
         state.activity.clear();
@@ -492,7 +525,7 @@ pub fn replace_session_poll_apis(session_poll_apis: Vec<(String, crate::jellyfin
     let masters = session_poll_apis.len();
     *lock(&global.session_poll_apis) = Arc::new(session_poll_apis);
     {
-        let mut state = lock(session_poll_state());
+        let mut state = lock(&global.session_poll_state);
         state.activity.clear();
         state.snapshots.clear();
     }
@@ -703,10 +736,8 @@ async fn poll_sessions_once(
     let mounts = mount_snapshot(global);
 
     // Each master maps to the mounts that currently have eligible requests for it.
-    let mut requests_by_master: HashMap<
-        String,
-        Vec<(Arc<MountPlaybackGate>, Vec<(RequestKey, u64)>)>,
-    > = HashMap::new();
+    type MountRequests = Vec<(Arc<MountPlaybackGate>, Vec<(RequestKey, u64)>)>;
+    let mut requests_by_master: HashMap<String, MountRequests> = HashMap::new();
 
     for mount in mounts {
         let requests = {
@@ -742,7 +773,7 @@ async fn poll_sessions_once(
 
     for (master_id, api) in session_poll_apis.iter() {
         let recently_active = {
-            let mut state = lock(session_poll_state());
+            let mut state = lock(&global.session_poll_state);
             match state.activity.get(master_id).copied() {
                 Some(last_activity) if last_activity.elapsed() <= state.idle_timeout => true,
                 Some(_) => {
@@ -766,7 +797,7 @@ async fn poll_sessions_once(
             Ok(payload) => payload,
             Err(error) => {
                 global.poll_errors_total.fetch_add(1, Ordering::Relaxed);
-                lock(session_poll_state()).snapshots.remove(master_id);
+                lock(&global.session_poll_state).snapshots.remove(master_id);
                 warn!(
                     master_id,
                     mounts = master_mount_requests.len(),
@@ -780,7 +811,7 @@ async fn poll_sessions_once(
         let sessions = payload.as_array().map(Vec::as_slice).unwrap_or(&[]);
         let active_paths = active_session_paths(sessions);
         {
-            let mut state = lock(session_poll_state());
+            let mut state = lock(&global.session_poll_state);
             let still_active = state
                 .activity
                 .get(master_id)
@@ -879,6 +910,459 @@ async fn poll_sessions_once(
 mod tests {
     use super::*;
 
+    fn test_poll_state() -> SessionPollState {
+        SessionPollState {
+            activity: HashMap::new(),
+            snapshots: HashMap::new(),
+            idle_timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_secs(5),
+        }
+    }
+
+    fn test_gate(
+        runtime: tokio::runtime::Handle,
+        timeout: Duration,
+        apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+    ) -> Arc<PlaybackReadGate> {
+        Arc::new(PlaybackReadGate {
+            configured: AtomicBool::new(true),
+            armed: AtomicBool::new(true),
+            timeout: Mutex::new(timeout),
+            runtime: Mutex::new(Some(runtime)),
+            next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(test_poll_state()),
+            session_poll_apis: Mutex::new(Arc::new(apis)),
+            poll_wake: Notify::new(),
+            matches_total: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
+            poll_errors_total: AtomicU64::new(0),
+            mounts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn seed_active_snapshot(state: &mut SessionPollState, master_id: &str, path: &str) {
+        let now = Instant::now();
+        state.activity.insert(master_id.to_owned(), now);
+        state.snapshots.insert(
+            master_id.to_owned(),
+            SessionSnapshot {
+                polled_at: now,
+                active_paths: HashSet::from([path.to_owned()]),
+            },
+        );
+    }
+
+    #[test]
+    fn active_session_requires_a_fresh_matching_snapshot() {
+        let mut state = test_poll_state();
+        let path = Path::new("/media/movie.mkv");
+        seed_active_snapshot(&mut state, "master-a", path.to_str().unwrap());
+
+        assert!(has_active_session_in_state(&state, "master-a", path));
+        assert!(!has_active_session_in_state(
+            &state,
+            "master-a",
+            Path::new("/media/other.mkv")
+        ));
+    }
+
+    #[test]
+    fn active_session_rejects_expired_activity() {
+        let mut state = test_poll_state();
+        let path = "/media/movie.mkv";
+        let expired = Instant::now()
+            .checked_sub(state.idle_timeout + Duration::from_secs(1))
+            .unwrap();
+
+        state.activity.insert("master-a".into(), expired);
+        state.snapshots.insert(
+            "master-a".into(),
+            SessionSnapshot {
+                polled_at: Instant::now(),
+                active_paths: HashSet::from([path.into()]),
+            },
+        );
+
+        assert!(!has_active_session_in_state(
+            &state,
+            "master-a",
+            Path::new(path)
+        ));
+    }
+
+    #[test]
+    fn active_session_rejects_expired_snapshot() {
+        let mut state = test_poll_state();
+        let path = "/media/movie.mkv";
+        let old_poll = Instant::now()
+            .checked_sub(state.poll_interval.saturating_mul(2) + Duration::from_secs(1))
+            .unwrap();
+
+        state.activity.insert("master-a".into(), Instant::now());
+        state.snapshots.insert(
+            "master-a".into(),
+            SessionSnapshot {
+                polled_at: old_poll,
+                active_paths: HashSet::from([path.into()]),
+            },
+        );
+
+        assert!(!has_active_session_in_state(
+            &state,
+            "master-a",
+            Path::new(path)
+        ));
+    }
+
+    #[test]
+    fn active_session_state_is_isolated_between_masters() {
+        let mut state = test_poll_state();
+        let path = Path::new("/media/movie.mkv");
+        seed_active_snapshot(&mut state, "master-a", path.to_str().unwrap());
+
+        assert!(has_active_session_in_state(&state, "master-a", path));
+        assert!(!has_active_session_in_state(&state, "master-b", path));
+    }
+
+    #[tokio::test]
+    async fn failed_session_poll_keeps_deferred_waiters_pending_until_timeout() {
+        let api = crate::jellyfin::JellyfinApi::new(&crate::config::JellyfinConfig {
+            url: "http://127.0.0.1:0".into(),
+            api_key: "pending-failure-test".into(),
+            user_id: "pending-failure-test".into(),
+            request_timeout: Some("1s".into()),
+        })
+        .unwrap();
+
+        let global = test_gate(
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(10),
+            vec![("master".into(), api)],
+        );
+        let mount = register_mount_on(&global, "failed-poll-pending-test");
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+
+        assert!(matches!(
+            defer_read_on(
+                &global,
+                &mount,
+                "master",
+                Path::new("/media/pending.mkv"),
+                Box::new(move |result| {
+                    let _ = tx.send(result);
+                }),
+            ),
+            Admission::Queued(_)
+        ));
+
+        let manager = Arc::new(crate::master_availability::MasterAvailabilityManager::new(
+            crate::config::AvailabilityConfig::default(),
+        ));
+        poll_sessions_once(&global, &manager).await;
+
+        assert_eq!(global.poll_errors_total.load(Ordering::Relaxed), 1);
+        assert_eq!(lock(&mount.state).pending.len(), 1);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "a failed poll must not complete the deferred reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_completes_all_coalesced_waiters_once() {
+        let global = test_gate(
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(30),
+            Vec::new(),
+        );
+        let mount = register_mount_on(&global, "coalesced-timeout-test");
+        let path = Path::new("/media/coalesced.mkv");
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+
+        let first = defer_read_on(
+            &global,
+            &mount,
+            "master",
+            path,
+            Box::new(move |result| {
+                let _ = tx1.send(result);
+            }),
+        );
+        let second = defer_read_on(
+            &global,
+            &mount,
+            "master",
+            path,
+            Box::new(move |result| {
+                let _ = tx2.send(result);
+            }),
+        );
+        assert!(matches!(first, Admission::Queued(_)));
+        assert!(matches!(second, Admission::Queued(_)));
+
+        let key = RequestKey {
+            master_id: "master".into(),
+            jellyfin_path: path.to_string_lossy().into_owned(),
+        };
+        let generation = lock(&mount.state).pending[&key].generation;
+
+        assert!(complete_timeout_request(&mount, &key, generation));
+        assert!(lock(&mount.state).pending.is_empty());
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(Err(DeferredReadError::TimedOut))
+        ));
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(Err(DeferredReadError::TimedOut))
+        ));
+        assert!(!complete_timeout_request(&mount, &key, generation));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_waiters_and_rejects_new_admissions() {
+        let global = test_gate(
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(30),
+            Vec::new(),
+        );
+        let mount = register_mount_on(&global, "shutdown-drain-test");
+        let path = Path::new("/media/shutdown.mkv");
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+
+        assert!(matches!(
+            defer_read_on(
+                &global,
+                &mount,
+                "master",
+                path,
+                Box::new(move |result| {
+                    let _ = tx1.send(result);
+                }),
+            ),
+            Admission::Queued(_)
+        ));
+        assert!(matches!(
+            defer_read_on(
+                &global,
+                &mount,
+                "master",
+                path,
+                Box::new(move |result| {
+                    let _ = tx2.send(result);
+                }),
+            ),
+            Admission::Queued(_)
+        ));
+
+        shutdown_mount_on(&global, "shutdown-drain-test");
+
+        assert!(lock(&mount.state).closed);
+        assert!(lock(&mount.state).pending.is_empty());
+
+        for result in [rx1.try_recv(), rx2.try_recv()] {
+            assert!(matches!(
+                result,
+                Ok(Err(DeferredReadError::Failed(message)))
+                    if message.contains("shutting down")
+            ));
+        }
+
+        let (tx3, mut rx3) = tokio::sync::oneshot::channel();
+        match defer_read_on(
+            &global,
+            &mount,
+            "master",
+            path,
+            Box::new(move |result| {
+                let _ = tx3.send(result);
+            }),
+        ) {
+            Admission::Closed(callback) => {
+                callback(Err(DeferredReadError::Failed("mount is closed".into())));
+            }
+            _ => panic!("a shut-down mount must reject new admissions"),
+        }
+        assert!(matches!(
+            rx3.try_recv(),
+            Ok(Err(DeferredReadError::Failed(message))) if message == "mount is closed"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_session_poll_invalidates_snapshot_and_successful_retry_restores_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let path = "/media/movie.mkv";
+        let fail_requests = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let server_fail_requests = Arc::clone(&fail_requests);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail_requests = Arc::clone(&server_fail_requests);
+
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+
+                    loop {
+                        let Ok(count) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if count == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+
+                    let failing = fail_requests.load(Ordering::Acquire);
+                    let (status, body) = if failing {
+                        ("500 Internal Server Error", b"synthetic failure".to_vec())
+                    } else {
+                        (
+                            "200 OK",
+                            serde_json::to_vec(&vec![session(path, false)]).unwrap(),
+                        )
+                    };
+                    let headers = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+
+                    if stream.write_all(headers.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let api = crate::jellyfin::JellyfinApi::new(&crate::config::JellyfinConfig {
+            url: format!("http://{address}"),
+            api_key: "poll-retry-test".into(),
+            user_id: "poll-retry-test".into(),
+            request_timeout: Some("2s".into()),
+        })
+        .unwrap();
+
+        let runtime = tokio::runtime::Handle::current();
+        let global = Arc::new(PlaybackReadGate {
+            configured: AtomicBool::new(true),
+            armed: AtomicBool::new(true),
+            timeout: Mutex::new(Duration::from_secs(2)),
+            runtime: Mutex::new(Some(runtime)),
+            next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(test_poll_state()),
+            session_poll_apis: Mutex::new(Arc::new(vec![("master".into(), api)])),
+            poll_wake: Notify::new(),
+            matches_total: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
+            poll_errors_total: AtomicU64::new(0),
+            mounts: Mutex::new(HashMap::new()),
+        });
+
+        let manager = Arc::new(crate::master_availability::MasterAvailabilityManager::new(
+            crate::config::AvailabilityConfig::default(),
+        ));
+
+        {
+            let mut state = lock(&global.session_poll_state);
+            seed_active_snapshot(&mut state, "master", path);
+        }
+
+        assert!(has_active_session_in_state(
+            &lock(&global.session_poll_state),
+            "master",
+            Path::new(path)
+        ));
+
+        poll_sessions_once(&global, &manager).await;
+
+        assert_eq!(
+            global.poll_errors_total.load(Ordering::Relaxed),
+            1,
+            "the failed HTTP poll should increment the poll error counter"
+        );
+        assert!(
+            !has_active_session_in_state(
+                &lock(&global.session_poll_state),
+                "master",
+                Path::new(path)
+            ),
+            "a failed poll must invalidate the previously valid snapshot"
+        );
+
+        fail_requests.store(false, Ordering::Release);
+        poll_sessions_once(&global, &manager).await;
+
+        assert_eq!(
+            global.poll_errors_total.load(Ordering::Relaxed),
+            1,
+            "a successful retry must not increment the error counter"
+        );
+        assert!(
+            has_active_session_in_state(
+                &lock(&global.session_poll_state),
+                "master",
+                Path::new(path)
+            ),
+            "a successful retry with a matching unpaused session must restore authorization"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn repeated_relevant_requests_do_not_rewake_poller() {
+        let mut state = test_poll_state();
+
+        assert!(record_relevant_request(&mut state, "master"));
+        let first_activity = state.activity["master"];
+
+        assert!(
+            !record_relevant_request(&mut state, "master"),
+            "requests during the active period must not wake the poller again"
+        );
+        assert!(state.activity["master"] >= first_activity);
+    }
+
+    #[test]
+    fn relevant_request_after_idle_wakes_poller_and_clears_old_snapshot() {
+        let mut state = test_poll_state();
+        let old_activity = Instant::now()
+            .checked_sub(Duration::from_secs(11))
+            .expect("test activity timestamp should be representable");
+
+        state.activity.insert("master".into(), old_activity);
+        state.snapshots.insert(
+            "master".into(),
+            SessionSnapshot {
+                polled_at: old_activity,
+                active_paths: HashSet::from(["/media/old.mkv".into()]),
+            },
+        );
+
+        assert!(
+            record_relevant_request(&mut state, "master"),
+            "a request after the idle timeout must wake the poller"
+        );
+        assert!(!state.snapshots.contains_key("master"));
+        assert!(state.activity["master"].elapsed() <= state.idle_timeout);
+    }
+
     fn session(path: &str, paused: bool) -> serde_json::Value {
         serde_json::json!({
             "NowPlayingItem": { "Path": path },
@@ -965,6 +1449,7 @@ mod tests {
             timeout: Mutex::new(Duration::from_secs(10)),
             runtime: Mutex::new(Some(runtime)),
             next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
@@ -978,7 +1463,7 @@ mod tests {
             let admission = defer_read_on(
                 &global,
                 &mount,
-                "master",
+                "fifth-request-bypass-master",
                 Path::new(&format!("/media/{index}.mkv")),
                 Box::new(|_| {}),
             );
@@ -986,13 +1471,19 @@ mod tests {
                 matches!(admission, Admission::Queued(_)),
                 "request {index} should be admitted"
             );
-            global.poll_wake.notified().await;
         }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), global.poll_wake.notified())
+                .await
+                .is_ok(),
+            "the first request must wake the poller"
+        );
 
         let coalesced = defer_read_on(
             &global,
             &mount,
-            "master",
+            "fifth-request-bypass-master",
             Path::new("/media/0.mkv"),
             Box::new(|_| {}),
         );
@@ -1011,7 +1502,7 @@ mod tests {
         let fifth = defer_read_on(
             &global,
             &mount,
-            "master",
+            "fifth-request-bypass-master",
             Path::new("/media/fifth.mkv"),
             Box::new(move |result| {
                 let _ = bypass_tx.send(result);
@@ -1153,6 +1644,7 @@ mod tests {
             timeout: Mutex::new(Duration::from_secs(2)),
             runtime: Mutex::new(Some(runtime)),
             next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(vec![("master".into(), api)])),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
@@ -1341,6 +1833,7 @@ mod tests {
             timeout: Mutex::new(Duration::from_millis(100)),
             runtime: Mutex::new(Some(runtime.clone())),
             next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
@@ -1732,6 +2225,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
             timeout: Mutex::new(Duration::from_secs(5)),
             runtime: Mutex::new(Some(runtime.clone())),
             next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
@@ -1810,11 +2304,13 @@ printf '%s' 'mounted deferred playback read' > '{}'
             cache.clone(),
             vec![cache],
             &selected,
-            read_refresh_tx,
-            u64::MAX,
-            io_stats,
-            1000,
-            1000,
+            crate::filesystem::ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold: u64::MAX,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         );
         filesystem.reload_master_namespace(&snapshot).unwrap();
         filesystem.set_availability_manager(Arc::clone(&manager), runtime.clone());

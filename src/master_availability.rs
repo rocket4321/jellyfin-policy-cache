@@ -283,7 +283,7 @@ impl MasterAvailabilityManager {
             return Err(format!("availability is disabled for master '{id}'"));
         }
 
-        let ready = readiness_ready(id, "status-readiness", &global.readiness, &paths).await;
+        let ready = readiness_ready(id, "status-readiness", &global.readiness, paths).await;
 
         let mut state = entry.state.lock().await;
         state.last_detected_online = Some(ready);
@@ -313,7 +313,7 @@ impl MasterAvailabilityManager {
         let config = &master.config;
         let paths = master.paths.as_slice();
 
-        self.ensure_online_serialized(id, manual, &entry, &global, &config, &paths)
+        self.ensure_online_serialized(id, manual, &entry, &global, config, paths)
             .await
             .map(|_| ())
     }
@@ -340,7 +340,7 @@ impl MasterAvailabilityManager {
         let paths = master.paths.as_slice();
 
         let was_woken = self
-            .ensure_online_serialized(id, manual, &entry, &global, &config, &paths)
+            .ensure_online_serialized(id, manual, &entry, &global, config, paths)
             .await?;
 
         let mut state = entry.state.lock().await;
@@ -376,7 +376,7 @@ impl MasterAvailabilityManager {
             }
         }
 
-        let ready = readiness_ready(id, "availability-readiness", &global.readiness, &paths).await;
+        let ready = readiness_ready(id, "availability-readiness", &global.readiness, paths).await;
 
         let mut state = entry.state.lock().await;
         state.last_detected_online = Some(ready);
@@ -628,7 +628,7 @@ impl MasterAvailabilityManager {
 
         loop {
             let ready =
-                readiness_ready(id, "deactivation-readiness", &global.readiness, &paths).await;
+                readiness_ready(id, "deactivation-readiness", &global.readiness, paths).await;
 
             {
                 let mut state = entry.state.lock().await;
@@ -740,7 +740,7 @@ impl MasterAvailabilityManager {
 
     /// Deactivate automatically activated masters that have no file leases.
     ///
-    /// `shutdown.idle_delay` is an optional grace period and defaults to zero.
+    /// `shutdown.idle_delay` is an optional grace period and defaults to 60 seconds.
     /// Called periodically by the main loop. Only masters started by this
     /// orchestrator are eligible for idle deactivation. After a failed attempt
     /// the idle timer restarts so the command is not retried every tick.
@@ -762,7 +762,10 @@ impl MasterAvailabilityManager {
                         return None;
                     }
 
-                    let delay = master.config.idle_delay().unwrap_or(Duration::ZERO);
+                    let delay = master
+                        .config
+                        .idle_delay()
+                        .unwrap_or(Duration::from_secs(60));
                     Some((id.clone(), delay))
                 })
                 .collect()
@@ -1943,10 +1946,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_deactivation_defaults_to_zero_delay() {
-        let path = temporary_ready_directory("idle-zero-delay");
+    async fn idle_deactivation_defaults_to_sixty_second_delay() {
+        let path = temporary_ready_directory("idle-default-delay");
         let manager = idle_deactivation_manager(&path, None);
         mark_test_master_automatically_started(&manager).await;
+
+        let results = manager.deactivate_idle_masters().await;
+        assert!(results.is_empty());
+        assert!(path.exists());
+
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_deactivation_occurs_after_default_sixty_second_delay() {
+        let path = temporary_ready_directory("idle-default-delay-expired");
+        let manager = idle_deactivation_manager(&path, None);
+        mark_test_master_automatically_started(&manager).await;
+        {
+            let entry = manager.entry("test").unwrap();
+            entry.state.lock().await.idle_since =
+                Some(std::time::Instant::now() - Duration::from_secs(61));
+        }
 
         let results = manager.deactivate_idle_masters().await;
         assert_eq!(results.len(), 1);

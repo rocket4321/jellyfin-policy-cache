@@ -218,7 +218,7 @@ impl CacheStore {
     pub fn filesystem_free_space(&self) -> std::io::Result<u64> {
         let stat = self.filesystem_stat()?;
 
-        Ok((stat.f_bavail as u64) * (stat.f_frsize as u64))
+        Ok(stat.f_bavail * stat.f_frsize)
     }
     pub fn cleanup_temporary_copies(&self) -> std::io::Result<usize> {
         fn clean_directory(directory: &Path) -> std::io::Result<usize> {
@@ -848,11 +848,7 @@ pub(crate) fn prune_empty_parent_directories(cache_root: &Path, parent: &Path) {
 
     let mut current = parent.to_path_buf();
 
-    loop {
-        let Ok(metadata) = fs::symlink_metadata(&current) else {
-            break;
-        };
-
+    while let Ok(metadata) = fs::symlink_metadata(&current) {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             break;
         }

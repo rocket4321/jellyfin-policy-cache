@@ -753,7 +753,7 @@ pub fn evaluate_reload(
         let tiers = &candidate.tiers;
 
         for tier in what_if_eligible_tiers(
-            &tiers,
+            tiers,
             candidate.size,
             &planned_sizes,
             &planned_files,
@@ -938,7 +938,7 @@ pub async fn apply_reload_config(
     config: &config::Config,
     master_libraries: &HashMap<String, jellyfin::MediaLibrary>,
     master_file_inventories: &app::MasterFileInventories,
-    runtime_views: &mut Vec<RuntimeView>,
+    runtime_views: &mut [RuntimeView],
 ) -> Result<ReloadApplyResult, app::ApplicationError> {
     // Staging caches are created or updated first: a failure here (for
     // example an unwritable directory) leaves every running view untouched.
@@ -1037,7 +1037,7 @@ pub async fn apply_reload_config(
 
 pub async fn reload_full(
     config_path: &std::path::Path,
-    runtime_views: &mut Vec<RuntimeView>,
+    runtime_views: &mut [RuntimeView],
     apply: bool,
     force: bool,
 ) -> Result<ReloadResult, Box<dyn std::error::Error + Send + Sync>> {
@@ -1958,13 +1958,13 @@ mod tests {
             equal_priority_diff
                 .removed
                 .iter()
-                .any(|entry| { entry.1 == std::path::PathBuf::from("media/refresh.mkv") })
+                .any(|entry| { entry.1 == *"media/refresh.mkv" })
         );
         assert!(
             equal_priority_diff
                 .removed
                 .iter()
-                .any(|entry| { entry.1 == std::path::PathBuf::from("media/removed.mkv") })
+                .any(|entry| { entry.1 == *"media/removed.mkv" })
         );
 
         // A higher-priority candidate must win even when another file
@@ -2158,7 +2158,7 @@ mod tests {
                 .unwrap()
                 .added
                 .iter()
-                .filter(|(_, path, _)| *path == std::path::PathBuf::from("media/added.mkv"))
+                .filter(|(_, path, _)| *path == std::path::Path::new("media/added.mkv"))
                 .count()
         };
 

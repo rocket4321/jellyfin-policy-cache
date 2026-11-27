@@ -1206,40 +1206,36 @@ async fn handle_http_connection(
     let target = parts.next().unwrap_or_default();
     let version = parts.next().unwrap_or_default();
 
-    let (status_line, content_type, body) =
-        if request.len() > MAX_HTTP_REQUEST_BYTES || !request_text.contains("\r\n\r\n") {
-            (
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                "Bad Request\n".to_string(),
-            )
-        } else if version != "HTTP/1.1" && version != "HTTP/1.0" {
-            (
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                "Bad Request\n".to_string(),
-            )
-        } else if method != "GET" {
-            (
-                "405 Method Not Allowed",
-                "text/plain; charset=utf-8",
-                "Method Not Allowed\n".to_string(),
-            )
-        } else if target != metrics_path {
-            (
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                "Not Found\n".to_string(),
-            )
-        } else {
-            let snapshot = provider.snapshot().await;
+    let (status_line, content_type, body) = if request.len() > MAX_HTTP_REQUEST_BYTES
+        || !request_text.contains("\r\n\r\n")
+        || (version != "HTTP/1.1" && version != "HTTP/1.0")
+    {
+        (
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Bad Request\n".to_string(),
+        )
+    } else if method != "GET" {
+        (
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "Method Not Allowed\n".to_string(),
+        )
+    } else if target != metrics_path {
+        (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            "Not Found\n".to_string(),
+        )
+    } else {
+        let snapshot = provider.snapshot().await;
 
-            (
-                "200 OK",
-                "text/plain; version=0.0.4; charset=utf-8",
-                render_prometheus(&snapshot),
-            )
-        };
+        (
+            "200 OK",
+            "text/plain; version=0.0.4; charset=utf-8",
+            render_prometheus(&snapshot),
+        )
+    };
 
     write_http_response(&mut stream, status_line, content_type, &body).await
 }

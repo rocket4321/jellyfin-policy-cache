@@ -59,6 +59,14 @@ struct Namespace {
     next_inode: u64,
 }
 
+pub struct ViewFilesystemOptions {
+    pub read_refresh_tx: tokio::sync::watch::Sender<Option<std::time::Instant>>,
+    pub read_completion_threshold: u64,
+    pub io_stats: crate::io_stats::SharedIoStats,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 #[derive(Clone)]
 pub struct ViewFilesystem {
     master: Arc<RwLock<Arc<MasterConfig>>>,
@@ -163,11 +171,13 @@ impl ViewFilesystem {
             cache,
             cache_stores,
             selected,
-            read_refresh_tx,
-            read_completion_threshold,
-            io_stats,
-            1000,
-            1000,
+            ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         )
     }
 
@@ -176,23 +186,9 @@ impl ViewFilesystem {
         cache: CacheStore,
         cache_stores: Vec<CacheStore>,
         selected: &[SelectedMedia],
-        read_refresh_tx: tokio::sync::watch::Sender<Option<std::time::Instant>>,
-        read_completion_threshold: u64,
-        io_stats: crate::io_stats::SharedIoStats,
-        uid: u32,
-        gid: u32,
+        options: ViewFilesystemOptions,
     ) -> Self {
-        Self::new_with_optional_cache_stores(
-            master,
-            Some(cache),
-            cache_stores,
-            selected,
-            read_refresh_tx,
-            read_completion_threshold,
-            io_stats,
-            uid,
-            gid,
-        )
+        Self::new_with_optional_cache_stores(master, Some(cache), cache_stores, selected, options)
     }
 
     pub fn new_with_optional_cache_stores(
@@ -200,12 +196,16 @@ impl ViewFilesystem {
         cache: Option<CacheStore>,
         cache_stores: Vec<CacheStore>,
         selected: &[SelectedMedia],
-        read_refresh_tx: tokio::sync::watch::Sender<Option<std::time::Instant>>,
-        read_completion_threshold: u64,
-        io_stats: crate::io_stats::SharedIoStats,
-        uid: u32,
-        gid: u32,
+        options: ViewFilesystemOptions,
     ) -> Self {
+        let ViewFilesystemOptions {
+            read_refresh_tx,
+            read_completion_threshold,
+            io_stats,
+            uid,
+            gid,
+        } = options;
+
         let filesystem = Self {
             master: Arc::new(RwLock::new(Arc::new(master.clone()))),
             access: Arc::new(RwLock::new(AccessPolicy::default())),
@@ -699,7 +699,7 @@ impl ViewFilesystem {
                 // Paths above or at the mapping root have no mapping-relative
                 // component. Paths below it retain their original relative path.
                 let source_relative_path = current_path
-                    .strip_prefix(&mapping_visible_root)
+                    .strip_prefix(mapping_visible_root)
                     .unwrap_or_else(|_| std::path::Path::new(""));
 
                 let ino = if let Some(&existing_ino) = previous_path_to_inode.get(&current_path) {
@@ -834,6 +834,14 @@ enum ContentState {
 enum ContentSource {
     Cache(std::path::PathBuf),
     Master(std::path::PathBuf),
+}
+
+struct ReadRequest {
+    ino: INodeNo,
+    fh: fuser::FileHandle,
+    offset: u64,
+    size: u32,
+    reply: fuser::ReplyData,
 }
 
 #[derive(Clone)]
@@ -993,6 +1001,18 @@ impl ViewFilesystem {
         backing: &Arc<crate::staging::HandleBacking>,
         auto_refresh_eligible: bool,
     ) {
+        // A handle already registered with a copy needs no further staging
+        // setup, including rebuilding its auto-refresh callback.
+        if backing.has_ticket() {
+            return;
+        }
+
+        // Avoid repeating the global session lookup and path construction on
+        // every read while this handle is waiting for playback authorization.
+        if !backing.is_authorized() && !backing.try_begin_authorization_check() {
+            return;
+        }
+
         let Some(staging) = self.staging_cache() else {
             return;
         };
@@ -1009,21 +1029,31 @@ impl ViewFilesystem {
             return;
         };
 
-        let master = read_lock(&self.master, "ViewFilesystem.master").clone();
-        let master_id = master.id.clone();
-        let Some(mapping) = master.path_mappings.get(node.mapping_index) else {
-            return;
+        let (master_id, jellyfin_path) = {
+            let master = read_lock(&self.master, "ViewFilesystem.master");
+            let master_id = master.id.clone();
+            let jellyfin_path = if backing.is_authorized() {
+                None
+            } else {
+                let Some(mapping) = master.path_mappings.get(node.mapping_index) else {
+                    return;
+                };
+                Some(std::path::Path::new(&mapping.jellyfin).join(&node.relative_path))
+            };
+            (master_id, jellyfin_path)
         };
-        let jellyfin_path = std::path::Path::new(&mapping.jellyfin).join(&node.relative_path);
 
-        crate::playback_gate::mark_relevant_request(&master_id);
-        if !crate::playback_gate::has_active_session(&master_id, &jellyfin_path) {
-            tracing::debug!(
-                master_id,
-                jellyfin_path = %jellyfin_path.display(),
-                "Skipping staging: no fresh matching unpaused Jellyfin session."
-            );
-            return;
+        if let Some(jellyfin_path) = jellyfin_path {
+            crate::playback_gate::mark_relevant_request(&master_id);
+            if !crate::playback_gate::has_active_session(&master_id, &jellyfin_path) {
+                tracing::debug!(
+                    master_id,
+                    jellyfin_path = %jellyfin_path.display(),
+                    "Skipping staging: no fresh matching unpaused Jellyfin session."
+                );
+                return;
+            }
+            backing.mark_authorized();
         }
 
         let availability = self.availability.clone();
@@ -1122,10 +1152,10 @@ impl ViewFilesystem {
         let master_path =
             master.resolve_local_relative_path(node.mapping_index, &node.relative_path);
 
-        if let Some(ref master_path) = master_path {
-            if master_path.is_file() {
-                return ContentState::Master;
-            }
+        if let Some(ref master_path) = master_path
+            && master_path.is_file()
+        {
+            return ContentState::Master;
         }
 
         if master_path.is_none() {
@@ -1138,10 +1168,10 @@ impl ViewFilesystem {
     fn content_source_for_open(&self, node: &VirtualNode) -> Result<ContentSource, fuser::Errno> {
         let master = read_lock(&self.master, "ViewFilesystem.master").clone();
 
-        if let Some(cache_relative_path) = node.cache_relative_path.as_deref() {
-            if let Some(path) = self.cache_path_for(&master.id, cache_relative_path) {
-                return Ok(ContentSource::Cache(path));
-            }
+        if let Some(cache_relative_path) = node.cache_relative_path.as_deref()
+            && let Some(path) = self.cache_path_for(&master.id, cache_relative_path)
+        {
+            return Ok(ContentSource::Cache(path));
         }
 
         let path = master
@@ -1201,29 +1231,35 @@ impl ViewFilesystem {
             return;
         };
 
-        self.read_from_backing(open_file, backing, ino, fh, offset, size, reply);
+        self.read_from_backing(
+            open_file,
+            backing,
+            ReadRequest {
+                ino,
+                fh,
+                offset,
+                size,
+                reply,
+            },
+        );
     }
 
     fn complete_deferred_read(
         &self,
         mut open_file: OpenFile,
-        ino: INodeNo,
-        fh: fuser::FileHandle,
-        offset: u64,
-        size: u32,
+        request: ReadRequest,
         auto_refresh_eligible: bool,
-        reply: fuser::ReplyData,
     ) {
         if open_file
             .released
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            reply.error(fuser::Errno::EBADF);
+            request.reply.error(fuser::Errno::EBADF);
             return;
         }
 
         let Some(deferred) = open_file.deferred_master.as_ref() else {
-            reply.error(fuser::Errno::EIO);
+            request.reply.error(fuser::Errno::EIO);
             return;
         };
 
@@ -1239,7 +1275,7 @@ impl ViewFilesystem {
                     .released
                     .load(std::sync::atomic::Ordering::Acquire)
                 {
-                    reply.error(fuser::Errno::EBADF);
+                    request.reply.error(fuser::Errno::EBADF);
                     return;
                 }
 
@@ -1252,7 +1288,7 @@ impl ViewFilesystem {
 
                 if let Some(backing) = existing {
                     drop(state);
-                    self.read_from_backing(open_file, backing, ino, fh, offset, size, reply);
+                    self.read_from_backing(open_file, backing, request);
                     return;
                 }
 
@@ -1274,8 +1310,8 @@ impl ViewFilesystem {
             Ok(file) => file,
             Err(error) => {
                 tracing::error!(
-                    "Deferred master open failed after PlaybackStart: ino={} path={:?} error={}",
-                    ino,
+                    "Deferred master open failed after PlaybackStart: request.ino={} path={:?} error={}",
+                    request.ino,
                     path,
                     error
                 );
@@ -1288,7 +1324,7 @@ impl ViewFilesystem {
                     .released
                     .load(std::sync::atomic::Ordering::Acquire);
                 drop(state);
-                reply.error(if released {
+                request.reply.error(if released {
                     fuser::Errno::EBADF
                 } else {
                     fuser::Errno::EIO
@@ -1301,8 +1337,8 @@ impl ViewFilesystem {
             Ok(metadata) => metadata.len(),
             Err(error) => {
                 tracing::error!(
-                    "Deferred master metadata failed: ino={} path={:?} error={}",
-                    ino,
+                    "Deferred master metadata failed: request.ino={} path={:?} error={}",
+                    request.ino,
                     path,
                     error
                 );
@@ -1315,7 +1351,7 @@ impl ViewFilesystem {
                     .released
                     .load(std::sync::atomic::Ordering::Acquire);
                 drop(state);
-                reply.error(if released {
+                request.reply.error(if released {
                     fuser::Errno::EBADF
                 } else {
                     fuser::Errno::EIO
@@ -1358,10 +1394,8 @@ impl ViewFilesystem {
             let released = open_file
                 .released
                 .load(std::sync::atomic::Ordering::Acquire);
-            if !released {
-                if backing_slot.is_none() {
-                    *backing_slot = Some(Arc::clone(&backing));
-                }
+            if !released && backing_slot.is_none() {
+                *backing_slot = Some(Arc::clone(&backing));
             }
 
             let published = if released {
@@ -1377,7 +1411,7 @@ impl ViewFilesystem {
 
         let Some(backing) = published else {
             backing.release_now();
-            reply.error(
+            request.reply.error(
                 if open_file
                     .released
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -1391,24 +1425,20 @@ impl ViewFilesystem {
         };
 
         tracing::info!(
-            "Deferred master open completed: ino={} name={:?} actual_size={}",
-            ino,
+            "Deferred master open completed: request.ino={} name={:?} actual_size={}",
+            request.ino,
             node.name,
             actual_size
         );
 
-        self.read_from_backing(open_file, backing, ino, fh, offset, size, reply);
+        self.read_from_backing(open_file, backing, request);
     }
 
     fn read_from_backing(
         &self,
         open_file: OpenFile,
         backing: Arc<crate::staging::HandleBacking>,
-        ino: INodeNo,
-        fh: fuser::FileHandle,
-        offset: u64,
-        size: u32,
-        reply: fuser::ReplyData,
+        request: ReadRequest,
     ) {
         use std::os::unix::fs::FileExt;
 
@@ -1441,11 +1471,11 @@ impl ViewFilesystem {
             },
         );
 
-        let mut buffer = vec![0u8; size as usize];
+        let mut buffer = vec![0u8; request.size as usize];
         let mut filled = 0usize;
 
         while filled < buffer.len() {
-            let read_offset = offset.saturating_add(filled as u64);
+            let read_offset = request.offset.saturating_add(filled as u64);
 
             match view.file.read_at(&mut buffer[filled..], read_offset) {
                 Ok(0) => break,
@@ -1453,12 +1483,12 @@ impl ViewFilesystem {
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     tracing::error!(
-                        "FUSE read failed: ino={} fh={} source={} offset={} requested={} filled={} error_kind={:?} error={}",
-                        ino,
-                        fh.0,
+                        "FUSE read failed: request.ino={} request.fh={} source={} request.offset={} requested={} filled={} error_kind={:?} error={}",
+                        request.ino,
+                        request.fh.0,
                         view.source,
                         read_offset,
-                        size,
+                        request.size,
                         filled,
                         error.kind(),
                         error
@@ -1472,7 +1502,7 @@ impl ViewFilesystem {
                         stats.master_read_errors += 1;
                     }
 
-                    reply.error(fuser::Errno::EIO);
+                    request.reply.error(fuser::Errno::EIO);
                     return;
                 }
             }
@@ -1508,7 +1538,7 @@ impl ViewFilesystem {
             throughput / (1024.0 * 1024.0)
         );
 
-        let read_end = offset.saturating_add(filled as u64);
+        let read_end = request.offset.saturating_add(filled as u64);
 
         if self
             .read_trigger_enabled
@@ -1527,7 +1557,7 @@ impl ViewFilesystem {
             );
         }
 
-        reply.data(&buffer[..filled]);
+        request.reply.data(&buffer[..filled]);
     }
 
     fn release_master_lease(&self, master_id: Option<&str>) {
@@ -1535,14 +1565,14 @@ impl ViewFilesystem {
             return;
         };
 
-        if let Some((manager, runtime)) = &self.availability {
-            if let Err(error) = runtime.block_on(manager.release_lease(master_id)) {
-                tracing::error!(
-                    "Could not release master lease for '{}': {}",
-                    master_id,
-                    error
-                );
-            }
+        if let Some((manager, runtime)) = &self.availability
+            && let Err(error) = runtime.block_on(manager.release_lease(master_id))
+        {
+            tracing::error!(
+                "Could not release master lease for '{}': {}",
+                master_id,
+                error
+            );
         }
     }
     /// Count regular files currently represented in the in-memory FUSE namespace.
@@ -1603,25 +1633,23 @@ impl Filesystem for ViewFilesystem {
         let mut before_operation_activation_failed = false;
         let mut before_operation_lease: Option<String> = None;
 
-        if let Some(policy) = activation_policy {
-            if policy == crate::config::ActivationPolicy::BeforeOperation {
-                let state = self.cached_or_unmapped_state_for(&node);
+        if let Some(policy) = activation_policy
+            && policy == crate::config::ActivationPolicy::BeforeOperation
+        {
+            let state = self.cached_or_unmapped_state_for(&node);
 
-                if state.is_none() {
-                    if let Some((manager, runtime)) = &self.availability {
-                        match runtime
-                            .block_on(manager.ensure_online_and_acquire_lease(&master_id, false))
-                        {
-                            Ok(()) => before_operation_lease = Some(master_id.clone()),
-                            Err(error) => {
-                                tracing::warn!(
-                                    "Master activation or lease acquisition failed for '{}': {}",
-                                    master_id,
-                                    error
-                                );
-                                before_operation_activation_failed = true;
-                            }
-                        }
+            if state.is_none()
+                && let Some((manager, runtime)) = &self.availability
+            {
+                match runtime.block_on(manager.ensure_online_and_acquire_lease(&master_id, false)) {
+                    Ok(()) => before_operation_lease = Some(master_id.clone()),
+                    Err(error) => {
+                        tracing::warn!(
+                            "Master activation or lease acquisition failed for '{}': {}",
+                            master_id,
+                            error
+                        );
+                        before_operation_activation_failed = true;
                     }
                 }
             }
@@ -2156,11 +2184,11 @@ impl Filesystem for ViewFilesystem {
         };
 
         reply.statfs(
-            stat.f_blocks as u64,
-            stat.f_bfree as u64,
-            stat.f_bavail as u64,
-            stat.f_files as u64,
-            stat.f_ffree as u64,
+            stat.f_blocks,
+            stat.f_bfree,
+            stat.f_bavail,
+            stat.f_files,
+            stat.f_ffree,
             stat.f_bsize as u32,
             stat.f_namemax as u32,
             stat.f_frsize as u32,
@@ -2326,12 +2354,14 @@ impl Filesystem for ViewFilesystem {
                 callback_runtime.spawn_blocking(move || {
                     filesystem.complete_deferred_read(
                         callback_open_file,
-                        ino,
-                        fh,
-                        offset,
-                        size,
+                        ReadRequest {
+                            ino,
+                            fh,
+                            offset,
+                            size,
+                            reply,
+                        },
                         auto_refresh_eligible,
-                        reply,
                     );
                 });
             }
@@ -2670,7 +2700,7 @@ mod tests {
         let master = MasterConfig {
             exclude: Vec::new(),
             availability: Default::default(),
-            id: "master".to_string(),
+            id: "filesystem-staging-authorization-test".to_string(),
             master_type: crate::config::MasterType::Jellyfin,
             jellyfin: crate::config::JellyfinConfig {
                 url: "http://example".to_string(),
@@ -2702,11 +2732,13 @@ mod tests {
             None,
             Vec::new(),
             &selected,
-            read_refresh_tx,
-            0,
-            io_stats,
-            1000,
-            1000,
+            ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold: 0,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         );
 
         let staging_config = crate::config::CacheConfig {
@@ -2734,8 +2766,15 @@ mod tests {
             .clone();
         node.cache_relative_path = Some(relative.clone());
 
-        let backing = crate::staging::HandleBacking::new(Arc::clone(&file), "master", None, None);
+        let denied_backing =
+            crate::staging::HandleBacking::new(Arc::clone(&file), "master", None, None);
+        filesystem.start_staging_copy(&node, &file, size, &denied_backing, false);
 
+        assert_eq!(denied_backing.source(), "master");
+        assert!(!denied_backing.has_ticket());
+        assert_eq!(staging.snapshot().staged_files, 0);
+
+        let backing = crate::staging::HandleBacking::new(Arc::clone(&file), "master", None, None);
         filesystem.authorize_test_staging(&node);
         filesystem.start_staging_copy(&node, &file, size, &backing, false);
 
@@ -2746,7 +2785,13 @@ mod tests {
 
         assert_eq!(backing.source(), "cache");
         assert_eq!(
-            std::fs::read(staging_dir.path().join("master").join(&relative)).unwrap(),
+            std::fs::read(
+                staging_dir
+                    .path()
+                    .join("filesystem-staging-authorization-test")
+                    .join(&relative)
+            )
+            .unwrap(),
             content,
         );
         assert_eq!(staging.snapshot().staged_files, 1);
@@ -2829,11 +2874,13 @@ mod tests {
             None,
             Vec::new(),
             &selected,
-            read_refresh_tx,
-            0,
-            io_stats,
-            1000,
-            1000,
+            ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold: 0,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         );
         filesystem.set_availability_manager(Arc::clone(&manager), runtime.handle().clone());
 
@@ -2986,7 +3033,7 @@ mod tests {
                 .unwrap()
                 .nodes
                 .values()
-                .any(|node| { node.relative_path == PathBuf::from("Movies/Test/movie.mkv") })
+                .any(|node| { node.relative_path == *"Movies/Test/movie.mkv" })
         );
     }
     #[test]
@@ -3043,11 +3090,13 @@ mod tests {
             CacheStore::new(&cache_config),
             vec![],
             &selected,
-            read_refresh_tx,
-            0,
-            io_stats,
-            1234,
-            2345,
+            ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold: 0,
+                io_stats,
+                uid: 1234,
+                gid: 2345,
+            },
         );
 
         let namespace_guard_for_nodes = filesystem.namespace.read().unwrap();
@@ -3059,7 +3108,7 @@ mod tests {
 
         let movie = nodes
             .values()
-            .find(|node| node.relative_path == PathBuf::from("Movies/Test/movie.mkv"))
+            .find(|node| node.relative_path == *"Movies/Test/movie.mkv")
             .unwrap();
 
         assert_eq!(movie.attr.uid, 1234);
@@ -3148,7 +3197,7 @@ mod tests {
 
             let old = nodes
                 .values()
-                .find(|node| node.relative_path == PathBuf::from("Movies/old.mkv"))
+                .find(|node| node.relative_path == *"Movies/old.mkv")
                 .expect("initial old.mkv node should exist");
 
             old.ino
@@ -3161,13 +3210,13 @@ mod tests {
 
         let refreshed_old_inode = nodes
             .values()
-            .find(|node| node.relative_path == PathBuf::from("Movies/old.mkv"))
+            .find(|node| node.relative_path == *"Movies/old.mkv")
             .expect("refreshed old.mkv node should exist")
             .ino;
 
         let new_inode = nodes
             .values()
-            .find(|node| node.relative_path == PathBuf::from("Movies/new.mkv"))
+            .find(|node| node.relative_path == *"Movies/new.mkv")
             .expect("new.mkv node should exist")
             .ino;
 
@@ -3386,12 +3435,12 @@ mod tests {
 
         let movie = nodes
             .values()
-            .find(|node| node.mapping_index == 0 && node.relative_path == PathBuf::from("foo.mkv"))
+            .find(|node| node.mapping_index == 0 && node.relative_path == *"foo.mkv")
             .expect("movie mapping must retain foo.mkv");
 
         let tv = nodes
             .values()
-            .find(|node| node.mapping_index == 1 && node.relative_path == PathBuf::from("foo.mkv"))
+            .find(|node| node.mapping_index == 1 && node.relative_path == *"foo.mkv")
             .expect("TV mapping must retain foo.mkv");
 
         assert_ne!(movie.ino, tv.ino);
@@ -3482,12 +3531,12 @@ mod tests {
 
         let movie = nodes
             .values()
-            .find(|node| node.mapping_index == 0 && node.relative_path == PathBuf::from("foo.mkv"))
+            .find(|node| node.mapping_index == 0 && node.relative_path == *"foo.mkv")
             .expect("snapshot must restore movie foo.mkv");
 
         let tv = nodes
             .values()
-            .find(|node| node.mapping_index == 1 && node.relative_path == PathBuf::from("foo.mkv"))
+            .find(|node| node.mapping_index == 1 && node.relative_path == *"foo.mkv")
             .expect("snapshot must restore TV foo.mkv");
 
         assert_ne!(movie.ino, tv.ino);
@@ -3758,11 +3807,13 @@ mod tests {
             tier1.clone(),
             vec![tier1.clone(), tier2.clone()],
             &selected,
-            read_refresh_tx,
-            0,
-            io_stats,
-            1000,
-            1000,
+            ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold: 0,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         );
 
         let node = filesystem
@@ -4588,11 +4639,13 @@ mod tests {
             None,
             vec![],
             &[],
-            read_refresh_tx,
-            0,
-            io_stats,
-            1000,
-            1000,
+            ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold: 0,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         );
 
         let mut mount_config = fuser::Config::default();
@@ -4706,11 +4759,13 @@ mod tests {
             tier1,
             vec![make_cache("tier1", &tier1_root), tier2],
             &selected,
-            read_refresh_tx,
-            0,
-            io_stats,
-            1000,
-            1000,
+            ViewFilesystemOptions {
+                read_refresh_tx,
+                read_completion_threshold: 0,
+                io_stats,
+                uid: 1000,
+                gid: 1000,
+            },
         );
 
         let mut mount_config = fuser::Config::default();

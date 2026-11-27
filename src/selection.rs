@@ -172,9 +172,9 @@ fn compare_optional_date<T: Ord>(
     match (a, b) {
         (Some(a), Some(b)) => {
             let ordering = a.cmp(b);
-            match direction {
-                &SortDirection::Ascending => ordering,
-                &SortDirection::Descending => ordering.reverse(),
+            match *direction {
+                SortDirection::Ascending => ordering,
+                SortDirection::Descending => ordering.reverse(),
             }
         }
         (Some(_), None) => Ordering::Less,
@@ -616,10 +616,10 @@ impl<'a> SelectionEngine<'a> {
                 .min(episodes.len());
 
             for item in &episodes[start..end] {
-                if let Some(limit) = rule.limit {
-                    if item_order >= limit {
-                        return;
-                    }
+                if let Some(limit) = rule.limit
+                    && item_order >= limit
+                {
+                    return;
                 }
 
                 add_selection(
@@ -656,10 +656,10 @@ impl<'a> SelectionEngine<'a> {
                         continue;
                     }
 
-                    if let Some(limit) = rule.limit {
-                        if item_order >= limit {
-                            return;
-                        }
+                    if let Some(limit) = rule.limit
+                        && item_order >= limit
+                    {
+                        return;
                     }
 
                     added_ids.insert(item.id.clone());
@@ -695,10 +695,10 @@ impl<'a> SelectionEngine<'a> {
         filter_matches.sort_by(|a, b| a.id.cmp(&b.id));
 
         for item in filter_matches {
-            if let Some(limit) = rule.limit {
-                if item_order >= limit {
-                    return;
-                }
+            if let Some(limit) = rule.limit
+                && item_order >= limit
+            {
+                return;
             }
 
             add_selection(
@@ -718,22 +718,22 @@ impl<'a> SelectionEngine<'a> {
 
 fn matches_filter(item: &MediaItem, filter: &CompiledFilter) -> bool {
     if let Some(media_type) = &filter.media_type {
-        let matches = match (&item.item_type, media_type.to_lowercase().as_str()) {
-            (MediaType::Movie, "movie") => true,
-            (MediaType::Series, "series" | "tv") => true,
-            (MediaType::Episode, "episode" | "tv") => true,
-            _ => false,
-        };
+        let matches = matches!(
+            (&item.item_type, media_type.to_lowercase().as_str()),
+            (MediaType::Movie, "movie")
+                | (MediaType::Series, "series" | "tv")
+                | (MediaType::Episode, "episode" | "tv")
+        );
 
         if !matches {
             return false;
         }
     }
 
-    if let Some(title) = &filter.title {
-        if !item.name.to_lowercase().contains(&title.to_lowercase()) {
-            return false;
-        }
+    if let Some(title) = &filter.title
+        && !item.name.to_lowercase().contains(&title.to_lowercase())
+    {
+        return false;
     }
 
     if let Some(series) = &filter.series {
@@ -746,10 +746,10 @@ fn matches_filter(item: &MediaItem, filter: &CompiledFilter) -> bool {
         }
     }
 
-    if let Some(regex) = &filter.title_regex {
-        if !regex.is_match(&item.name) {
-            return false;
-        }
+    if let Some(regex) = &filter.title_regex
+        && !regex.is_match(&item.name)
+    {
+        return false;
     }
 
     if let Some(regex) = &filter.series_regex {
@@ -904,7 +904,7 @@ mod tests {
         let season_2 = test_media_item("season-2", Some("Alpha"), Some(2), Some(1));
         let other_series = test_media_item("other-series", Some("Beta"), Some(1), Some(1));
 
-        let mut items = vec![&episode_2, &other_series, &season_2, &episode_1];
+        let mut items = [&episode_2, &other_series, &season_2, &episode_1];
 
         items.sort_by(|a, b| compare_sort_criteria(a, b, &criteria));
 
@@ -938,7 +938,7 @@ mod tests {
         let alpha_season_2_ep_1 = test_media_item("alpha-s2-e1", Some("Alpha"), Some(2), Some(1));
         let beta_season_1_ep_1 = test_media_item("beta-s1-e1", Some("Beta"), Some(1), Some(1));
 
-        let mut items = vec![
+        let mut items = [
             &alpha_season_1_ep_2,
             &beta_season_1_ep_1,
             &alpha_season_2_ep_1,
@@ -983,7 +983,7 @@ mod tests {
             direction: SortDirection::Ascending,
         }];
 
-        let mut items = vec![&newer, &older];
+        let mut items = [&newer, &older];
         items.sort_by(|a, b| compare_sort_criteria(a, b, &ascending));
 
         assert_eq!(items[0].id, "older");
@@ -994,7 +994,7 @@ mod tests {
             direction: SortDirection::Descending,
         }];
 
-        let mut items = vec![&older, &newer];
+        let mut items = [&older, &newer];
         items.sort_by(|a, b| compare_sort_criteria(a, b, &descending));
 
         assert_eq!(items[0].id, "newer");
@@ -1023,7 +1023,7 @@ mod tests {
                     direction,
                 }];
 
-                let mut items = vec![&missing, &dated];
+                let mut items = [&missing, &dated];
                 items.sort_by(|a, b| compare_sort_criteria(a, b, &criteria));
 
                 assert_eq!(items[0].id, "dated");
@@ -1049,7 +1049,7 @@ mod tests {
             direction: SortDirection::Ascending,
         }];
 
-        let mut items = vec![&high, &low];
+        let mut items = [&high, &low];
         items.sort_by(|a, b| compare_sort_criteria(a, b, &ascending));
 
         assert_eq!(items[0].id, "low");
@@ -1060,7 +1060,7 @@ mod tests {
             direction: SortDirection::Descending,
         }];
 
-        let mut items = vec![&low, &high];
+        let mut items = [&low, &high];
         items.sort_by(|a, b| compare_sort_criteria(a, b, &descending));
 
         assert_eq!(items[0].id, "high");
