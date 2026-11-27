@@ -43,8 +43,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             fuse3 libfuse3-dev pkg-config
 
-      - name: Install stable Rust
+      - name: Install Rust 1.98.1
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@v2

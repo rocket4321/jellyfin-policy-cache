@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.98.1
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -39,12 +40,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.98.1
           components: clippy
-      - name: Show Rust toolchain and lockfile
-        run: |
-          cargo --version
-          rustc --version
-          grep -A 2 -E '^name = "(url|form_urlencoded)"$' Cargo.lock
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -66,6 +63,8 @@ jobs:
           fi
           fusermount3 --version
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
 
@@ -79,6 +78,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       - name: Checksum
@@ -138,6 +139,8 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --all-targets
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
 
   cross-aarch64:
     name: aarch64 build (informational)
@@ -148,5 +151,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
       - uses: taiki-e/install-action@cross
       - run: cross build --release --locked --target aarch64-unknown-linux-gnu
