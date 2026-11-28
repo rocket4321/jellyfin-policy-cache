@@ -1497,6 +1497,136 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_lease_lifecycle_never_shuts_down_with_active_leases() {
+        const ACQUIRERS: usize = 128;
+        const SHUTDOWN_CALLERS: usize = 32;
+        const RELEASERS: usize = 128;
+
+        let root = temporary_ready_directory("lease-stress");
+        let ready = root.join("ready");
+        std::fs::create_dir(&ready).unwrap();
+        let shutdown_count = root.join("shutdown-count");
+        let helper = root.join("shutdown-master");
+
+        write_activation_helper(
+            &helper,
+            &format!(
+                "#!/bin/sh\n\
+                 echo shutdown >> '{}'\n\
+                 rmdir '{}'\n",
+                shutdown_count.display(),
+                ready.display(),
+            ),
+        );
+
+        let manager = Arc::new(MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            ..Default::default()
+        }));
+
+        manager.register_master(
+            "master",
+            shutdown_config(crate::config::CommandSpec {
+                program: helper.to_string_lossy().into_owned(),
+                args: vec![],
+            }),
+            vec![ready.clone()],
+        );
+
+        // Acquire 128 leases concurrently.
+        let barrier = Arc::new(tokio::sync::Barrier::new(ACQUIRERS));
+        let mut tasks = Vec::with_capacity(ACQUIRERS);
+
+        for _ in 0..ACQUIRERS {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager.acquire_lease("master").await
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        assert_eq!(manager.active_leases("master").await.unwrap(), ACQUIRERS);
+
+        // Simultaneous shutdown attempts must all be rejected.
+        let barrier = Arc::new(tokio::sync::Barrier::new(SHUTDOWN_CALLERS));
+        let mut tasks = Vec::with_capacity(SHUTDOWN_CALLERS);
+
+        for _ in 0..SHUTDOWN_CALLERS {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager.shutdown_master("master", true).await
+            }));
+        }
+
+        for task in tasks {
+            let result = task.await.unwrap();
+            let error = result.expect_err("shutdown succeeded while leases were active");
+            assert!(
+                error.contains("active file lease"),
+                "unexpected shutdown error: {error}"
+            );
+        }
+
+        assert_eq!(manager.active_leases("master").await.unwrap(), ACQUIRERS);
+        assert!(
+            !shutdown_count.exists(),
+            "shutdown command ran while leases were active"
+        );
+        assert!(ready.exists());
+
+        // Release all leases concurrently.
+        let barrier = Arc::new(tokio::sync::Barrier::new(RELEASERS));
+        let mut tasks = Vec::with_capacity(RELEASERS);
+
+        for _ in 0..RELEASERS {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                manager.release_lease("master").await
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        assert_eq!(manager.active_leases("master").await.unwrap(), 0);
+
+        // Shutdown must now succeed.
+        manager.shutdown_master("master", true).await.unwrap();
+
+        assert!(!ready.exists());
+        assert_eq!(
+            std::fs::read_to_string(&shutdown_count)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "shutdown command should execute exactly once"
+        );
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "master")
+            .expect("master status should exist");
+
+        assert!(status.manual_offline);
+        assert_eq!(status.state, "manual_offline");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_activation_calls_run_one_wake_command() {
         let root = temporary_ready_directory("concurrent");
         let ready = root.join("ready");
@@ -2013,5 +2143,217 @@ mod tests {
         assert!(path.exists());
 
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_lease_acquisition_races_with_idle_deactivation() {
+        const ACQUIRERS: usize = 32;
+
+        let root = temporary_ready_directory("idle-lease-race");
+        let ready = root.join("ready");
+        let shutdown_count = root.join("shutdown-count");
+        let wake_count = root.join("wake-count");
+        let shutdown_entered = root.join("shutdown-entered");
+        let release_shutdown = root.join("release-shutdown");
+        let shutdown_helper = root.join("shutdown-master");
+        let wake_helper = root.join("wake-master");
+        std::fs::create_dir(&ready).unwrap();
+
+        write_activation_helper(
+            &shutdown_helper,
+            &format!(
+                "#!/bin/sh\n\
+                 echo shutdown >> '{}'\n\
+                 touch '{}'\n\
+                 while [ ! -e '{}' ]; do sleep 0.01; done\n\
+                 rmdir '{}'\n",
+                shutdown_count.display(),
+                shutdown_entered.display(),
+                release_shutdown.display(),
+                ready.display()
+            ),
+        );
+        write_activation_helper(
+            &wake_helper,
+            &format!(
+                "#!/bin/sh\n\
+                 echo wake >> '{}'\n\
+                 mkdir -p '{}'\n",
+                wake_count.display(),
+                ready.display()
+            ),
+        );
+
+        let manager = Arc::new(MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                timeout: "2s".into(),
+                poll_interval: "5ms".into(),
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                command: Some(crate::config::CommandSpec {
+                    program: "test".into(),
+                    args: vec!["-d".into(), ready.to_string_lossy().into_owned()],
+                }),
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "2s".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+
+        manager.register_master(
+            "test",
+            MasterAvailabilityConfig {
+                enabled: true,
+                activation: ActivationPolicy::OnReadMiss,
+                wake: Some(crate::config::LifecycleCommandConfig {
+                    command: crate::config::CommandSpec {
+                        program: wake_helper.to_string_lossy().into_owned(),
+                        args: vec![],
+                    },
+                    timeout: "2s".into(),
+                    automatic: AutomaticCommandPolicy::Always,
+                    manual: ManualCommandPolicy::Enabled,
+                    ..Default::default()
+                }),
+                shutdown: Some(crate::config::LifecycleCommandConfig {
+                    command: crate::config::CommandSpec {
+                        program: shutdown_helper.to_string_lossy().into_owned(),
+                        args: vec![],
+                    },
+                    timeout: "5s".into(),
+                    automatic: AutomaticCommandPolicy::Always,
+                    manual: ManualCommandPolicy::Enabled,
+                    idle_delay: Some("1ms".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![ready.clone()],
+        );
+
+        mark_test_master_automatically_started(&manager).await;
+        {
+            let entry = manager.entry("test").unwrap();
+            entry.state.lock().await.idle_since =
+                Some(std::time::Instant::now() - Duration::from_secs(1));
+        }
+
+        // Start idle deactivation and wait until its command is holding the
+        // operation lock. This guarantees the shutdown-first ordering.
+        let idle_manager = Arc::clone(&manager);
+        let idle_task = tokio::spawn(async move { idle_manager.deactivate_idle_masters().await });
+
+        tokio_timeout(Duration::from_secs(2), async {
+            loop {
+                if shutdown_entered.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("idle shutdown helper did not start");
+
+        // Each task signals immediately before attempting lease acquisition.
+        // The shutdown helper remains blocked until all 32 have reached this
+        // point, so none can acquire a lease before shutdown completes.
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = Vec::with_capacity(ACQUIRERS);
+
+        for _ in 0..ACQUIRERS {
+            let manager = Arc::clone(&manager);
+            let started = started_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                started.send(()).unwrap();
+                manager
+                    .ensure_online_and_acquire_lease_with_activation("test", false)
+                    .await
+            }));
+        }
+        drop(started_tx);
+
+        for _ in 0..ACQUIRERS {
+            started_rx
+                .recv()
+                .await
+                .expect("lease acquisition task failed to start");
+        }
+
+        // Shutdown now removes readiness. The queued acquisitions must then
+        // serialize, with only the first one running the wake command.
+        std::fs::write(&release_shutdown, b"").unwrap();
+
+        let idle_results = idle_task.await.unwrap();
+        assert_eq!(idle_results.len(), 1, "idle shutdown was not attempted");
+        assert!(
+            idle_results[0].1.is_ok(),
+            "idle shutdown failed: {:?}",
+            idle_results[0].1
+        );
+
+        let mut wake_results = 0;
+        for task in tasks {
+            if task.await.unwrap().unwrap() {
+                wake_results += 1;
+            }
+        }
+
+        assert_eq!(
+            wake_results, 1,
+            "exactly one acquisition should perform the wake"
+        );
+        assert!(ready.exists(), "all successful leases require readiness");
+        assert_eq!(manager.active_leases("test").await.unwrap(), ACQUIRERS);
+
+        let shutdowns = std::fs::read_to_string(&shutdown_count)
+            .unwrap()
+            .lines()
+            .count();
+        let wakes = std::fs::read_to_string(&wake_count)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(shutdowns, 1, "shutdown must run exactly once");
+        assert_eq!(wakes, 1, "wake must run exactly once");
+
+        // The other ordering: while leases are held, idle deactivation must
+        // exclude this master rather than attempting another shutdown.
+        let idle_results = manager.deactivate_idle_masters().await;
+        assert!(
+            idle_results.is_empty(),
+            "idle deactivation must skip a master with active leases"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shutdown_count)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "shutdown ran while leases were active"
+        );
+
+        for _ in 0..ACQUIRERS {
+            manager.release_lease("test").await.unwrap();
+        }
+
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
+        assert!(ready.exists());
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .unwrap();
+        assert_eq!(status.state, "available");
+        assert!(status.orchestrator_started);
+        assert_eq!(status.idle_deactivations, 1);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

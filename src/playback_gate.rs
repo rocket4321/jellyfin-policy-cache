@@ -1125,6 +1125,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_one_coalesced_waiter_preserves_the_other() {
+        let global = test_gate(
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(30),
+            Vec::new(),
+        );
+        let mount = register_mount_on(&global, "individual-cancel-test");
+        let path = Path::new("/media/cancel.mkv");
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+
+        let first = defer_read_on(
+            &global,
+            &mount,
+            "master",
+            path,
+            Box::new(move |result| {
+                let _ = tx1.send(result);
+            }),
+        );
+        let second = defer_read_on(
+            &global,
+            &mount,
+            "master",
+            path,
+            Box::new(move |result| {
+                let _ = tx2.send(result);
+            }),
+        );
+
+        let Admission::Queued(first_id) = first else {
+            panic!("first waiter should be queued");
+        };
+        let Admission::Queued(second_id) = second else {
+            panic!("second waiter should be queued");
+        };
+
+        cancel_waiter(&mount, first_id);
+
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(Err(DeferredReadError::Cancelled))
+        ));
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        let key = RequestKey {
+            master_id: "master".into(),
+            jellyfin_path: path.to_string_lossy().into_owned(),
+        };
+        let state = lock(&mount.state);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[&key].waiters.len(), 1);
+        assert_eq!(state.pending[&key].waiters[0].0, second_id);
+        let generation = state.pending[&key].generation;
+        drop(state);
+
+        assert!(complete_request(
+            &mount,
+            &key,
+            generation,
+            Err(DeferredReadError::Failed(
+                "synthetic activation failure".into()
+            )),
+        ));
+        assert!(lock(&mount.state).pending.is_empty());
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(Err(DeferredReadError::Failed(message)))
+                if message == "synthetic activation failure"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_last_waiter_removes_request_and_defeats_late_timeout() {
+        let global = test_gate(
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(30),
+            Vec::new(),
+        );
+        let mount = register_mount_on(&global, "last-waiter-cancel-test");
+        let path = Path::new("/media/last-cancel.mkv");
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+
+        let admission = defer_read_on(
+            &global,
+            &mount,
+            "master",
+            path,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        let Admission::Queued(waiter_id) = admission else {
+            panic!("waiter should be queued");
+        };
+
+        let key = RequestKey {
+            master_id: "master".into(),
+            jellyfin_path: path.to_string_lossy().into_owned(),
+        };
+        let generation = lock(&mount.state).pending[&key].generation;
+
+        cancel_waiter(&mount, waiter_id);
+
+        assert!(lock(&mount.state).pending.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(DeferredReadError::Cancelled))
+        ));
+        assert!(
+            !complete_timeout_request(&mount, &key, generation),
+            "a timeout arriving after cancellation must not complete the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_failure_completes_all_coalesced_waiters() {
+        let global = test_gate(
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(30),
+            Vec::new(),
+        );
+        let mount = register_mount_on(&global, "activation-failure-fanout-test");
+        let path = Path::new("/media/activation-failure.mkv");
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+
+        for tx in [tx1, tx2] {
+            let admission = defer_read_on(
+                &global,
+                &mount,
+                "master",
+                path,
+                Box::new(move |result| {
+                    let _ = tx.send(result);
+                }),
+            );
+            assert!(matches!(admission, Admission::Queued(_)));
+        }
+
+        let key = RequestKey {
+            master_id: "master".into(),
+            jellyfin_path: path.to_string_lossy().into_owned(),
+        };
+        let generation = lock(&mount.state).pending[&key].generation;
+
+        assert!(complete_request(
+            &mount,
+            &key,
+            generation,
+            Err(DeferredReadError::Failed("synthetic wake failure".into())),
+        ));
+
+        assert!(lock(&mount.state).pending.is_empty());
+        for result in [rx1.try_recv(), rx2.try_recv()] {
+            assert!(matches!(
+                result,
+                Ok(Err(DeferredReadError::Failed(message)))
+                    if message == "synthetic wake failure"
+            ));
+        }
+        assert!(
+            !complete_request(
+                &mount,
+                &key,
+                generation,
+                Err(DeferredReadError::Failed("late completion".into())),
+            ),
+            "a late activation result must not complete the request twice"
+        );
+    }
+
+    #[tokio::test]
     async fn shutdown_drains_waiters_and_rejects_new_admissions() {
         let global = test_gate(
             tokio::runtime::Handle::current(),

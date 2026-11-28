@@ -872,6 +872,48 @@ struct DeferredMasterOpen {
     changed: Arc<std::sync::Condvar>,
 }
 
+fn release_open_file(
+    open_file: OpenFile,
+    playback_gate: Option<&Arc<crate::playback_gate::MountPlaybackGate>>,
+) {
+    open_file
+        .released
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let waiter_ids = {
+        let mut waiters = open_file
+            .pending_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *waiters)
+    };
+    if let Some(gate) = playback_gate {
+        for waiter_id in waiter_ids {
+            crate::playback_gate::cancel_waiter(gate, waiter_id);
+        }
+    }
+
+    let deferred_lease = open_file.deferred_master.as_ref().and_then(|deferred| {
+        let mut state = deferred
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lease = state.lease.take();
+        state.changed.notify_all();
+        lease
+    });
+    drop(deferred_lease);
+
+    let backing = open_file
+        .backing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+
+    if let Some(backing) = backing {
+        backing.release_now();
+    }
+}
+
 fn should_abort_open_after_activation_failure(
     policy: crate::config::ActivationPolicy,
     activation_failed: bool,
@@ -1111,17 +1153,6 @@ impl ViewFilesystem {
             }
         }
     }
-    #[cfg(test)]
-    fn authorize_test_staging(&self, node: &VirtualNode) {
-        let master = read_lock(&self.master, "ViewFilesystem.master").clone();
-        let mapping = master
-            .path_mappings
-            .get(node.mapping_index)
-            .expect("test node mapping should exist");
-        let jellyfin_path = std::path::Path::new(&mapping.jellyfin).join(&node.relative_path);
-        crate::playback_gate::set_test_active_session(&master.id, &jellyfin_path);
-    }
-
     fn cached_or_unmapped_state_for(&self, node: &VirtualNode) -> Option<ContentState> {
         let master = read_lock(&self.master, "ViewFilesystem.master").clone();
 
@@ -1243,6 +1274,15 @@ impl ViewFilesystem {
                 reply,
             },
         );
+    }
+
+    fn apply_playback_authorization(
+        backing: &crate::staging::HandleBacking,
+        playback_authorized: bool,
+    ) {
+        if playback_authorized {
+            backing.mark_authorized();
+        }
     }
 
     fn complete_deferred_read(
@@ -1369,9 +1409,7 @@ impl ViewFilesystem {
             lease,
             None,
         );
-        if playback_authorized {
-            backing.mark_authorized();
-        }
+        Self::apply_playback_authorization(&backing, playback_authorized);
 
         // Staging may synchronously wait for a master lease. It must happen
         // outside both the deferred-state and backing mutexes.
@@ -2216,49 +2254,10 @@ impl Filesystem for ViewFilesystem {
         _flush: bool,
         reply: fuser::ReplyEmpty,
     ) {
-        let open_file = write_lock(&self.open_files, "ViewFilesystem.open_files").remove(&fh);
-        if let Some(open_file) = open_file {
-            open_file
-                .released
-                .store(true, std::sync::atomic::Ordering::Release);
-
-            let waiter_ids = {
-                let mut waiters = open_file
-                    .pending_waiters
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                std::mem::take(&mut *waiters)
-            };
-            if let Some(gate) = self.mount_playback_gate() {
-                for waiter_id in waiter_ids {
-                    crate::playback_gate::cancel_waiter(&gate, waiter_id);
-                }
-            }
-
-            let deferred_lease = open_file.deferred_master.as_ref().and_then(|deferred| {
-                let mut state = deferred
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let lease = state.lease.take();
-                // Wake readers waiting for initialization; they will observe
-                // released and return EBADF without waiting for the opener.
-                state.changed.notify_all();
-                lease
-            });
-
-            // Drop this handle's reference. The backing and any in-flight
-            // ReadView retain the lease until their final references disappear.
-            drop(deferred_lease);
-
-            let backing = open_file
-                .backing
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-
-            if let Some(backing) = backing {
-                backing.release_now();
-            }
+        if let Some(open_file) =
+            write_lock(&self.open_files, "ViewFilesystem.open_files").remove(&fh)
+        {
+            release_open_file(open_file, self.mount_playback_gate().as_ref());
         }
         reply.ok();
     }
@@ -2578,6 +2577,88 @@ impl Filesystem for ViewFilesystem {
 mod tests {
     use super::*;
 
+    #[test]
+    fn releasing_deferred_open_wakes_initializer_and_drains_waiters() {
+        let node = VirtualNode {
+            ino: fuser::INodeNo(2),
+            parent: fuser::INodeNo(1),
+            name: "movie.mkv".into(),
+            mapping_index: 0,
+            relative_path: PathBuf::from("Movies/Test/movie.mkv"),
+            attr: FileAttr {
+                ino: fuser::INodeNo(2),
+                size: 128,
+                blocks: 1,
+                atime: std::time::UNIX_EPOCH,
+                mtime: std::time::UNIX_EPOCH,
+                ctime: std::time::UNIX_EPOCH,
+                crtime: std::time::UNIX_EPOCH,
+                kind: FileType::RegularFile,
+                perm: 0o644,
+                nlink: 1,
+                uid: 1000,
+                gid: 1000,
+                rdev: 0,
+                blksize: 4096,
+                flags: 0,
+            },
+            cache_relative_path: Some(PathBuf::from("Movies/Test/movie.mkv")),
+        };
+
+        let deferred = Arc::new(std::sync::Mutex::new(DeferredMasterOpen {
+            path: PathBuf::from("/master/movie.mkv"),
+            node: node.clone(),
+            master_id: "release-test-master".into(),
+            jellyfin_path: PathBuf::from("/media/Movies/Test/movie.mkv"),
+            lease: None,
+            initializing: true,
+            changed: Arc::new(std::sync::Condvar::new()),
+        }));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pending_waiters = Arc::new(std::sync::Mutex::new(vec![41, 42]));
+
+        let open_file = OpenFile {
+            backing: Arc::new(std::sync::Mutex::new(None)),
+            deferred_master: Some(Arc::clone(&deferred)),
+            pending_waiters: Arc::clone(&pending_waiters),
+            released: Arc::clone(&released),
+            size: node.attr.size,
+            node,
+            auto_refresh_eligible: false,
+        };
+
+        let waiter_state = Arc::clone(&deferred);
+        let waiter_released = Arc::clone(&released);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut state = waiter_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let changed = Arc::clone(&state.changed);
+            started_tx.send(()).unwrap();
+
+            while state.initializing && !waiter_released.load(std::sync::atomic::Ordering::Acquire)
+            {
+                state = changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+
+            waiter_released.load(std::sync::atomic::Ordering::Acquire)
+        });
+
+        started_rx.recv().unwrap();
+        release_open_file(open_file, None);
+
+        assert!(released.load(std::sync::atomic::Ordering::Acquire));
+        assert!(pending_waiters.lock().unwrap().is_empty());
+        assert!(deferred.lock().unwrap().lease.is_none());
+        assert!(
+            waiter.join().unwrap(),
+            "release must wake the deferred initializer so it can observe EBADF state"
+        );
+    }
+
     #[tokio::test]
     async fn playback_bypass_acquires_lease_for_online_master() {
         use crate::config::{
@@ -2779,16 +2860,34 @@ mod tests {
             .clone();
         node.cache_relative_path = Some(relative.clone());
 
-        let denied_backing =
-            crate::staging::HandleBacking::new(Arc::clone(&file), "master", None, None);
-        filesystem.start_staging_copy(&node, &file, size, &denied_backing, false);
+        // The same handle must remain on the master without an active session.
+        let backing = crate::staging::HandleBacking::new(Arc::clone(&file), "master", None, None);
+        filesystem.start_staging_copy(&node, &file, size, &backing, false);
 
-        assert_eq!(denied_backing.source(), "master");
-        assert!(!denied_backing.has_ticket());
+        assert_eq!(backing.source(), "master");
+        assert!(!backing.has_ticket());
         assert_eq!(staging.snapshot().staged_files, 0);
 
-        let backing = crate::staging::HandleBacking::new(Arc::clone(&file), "master", None, None);
-        filesystem.authorize_test_staging(&node);
+        let master_id = master.id.clone();
+
+        // A session for a different file must not authorize this handle.
+        crate::playback_gate::set_test_active_session(
+            &master_id,
+            std::path::Path::new("/media/Movies/Test/other.mkv"),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        filesystem.start_staging_copy(&node, &file, size, &backing, false);
+
+        assert_eq!(backing.source(), "master");
+        assert!(!backing.has_ticket());
+        assert_eq!(staging.snapshot().staged_files, 0);
+
+        // The exact matching session should authorize this same handle.
+        crate::playback_gate::set_test_active_session(
+            &master_id,
+            &std::path::Path::new("/media").join(&relative),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1100));
         filesystem.start_staging_copy(&node, &file, size, &backing, false);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -2940,7 +3039,10 @@ mod tests {
             None,
         );
 
-        filesystem.authorize_test_staging(&node);
+        // A queued playback grant remains valid even if the /Sessions
+        // snapshot has expired by the time the deferred open is completed.
+        ViewFilesystem::apply_playback_authorization(&backing, true);
+        assert!(backing.is_authorized());
         filesystem.start_staging_copy(&node, &file, size, &backing, false);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
