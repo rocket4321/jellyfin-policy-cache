@@ -68,6 +68,12 @@ jobs:
       - name: Check authentication, outage, and restart (Checkpoint D)
         run: python3 tests/jellyfin/checkpoint-d.py
 
+      - name: Check playback session transitions (Checkpoint E)
+        run: python3 tests/jellyfin/checkpoint-e.py
+
+      - name: Run JPC live playback-gate integration test
+        run: cargo test --locked live_jellyfin_playback_gate_tracks_real_session_transitions -- --ignored --nocapture
+
       - name: Run JPC Rust API compatibility test
         run: |
           cargo test --locked \
