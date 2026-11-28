@@ -2409,4 +2409,322 @@ printf '%s' 'mounted deferred playback read' > '{}'
         poller.abort();
         server.abort();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a provisioned live Jellyfin integration-test server"]
+    async fn live_jellyfin_playback_gate_tracks_real_session_transitions()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
+        let selected = std::env::var("JPC_JELLYFIN_VERSION").ok();
+        let versions = ["10.11.11", "12.0.0"];
+        if selected
+            .as_deref()
+            .is_some_and(|version| !versions.contains(&version))
+        {
+            return Err(format!("Unsupported JPC_JELLYFIN_VERSION: {}", selected.unwrap()).into());
+        }
+
+        for version in versions.into_iter().filter(|version| {
+            selected
+                .as_deref()
+                .is_none_or(|selected| selected == *version)
+        }) {
+            eprintln!("Testing live playback gate against Jellyfin {version}");
+            let credentials: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                data_dir.join(format!("credentials-{version}.json")),
+            )?)?;
+            let base = credentials["url"]
+                .as_str()
+                .ok_or("credential URL missing")?;
+            let api_key = credentials["api_key"].as_str().ok_or("API key missing")?;
+            let user_id = credentials["user_id"].as_str().ok_or("user ID missing")?;
+            let username = credentials["username"].as_str().ok_or("username missing")?;
+            let password = credentials["password"].as_str().ok_or("password missing")?;
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()?;
+            let client_header = concat!(
+                "MediaBrowser Client=\"JPC Integration Tests\", ",
+                "Device=\"Local Test\", DeviceId=\"jpc-integration-tests\", ",
+                "Version=\"0.1.0\""
+            );
+            let auth: serde_json::Value = client
+                .post(format!("{base}/Users/AuthenticateByName"))
+                .header("Authorization", client_header)
+                .json(&serde_json::json!({"Username": username, "Pw": password}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let user_token = auth["AccessToken"].as_str().ok_or("AccessToken missing")?;
+            let items: serde_json::Value = client
+                .get(format!("{base}/Items"))
+                .header("Authorization", format!("MediaBrowser Token=\"{api_key}\""))
+                .query(&[
+                    ("UserId", user_id),
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Movie"),
+                    ("Fields", "Path,MediaSources"),
+                    ("Limit", "100"),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let movie = items["Items"]
+                .as_array()
+                .and_then(|items| {
+                    items.iter().find(|item| {
+                        item["Path"]
+                            .as_str()
+                            .is_some_and(|path| path.ends_with("JPC Test Movie (2020).mp4"))
+                    })
+                })
+                .ok_or("JPC test movie missing")?;
+            let item_id = movie["Id"].as_str().ok_or("movie ID missing")?;
+            let path = movie["Path"].as_str().ok_or("movie path missing")?;
+            let source_id = movie["MediaSources"][0]["Id"]
+                .as_str()
+                .ok_or("movie media source ID missing")?;
+            let play_session_id = format!(
+                "jpc-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            );
+            let report = |endpoint: &'static str, paused: bool| {
+                let client = client.clone();
+                let url = format!("{base}{endpoint}");
+                let authorization = format!("{client_header}, Token=\"{user_token}\"");
+                let item_id = item_id.to_owned();
+                let source_id = source_id.to_owned();
+                let play_session_id = play_session_id.clone();
+                async move {
+                    client
+                        .post(url)
+                        .header("Authorization", authorization)
+                        .json(&serde_json::json!({
+                            "ItemId": item_id,
+                            "MediaSourceId": source_id,
+                            "PlaySessionId": play_session_id,
+                            "PlayMethod": "DirectPlay",
+                            "CanSeek": true,
+                            "IsPaused": paused,
+                            "IsMuted": false,
+                            "PositionTicks": 10_000_000
+                        }))
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    Ok::<(), reqwest::Error>(())
+                }
+            };
+
+            let api = crate::jellyfin::JellyfinApi::new(&crate::config::JellyfinConfig {
+                url: base.to_owned(),
+                api_key: api_key.to_owned(),
+                user_id: user_id.to_owned(),
+                request_timeout: Some("15s".into()),
+            })?;
+            let global = test_gate(
+                tokio::runtime::Handle::current(),
+                Duration::from_secs(45),
+                vec![("live-master".into(), api)],
+            );
+            {
+                let mut state = lock(&global.session_poll_state);
+                state.idle_timeout = Duration::from_secs(60);
+                state.poll_interval = Duration::from_secs(2);
+            }
+            let mount = register_mount_on(&global, &format!("live-{version}"));
+            let manager = Arc::new(crate::master_availability::MasterAvailabilityManager::new(
+                crate::config::AvailabilityConfig {
+                    enabled: true,
+                    readiness: crate::config::ReadinessConfig {
+                        filesystem: crate::config::FilesystemReadinessConfig {
+                            enabled: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ));
+            manager.register_master(
+                "live-master",
+                crate::config::MasterAvailabilityConfig {
+                    enabled: true,
+                    activation: crate::config::ActivationPolicy::OnReadMiss,
+                    ..Default::default()
+                },
+                Vec::new(),
+            );
+
+            let make_waiter = || {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let callback: DeferredReply = Box::new(move |result| {
+                    let _ = tx.send(result);
+                });
+                (callback, rx)
+            };
+            let (callback, receiver) = make_waiter();
+            assert!(matches!(
+                defer_read_on(&global, &mount, "live-master", Path::new(path), callback),
+                Admission::Queued(_)
+            ));
+
+            // No session: the read remains pending.
+            poll_sessions_once(&global, &manager).await;
+            assert_eq!(lock(&mount.state).pending.len(), 1);
+            assert!(!has_active_session_in_state(
+                &lock(&global.session_poll_state),
+                "live-master",
+                Path::new(path)
+            ));
+
+            report("/Sessions/Playing", true).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                poll_sessions_once(&global, &manager).await;
+                let payload: serde_json::Value = client
+                    .get(format!("{base}/Sessions"))
+                    .header("Authorization", format!("MediaBrowser Token=\"{api_key}\""))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if payload.as_array().is_some_and(|sessions| {
+                    sessions.iter().any(|session| {
+                        session
+                            .get("NowPlayingItem")
+                            .and_then(|item| item.get("Path"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(path)
+                            && session
+                                .get("PlayState")
+                                .and_then(|state| state.get("IsPaused"))
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true)
+                    })
+                }) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "paused session did not appear"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            poll_sessions_once(&global, &manager).await;
+            assert_eq!(
+                lock(&mount.state).pending.len(),
+                1,
+                "paused playback must not release the read"
+            );
+            assert!(!has_active_session_in_state(
+                &lock(&global.session_poll_state),
+                "live-master",
+                Path::new(path)
+            ));
+
+            let (wrong_callback, mut wrong_receiver) = make_waiter();
+            let wrong_path = format!("{path}.wrong-path");
+            assert!(matches!(
+                defer_read_on(
+                    &global,
+                    &mount,
+                    "live-master",
+                    Path::new(&wrong_path),
+                    wrong_callback
+                ),
+                Admission::Queued(_)
+            ));
+
+            report("/Sessions/Playing/Progress", false).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                poll_sessions_once(&global, &manager).await;
+                if !lock(&mount.state).pending.contains_key(&RequestKey {
+                    master_id: "live-master".into(),
+                    jellyfin_path: path.to_owned(),
+                }) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "unpaused session did not release matching read"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let result = receiver
+                .await?
+                .map_err(|error| format!("deferred read failed: {error}"))?;
+            drop(result);
+            assert_eq!(
+                lock(&mount.state).pending.len(),
+                1,
+                "a different path must remain pending"
+            );
+            assert!(wrong_receiver.try_recv().is_err());
+
+            report("/Sessions/Playing/Stopped", false).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let payload: serde_json::Value = client
+                    .get(format!("{base}/Sessions"))
+                    .header("Authorization", format!("MediaBrowser Token=\"{api_key}\""))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if payload.as_array().is_some_and(|sessions| {
+                    !sessions.iter().any(|session| {
+                        session
+                            .get("NowPlayingItem")
+                            .and_then(|item| item.get("Path"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(path)
+                    })
+                }) {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "stopped session remained visible"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let (stopped_callback, mut stopped_receiver) = make_waiter();
+            assert!(matches!(
+                defer_read_on(
+                    &global,
+                    &mount,
+                    "live-master",
+                    Path::new(path),
+                    stopped_callback
+                ),
+                Admission::Queued(_)
+            ));
+            poll_sessions_once(&global, &manager).await;
+            assert_eq!(
+                lock(&mount.state).pending.len(),
+                2,
+                "stopped playback must not release a new read"
+            );
+            assert!(stopped_receiver.try_recv().is_err());
+
+            shutdown_mount_on(&global, &mount.mount_id);
+            drop(wrong_receiver);
+            drop(stopped_receiver);
+            eprintln!("  no-session / paused / wrong-path / playing / stopped: PASS");
+        }
+        Ok(())
+    }
 }
