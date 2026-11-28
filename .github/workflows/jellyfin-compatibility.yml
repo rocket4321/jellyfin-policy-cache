@@ -74,6 +74,9 @@ jobs:
       - name: Run JPC live playback-gate integration test
         run: cargo test --locked live_jellyfin_playback_gate_tracks_real_session_transitions -- --ignored --nocapture
 
+      - name: Run JPC live mounted-FUSE playback integration test
+        run: cargo test --locked live_jellyfin_mounted_fuse_read_tracks_real_session_transitions -- --ignored --nocapture
+
       - name: Run JPC Rust API compatibility test
         run: |
           cargo test --locked \
