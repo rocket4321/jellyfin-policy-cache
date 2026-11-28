@@ -1250,6 +1250,7 @@ impl ViewFilesystem {
         mut open_file: OpenFile,
         request: ReadRequest,
         auto_refresh_eligible: bool,
+        playback_authorized: bool,
     ) {
         if open_file
             .released
@@ -1368,6 +1369,9 @@ impl ViewFilesystem {
             lease,
             None,
         );
+        if playback_authorized {
+            backing.mark_authorized();
+        }
 
         // Staging may synchronously wait for a master lease. It must happen
         // outside both the deferred-state and backing mutexes.
@@ -2339,7 +2343,7 @@ impl Filesystem for ViewFilesystem {
         let callback_master_id = master_id.clone();
         let callback_jellyfin_path = jellyfin_path.clone();
         let callback: crate::playback_gate::DeferredReply = Box::new(move |result| match result {
-            Ok((lease, auto_refresh_eligible)) => {
+            Ok((lease, auto_refresh_eligible, playback_authorized)) => {
                 if callback_open_file
                     .released
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -2370,6 +2374,7 @@ impl Filesystem for ViewFilesystem {
                             reply,
                         },
                         auto_refresh_eligible,
+                        playback_authorized,
                     );
                 });
             }
@@ -2427,7 +2432,7 @@ impl Filesystem for ViewFilesystem {
 
                     callback(
                         result
-                            .map(|lease| (lease, false))
+                            .map(|lease| (lease, false, false))
                             .map_err(crate::playback_gate::DeferredReadError::Failed),
                     );
                 });

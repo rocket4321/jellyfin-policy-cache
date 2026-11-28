@@ -42,7 +42,7 @@ impl From<String> for DeferredReadError {
 }
 
 pub type DeferredReply = Box<
-    dyn FnOnce(Result<(Arc<crate::staging::MasterLeaseGuard>, bool), DeferredReadError>)
+    dyn FnOnce(Result<(Arc<crate::staging::MasterLeaseGuard>, bool, bool), DeferredReadError>)
         + Send
         + 'static,
 >;
@@ -553,7 +553,7 @@ fn complete_request(
     mount: &MountPlaybackGate,
     key: &RequestKey,
     generation: u64,
-    result: Result<(Arc<crate::staging::MasterLeaseGuard>, bool), DeferredReadError>,
+    result: Result<(Arc<crate::staging::MasterLeaseGuard>, bool, bool), DeferredReadError>,
 ) -> bool {
     let callbacks = {
         let mut state = lock(&mount.state);
@@ -886,6 +886,7 @@ async fn poll_sessions_once(
                             master_id.to_owned(),
                         )),
                         was_woken,
+                        true,
                     ))
                 }
                 .await;
@@ -1855,7 +1856,7 @@ mod tests {
         let callback_runtime = runtime.clone();
         let callback: DeferredReply = Box::new(move |activation_result| {
             callback_runtime.spawn_blocking(move || {
-                let result = activation_result.map(|(lease, was_woken)| {
+                let result = activation_result.map(|(lease, was_woken, _playback_authorized)| {
                     let read_result =
                         std::fs::read(&initial_media_file).map_err(|error| error.to_string());
                     (was_woken, (read_result, lease))
@@ -1991,7 +1992,7 @@ mod tests {
             callback_runtime.spawn_blocking(move || {
                 let result = activation_result
                     .map_err(|error| error.to_string())
-                    .and_then(|(lease, _was_woken)| {
+                    .and_then(|(lease, _was_woken, _playback_authorized)| {
                         let read_result =
                             std::fs::read(&added_media_file).map_err(|error| error.to_string());
                         drop(lease);
@@ -2408,6 +2409,475 @@ printf '%s' 'mounted deferred playback read' > '{}'
         session_handle.umount_and_join().unwrap();
         poller.abort();
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a provisioned live Jellyfin server and /dev/fuse"]
+    async fn live_jellyfin_mounted_fuse_read_tracks_real_session_transitions()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
+        let selected_version = std::env::var("JPC_JELLYFIN_VERSION").ok();
+        let versions = ["10.11.11", "12.0.0"];
+
+        if selected_version
+            .as_deref()
+            .is_some_and(|version| !versions.contains(&version))
+        {
+            return Err(format!(
+                "Unsupported JPC_JELLYFIN_VERSION: {}",
+                selected_version.unwrap()
+            )
+            .into());
+        }
+
+        for version in versions.into_iter().filter(|version| {
+            selected_version
+                .as_deref()
+                .is_none_or(|selected| selected == *version)
+        }) {
+            eprintln!("Testing mounted FUSE playback read against Jellyfin {version}");
+
+            let credentials: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                data_dir.join(format!("credentials-{version}.json")),
+            )?)?;
+            let base = credentials["url"]
+                .as_str()
+                .ok_or("credential URL missing")?;
+            let api_key = credentials["api_key"].as_str().ok_or("API key missing")?;
+            let user_id = credentials["user_id"].as_str().ok_or("user ID missing")?;
+            let username = credentials["username"].as_str().ok_or("username missing")?;
+            let password = credentials["password"].as_str().ok_or("password missing")?;
+
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()?;
+            let client_header = concat!(
+                "MediaBrowser Client=\"JPC Integration Tests\", ",
+                "Device=\"Local Test\", DeviceId=\"jpc-integration-tests\", ",
+                "Version=\"0.1.0\""
+            );
+            let auth: serde_json::Value = client
+                .post(format!("{base}/Users/AuthenticateByName"))
+                .header("Authorization", client_header)
+                .json(&serde_json::json!({"Username": username, "Pw": password}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let user_token = auth["AccessToken"].as_str().ok_or("AccessToken missing")?;
+
+            let items: serde_json::Value = client
+                .get(format!("{base}/Items"))
+                .header("Authorization", format!("MediaBrowser Token=\"{api_key}\""))
+                .query(&[
+                    ("UserId", user_id),
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Movie"),
+                    ("Fields", "Path,MediaSources"),
+                    ("Limit", "100"),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+
+            let movie = items["Items"]
+                .as_array()
+                .and_then(|items| {
+                    items.iter().find(|item| {
+                        item["Path"]
+                            .as_str()
+                            .is_some_and(|path| path.ends_with("JPC Test Movie (2020).mp4"))
+                    })
+                })
+                .ok_or("JPC test movie missing")?;
+            let item_id = movie["Id"].as_str().ok_or("movie ID missing")?;
+            let jellyfin_path = movie["Path"].as_str().ok_or("movie path missing")?;
+            let source_id = movie["MediaSources"][0]["Id"]
+                .as_str()
+                .ok_or("movie media source ID missing")?;
+            let relative = Path::new(
+                jellyfin_path
+                    .strip_prefix("/media/")
+                    .ok_or("Jellyfin movie path is not below /media")?,
+            );
+            let play_session_id = format!(
+                "jpc-mounted-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            );
+
+            let report = |endpoint: &'static str, paused: bool| {
+                let client = client.clone();
+                let url = format!("{base}{endpoint}");
+                let authorization = format!("{client_header}, Token=\"{user_token}\"");
+                let item_id = item_id.to_owned();
+                let source_id = source_id.to_owned();
+                let play_session_id = play_session_id.clone();
+                async move {
+                    client
+                        .post(url)
+                        .header("Authorization", authorization)
+                        .json(&serde_json::json!({
+                            "ItemId": item_id,
+                            "MediaSourceId": source_id,
+                            "PlaySessionId": play_session_id,
+                            "PlayMethod": "DirectPlay",
+                            "CanSeek": true,
+                            "IsPaused": paused,
+                            "IsMuted": false,
+                            "PositionTicks": 10_000_000
+                        }))
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    Ok::<(), reqwest::Error>(())
+                }
+            };
+
+            let read_sessions = || {
+                let client = client.clone();
+                let url = format!("{base}/Sessions");
+                let authorization = format!("MediaBrowser Token=\"{api_key}\"");
+                async move {
+                    let payload: serde_json::Value = client
+                        .get(url)
+                        .header("Authorization", authorization)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    Ok::<serde_json::Value, reqwest::Error>(payload)
+                }
+            };
+
+            let root = tempfile::tempdir()?;
+            let mount_root = root.path().join("mount");
+            let master_root = root.path().join("master");
+            let cache_root = root.path().join("cache");
+            let staging_root = root.path().join("staging");
+            let ready_dir = root.path().join("master-ready");
+            let master_file = master_root.join(relative);
+            let fixture = data_dir.join("media").join(relative);
+            let expected_contents = std::fs::read(&fixture)?;
+
+            std::fs::create_dir_all(&mount_root)?;
+            std::fs::create_dir_all(master_file.parent().ok_or("master parent missing")?)?;
+            std::fs::create_dir_all(&cache_root)?;
+            std::fs::copy(&fixture, &master_file)?;
+
+            let master = crate::config::MasterConfig {
+                exclude: Vec::new(),
+                availability: Default::default(),
+                id: "live-mounted-master".into(),
+                master_type: crate::config::MasterType::Jellyfin,
+                jellyfin: crate::config::JellyfinConfig {
+                    url: base.into(),
+                    api_key: api_key.into(),
+                    user_id: user_id.into(),
+                    request_timeout: Some("15s".into()),
+                },
+                path_mappings: vec![crate::config::PathMapping {
+                    jellyfin: "/media".into(),
+                    local: master_root.to_string_lossy().into_owned(),
+                }],
+            };
+            let snapshot = crate::namespace_snapshot::scan(&master)?;
+            std::fs::remove_file(&master_file)?;
+
+            let wake_script = root.path().join("wake-master.sh");
+            std::fs::write(
+                &wake_script,
+                format!(
+                    "#!/bin/sh\nset -eu\nmkdir -p '{}' '{}'\ncp '{}' '{}'\n",
+                    ready_dir.display(),
+                    master_file.parent().unwrap().display(),
+                    fixture.display(),
+                    master_file.display(),
+                ),
+            )?;
+            let mut permissions = std::fs::metadata(&wake_script)?.permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&wake_script, permissions)?;
+
+            let api = crate::jellyfin::JellyfinApi::new(&crate::config::JellyfinConfig {
+                url: base.into(),
+                api_key: api_key.into(),
+                user_id: user_id.into(),
+                request_timeout: Some("15s".into()),
+            })?;
+            let global = test_gate(
+                tokio::runtime::Handle::current(),
+                Duration::from_secs(45),
+                vec![("live-mounted-master".into(), api)],
+            );
+            {
+                let mut state = lock(&global.session_poll_state);
+                state.idle_timeout = Duration::from_secs(60);
+                state.poll_interval = Duration::from_millis(100);
+            }
+            let mount_gate = register_mount_on(&global, &format!("live-mounted-{version}"));
+
+            let manager = Arc::new(crate::master_availability::MasterAvailabilityManager::new(
+                crate::config::AvailabilityConfig {
+                    enabled: true,
+                    readiness: crate::config::ReadinessConfig {
+                        timeout: "5s".into(),
+                        poll_interval: "20ms".into(),
+                        filesystem: crate::config::FilesystemReadinessConfig {
+                            enabled: false,
+                            ..Default::default()
+                        },
+                        command: Some(crate::config::CommandSpec {
+                            program: "test".into(),
+                            args: vec!["-d".into(), ready_dir.to_string_lossy().into_owned()],
+                        }),
+                    },
+                    ..Default::default()
+                },
+            ));
+            manager.register_master(
+                "live-mounted-master",
+                crate::config::MasterAvailabilityConfig {
+                    enabled: true,
+                    activation: crate::config::ActivationPolicy::OnReadMiss,
+                    wake: Some(crate::config::LifecycleCommandConfig {
+                        command: crate::config::CommandSpec {
+                            program: wake_script.to_string_lossy().into_owned(),
+                            args: Vec::new(),
+                        },
+                        timeout: "5s".into(),
+                        automatic: crate::config::AutomaticCommandPolicy::Always,
+                        manual: crate::config::ManualCommandPolicy::Enabled,
+                        verify_command: None,
+                        idle_delay: None,
+                    }),
+                    ..Default::default()
+                },
+                vec![ready_dir.clone()],
+            );
+
+            let poller = tokio::spawn(run_sessions_poller_with_interval(
+                Arc::clone(&global),
+                Arc::clone(&manager),
+                Duration::from_millis(100),
+            ));
+
+            let cache_config = crate::config::CacheConfig {
+                id: "live-mounted-cache".into(),
+                path: cache_root.to_string_lossy().into_owned(),
+                limits: None,
+                placement: Default::default(),
+                allow_duplicates: false,
+                max_reconciliation_deletion_percentage: Default::default(),
+                role: Default::default(),
+                staging: None,
+            };
+            let cache = crate::cache::CacheStore::new(&cache_config);
+
+            let staging_config = crate::config::CacheConfig {
+                id: "live-mounted-staging".into(),
+                path: staging_root.to_string_lossy().into_owned(),
+                limits: None,
+                placement: Default::default(),
+                allow_duplicates: true,
+                max_reconciliation_deletion_percentage: Default::default(),
+                role: crate::config::CacheRole::Staging,
+                staging: Some(crate::config::StagingConfig::default()),
+            };
+            let staging = crate::staging::StagingCache::new(
+                &staging_config,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )?;
+
+            let selected = vec![crate::selection::SelectedMedia {
+                item_id: item_id.into(),
+                path: jellyfin_path.into(),
+                item_type: crate::jellyfin::MediaType::Movie,
+                priority: 100,
+                rule_order: 0,
+                item_order: 0,
+                selected_by: vec!["live-mounted-test".into()],
+            }];
+            let (read_refresh_tx, _read_refresh_rx) = tokio::sync::watch::channel(None);
+            let io_stats = Arc::new(Mutex::new(crate::io_stats::IoStats::default()));
+            let mut filesystem = crate::filesystem::ViewFilesystem::new_with_cache_stores(
+                &master,
+                cache.clone(),
+                vec![cache],
+                &selected,
+                crate::filesystem::ViewFilesystemOptions {
+                    read_refresh_tx,
+                    read_completion_threshold: u64::MAX,
+                    io_stats,
+                    uid: 1000,
+                    gid: 1000,
+                },
+            );
+            filesystem.reload_master_namespace(&snapshot)?;
+            let runtime = tokio::runtime::Handle::current();
+            filesystem.set_availability_manager(Arc::clone(&manager), runtime);
+            filesystem.set_staging(Some(Arc::clone(&staging)));
+            filesystem.set_mount_playback_gate(Arc::clone(&mount_gate));
+
+            let mut mount_config = fuser::Config::default();
+            mount_config.n_threads = Some(4);
+            mount_config.mount_options.push(fuser::MountOption::RO);
+            mount_config.mount_options.push(fuser::MountOption::FSName(
+                "jpc-live-mounted-playback-test".into(),
+            ));
+            let session_handle = fuser::spawn_mount(filesystem, &mount_root, &mount_config)?;
+
+            // Ensure any previous session for this test item is stopped.
+            report("/Sessions/Playing/Stopped", false).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let sessions = read_sessions().await?;
+                let still_playing = sessions.as_array().is_some_and(|sessions| {
+                    sessions.iter().any(|session| {
+                        session
+                            .get("NowPlayingItem")
+                            .and_then(|item| item.get("Path"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(jellyfin_path)
+                    })
+                });
+                if !still_playing {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "old playback session did not stop"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            let virtual_file = mount_root.join(relative);
+            let read_path = virtual_file.clone();
+            let (read_tx, read_rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let result = std::fs::read(read_path);
+                let _ = read_tx.send(result);
+            });
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while lock(&mount_gate.state).pending.is_empty() && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !lock(&mount_gate.state).pending.is_empty(),
+                "mounted read did not enter the playback gate"
+            );
+            assert!(
+                read_rx.try_recv().is_err(),
+                "read completed without an active playback session"
+            );
+            assert!(
+                !ready_dir.exists(),
+                "master must not activate without playback"
+            );
+
+            report("/Sessions/Playing", true).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let sessions = read_sessions().await?;
+                let paused = sessions.as_array().is_some_and(|sessions| {
+                    sessions.iter().any(|session| {
+                        session
+                            .get("NowPlayingItem")
+                            .and_then(|item| item.get("Path"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(jellyfin_path)
+                            && session
+                                .get("PlayState")
+                                .and_then(|state| state.get("IsPaused"))
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true)
+                    })
+                });
+                poll_sessions_once(&global, &manager).await;
+                if paused {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "paused Jellyfin session did not appear"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert_eq!(
+                lock(&mount_gate.state).pending.len(),
+                1,
+                "paused playback must leave the mounted read pending"
+            );
+            assert!(
+                read_rx.try_recv().is_err(),
+                "paused playback must not complete the mounted read"
+            );
+            assert!(
+                !ready_dir.exists(),
+                "paused playback must not activate the master"
+            );
+
+            report("/Sessions/Playing/Progress", false).await?;
+            let actual =
+                tokio::task::spawn_blocking(move || read_rx.recv_timeout(Duration::from_secs(20)))
+                    .await?
+                    .map_err(|error| format!("mounted read did not complete: {error}"))??;
+            assert_eq!(actual, expected_contents);
+            reader.join().map_err(|_| "FUSE reader thread panicked")?;
+            assert!(ready_dir.is_dir(), "master wake command did not run");
+
+            let cache_relative = master
+                .cache_relative_path(Path::new(jellyfin_path))
+                .ok_or("could not map Jellyfin path to cache-relative path")?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let staged_path = loop {
+                if let Some(path) = staging.lookup(&master.id, &cache_relative) {
+                    break path;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "authorized FUSE read did not populate the staging cache"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            assert_eq!(std::fs::read(staged_path)?, expected_contents);
+            assert!(lock(&mount_gate.state).pending.is_empty());
+
+            let lease_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if manager.active_leases("live-mounted-master").await? == 0 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < lease_deadline,
+                    "master lease was not released after the FUSE read"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            report("/Sessions/Playing/Stopped", false).await?;
+            session_handle.umount_and_join()?;
+            shutdown_mount_on(&global, &mount_gate.mount_id);
+            poller.abort();
+
+            eprintln!(
+                "  real Jellyfin paused -> playing -> FUSE read -> staging copy: PASS ({version})"
+            );
+        }
+
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
