@@ -2231,7 +2231,6 @@ mod tests {
                     idle_delay: Some("1ms".into()),
                     ..Default::default()
                 }),
-                ..Default::default()
             },
             vec![ready.clone()],
         );
