@@ -1060,6 +1060,12 @@ impl ViewFilesystem {
             return;
         };
 
+        // Avoid repeating metadata, path construction, and staging-lock work
+        // after a skipped attempt. Authorization is throttled separately.
+        if !backing.try_begin_staging_attempt() {
+            return;
+        }
+
         let Some(relative_path) = node.cache_relative_path.clone() else {
             return;
         };
@@ -1352,7 +1358,7 @@ impl ViewFilesystem {
             Ok(file) => file,
             Err(error) => {
                 tracing::error!(
-                    "Deferred master open failed after PlaybackStart: request.ino={} path={:?} error={}",
+                    "Deferred master open failed after PlaybackStart: ino={} path={:?} error={}",
                     request.ino,
                     path,
                     error
@@ -1379,7 +1385,7 @@ impl ViewFilesystem {
             Ok(metadata) => metadata.len(),
             Err(error) => {
                 tracing::error!(
-                    "Deferred master metadata failed: request.ino={} path={:?} error={}",
+                    "Deferred master metadata failed: ino={} path={:?} error={}",
                     request.ino,
                     path,
                     error
@@ -1468,7 +1474,7 @@ impl ViewFilesystem {
         };
 
         tracing::info!(
-            "Deferred master open completed: request.ino={} name={:?} actual_size={}",
+            "Deferred master open completed: ino={} name={:?} actual_size={}",
             request.ino,
             node.name,
             actual_size
@@ -1526,7 +1532,7 @@ impl ViewFilesystem {
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     tracing::error!(
-                        "FUSE read failed: request.ino={} request.fh={} source={} request.offset={} requested={} filled={} error_kind={:?} error={}",
+                        "FUSE read failed: ino={} fh={} source={} offset={} requested={} filled={} error_kind={:?} error={}",
                         request.ino,
                         request.fh.0,
                         view.source,

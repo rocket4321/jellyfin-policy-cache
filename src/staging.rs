@@ -143,6 +143,7 @@ pub struct HandleBacking {
     ticket: Mutex<Option<JobTicket>>,
     authorized: AtomicBool,
     last_authorization_check: Mutex<Option<Instant>>,
+    last_staging_attempt: Mutex<Option<Instant>>,
 }
 
 impl HandleBacking {
@@ -162,6 +163,7 @@ impl HandleBacking {
             ticket: Mutex::new(None),
             authorized: AtomicBool::new(false),
             last_authorization_check: Mutex::new(None),
+            last_staging_attempt: Mutex::new(None),
         })
     }
 
@@ -185,6 +187,7 @@ impl HandleBacking {
             ticket: Mutex::new(None),
             authorized: AtomicBool::new(false),
             last_authorization_check: Mutex::new(None),
+            last_staging_attempt: Mutex::new(None),
         })
     }
 
@@ -248,6 +251,29 @@ impl HandleBacking {
     }
 
     /// Cache successful authorization for the lifetime of this handle.
+    /// Begin a staging attempt, throttled independently for this handle.
+    ///
+    /// Unlike playback authorization, staging may need to be retried after
+    /// a skipped attempt. Limit those retries to one per second per handle.
+    pub fn try_begin_staging_attempt(&self) -> bool {
+        self.try_begin_staging_attempt_at(Instant::now())
+    }
+
+    fn try_begin_staging_attempt_at(&self, now: Instant) -> bool {
+        const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+        let mut last = lock(
+            &self.last_staging_attempt,
+            "HandleBacking.last_staging_attempt",
+        );
+
+        if last.is_some_and(|previous| now.duration_since(previous) < RETRY_INTERVAL) {
+            return false;
+        }
+
+        *last = Some(now);
+        true
+    }
+
     pub fn mark_authorized(&self) {
         self.authorized.store(true, Ordering::Release);
     }
@@ -2118,6 +2144,141 @@ mod tests {
         wait_until(|| runtime.block_on(manager.active_leases("master")).unwrap() == 0);
     }
     #[test]
+    fn releasing_last_handle_cancels_active_copy_and_cleans_up() {
+        let master_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let ready_dir = tempfile::tempdir().unwrap();
+        let content = vec![6u8; 4 * COPY_CHUNK_BYTES];
+        let (file, modified) = master_file(master_dir.path(), "cancel.mkv", &content);
+
+        let config = staging_config(
+            "stage",
+            cache_dir.path(),
+            None,
+            StagingConfig {
+                copy_rate_limit: Some("1MiB".to_string()),
+                on_all_handles_closed: StagingCloseAction::Cancel,
+                ..StagingConfig::default()
+            },
+        );
+        let cache = new_cache(&config);
+        let manager = Arc::new(MasterAvailabilityManager::new(
+            crate::config::AvailabilityConfig {
+                enabled: true,
+                readiness: crate::config::ReadinessConfig {
+                    timeout: "2s".into(),
+                    poll_interval: "10ms".into(),
+                    filesystem: crate::config::FilesystemReadinessConfig {
+                        enabled: false,
+                        verify_source: true,
+                        require_readable: true,
+                    },
+                    command: Some(crate::config::CommandSpec {
+                        program: "test".into(),
+                        args: vec!["-d".into(), ready_dir.path().to_string_lossy().into_owned()],
+                    }),
+                },
+                ..Default::default()
+            },
+        ));
+        manager.register_master(
+            "master",
+            crate::config::MasterAvailabilityConfig {
+                enabled: true,
+                activation: crate::config::ActivationPolicy::BeforeOperation,
+                ..Default::default()
+            },
+            vec![ready_dir.path().to_path_buf()],
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(manager.ensure_online_and_acquire_lease("master", false))
+            .unwrap();
+
+        let backing = HandleBacking::new(Arc::clone(&file), "master", None, None);
+        let lease_manager = Arc::clone(&manager);
+        let runtime_handle = runtime.handle().clone();
+        let acquire_lease = || {
+            Ok(Some(MasterLeaseGuard::new(
+                Arc::clone(&lease_manager),
+                runtime_handle.clone(),
+                "master".into(),
+            )))
+        };
+
+        let size = content.len() as u64;
+        assert!(matches!(
+            cache.start_or_attach(
+                request("master", "cancel.mkv", &file, size, modified, &backing),
+                &acquire_lease,
+            ),
+            StartOutcome::Started
+        ));
+
+        let master_cache_dir = cache_dir.path().join("master");
+        wait_until(|| {
+            std::fs::read_dir(&master_cache_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry.file_name().to_string_lossy().ends_with(".jpcopy")
+                        && entry
+                            .metadata()
+                            .is_ok_and(|metadata| metadata.len() >= COPY_CHUNK_BYTES as u64)
+                })
+        });
+
+        assert_eq!(cache.snapshot().copies_in_progress, 1);
+        assert_eq!(
+            runtime.block_on(manager.active_leases("master")).unwrap(),
+            1,
+            "the active copy must hold its master lease"
+        );
+
+        // Releasing the only attached handle must cancel the active copy.
+        backing.release_now();
+        drop(backing);
+
+        wait_until(|| cache.snapshot().copies_cancelled == 1);
+        wait_until(|| runtime.block_on(manager.active_leases("master")).unwrap() == 0);
+
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.copies_started, 1);
+        assert_eq!(snapshot.copies_cancelled, 1);
+        assert_eq!(snapshot.copies_completed, 0);
+        assert_eq!(snapshot.copies_failed, 0);
+        assert_eq!(snapshot.copies_in_progress, 0);
+        assert_eq!(snapshot.handles_swapped, 0);
+        assert_eq!(snapshot.bytes_copied, 0);
+        assert_eq!(snapshot.staged_files, 0);
+        assert_eq!(snapshot.staged_bytes, 0);
+        assert_eq!(snapshot.last_error, None);
+
+        assert!(
+            !master_cache_dir.join("cancel.mkv").exists(),
+            "cancelled copy must not publish its destination"
+        );
+        assert!(
+            !std::fs::read_dir(&master_cache_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".jpcopy")),
+            "cancelled copy must remove its temporary file"
+        );
+
+        let inner = lock(&cache.inner, "test StagingCache.inner");
+        assert_eq!(inner.reserved_bytes, 0);
+        assert!(inner.jobs.is_empty());
+    }
+
+    #[test]
     fn closing_all_handles_cancels_when_configured() {
         let master_dir = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
@@ -2160,6 +2321,137 @@ mod tests {
     }
 
     #[test]
+    fn releasing_initiating_handle_does_not_cancel_copy_with_attached_reader() {
+        let master_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let ready_dir = tempfile::tempdir().unwrap();
+        let content = vec![4u8; 4 * COPY_CHUNK_BYTES];
+        let (file, modified) = master_file(master_dir.path(), "held.mkv", &content);
+
+        let config = staging_config(
+            "stage",
+            cache_dir.path(),
+            None,
+            StagingConfig {
+                copy_rate_limit: Some("1MiB".to_string()),
+                on_all_handles_closed: StagingCloseAction::Cancel,
+                ..StagingConfig::default()
+            },
+        );
+        let cache = new_cache(&config);
+        let manager = Arc::new(MasterAvailabilityManager::new(
+            crate::config::AvailabilityConfig {
+                enabled: true,
+                readiness: crate::config::ReadinessConfig {
+                    timeout: "2s".into(),
+                    poll_interval: "10ms".into(),
+                    filesystem: crate::config::FilesystemReadinessConfig {
+                        enabled: false,
+                        verify_source: true,
+                        require_readable: true,
+                    },
+                    command: Some(crate::config::CommandSpec {
+                        program: "test".into(),
+                        args: vec!["-d".into(), ready_dir.path().to_string_lossy().into_owned()],
+                    }),
+                },
+                ..Default::default()
+            },
+        ));
+        manager.register_master(
+            "master",
+            crate::config::MasterAvailabilityConfig {
+                enabled: true,
+                activation: crate::config::ActivationPolicy::BeforeOperation,
+                ..Default::default()
+            },
+            vec![ready_dir.path().to_path_buf()],
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(manager.ensure_online_and_acquire_lease("master", false))
+            .unwrap();
+
+        let first = HandleBacking::new(Arc::clone(&file), "master", None, None);
+        let second = HandleBacking::new(Arc::clone(&file), "master", None, None);
+        let lease_manager = Arc::clone(&manager);
+        let runtime_handle = runtime.handle().clone();
+        let acquire_lease = || {
+            Ok(Some(MasterLeaseGuard::new(
+                Arc::clone(&lease_manager),
+                runtime_handle.clone(),
+                "master".into(),
+            )))
+        };
+
+        let size = content.len() as u64;
+        assert!(matches!(
+            cache.start_or_attach(
+                request("master", "held.mkv", &file, size, modified, &first),
+                &acquire_lease,
+            ),
+            StartOutcome::Started
+        ));
+        assert!(matches!(
+            cache.start_or_attach(
+                request("master", "held.mkv", &file, size, modified, &second),
+                &no_lease,
+            ),
+            StartOutcome::Attached
+        ));
+
+        assert_eq!(cache.snapshot().copies_in_progress, 1);
+        assert_eq!(
+            runtime.block_on(manager.active_leases("master")).unwrap(),
+            1,
+            "the staging worker must hold its master lease"
+        );
+
+        // Releasing the initiating handle leaves the second handle attached.
+        first.release_now();
+        drop(first);
+
+        assert_eq!(
+            cache.snapshot().copies_in_progress,
+            1,
+            "the remaining attached handle must keep the copy running"
+        );
+        assert_eq!(
+            cache.snapshot().copies_cancelled,
+            0,
+            "releasing one of two handles must not cancel the copy"
+        );
+        assert_eq!(
+            runtime.block_on(manager.active_leases("master")).unwrap(),
+            1,
+            "the worker lease must survive release of the initiating handle"
+        );
+
+        wait_until(|| second.source() == "cache");
+        wait_until(|| runtime.block_on(manager.active_leases("master")).unwrap() == 0);
+
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.copies_started, 1);
+        assert_eq!(snapshot.copies_completed, 1);
+        assert_eq!(snapshot.copies_cancelled, 0);
+        assert_eq!(snapshot.copies_failed, 0);
+        assert_eq!(snapshot.copies_in_progress, 0);
+        assert_eq!(snapshot.handles_swapped, 1);
+        assert_eq!(snapshot.bytes_copied, size);
+        assert_eq!(
+            std::fs::read(cache_dir.path().join("master").join("held.mkv")).unwrap(),
+            content
+        );
+
+        second.release_now();
+    }
+
+    #[test]
     fn closing_all_handles_finishes_by_default() {
         let master_dir = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
@@ -2185,6 +2477,117 @@ mod tests {
 
         wait_until(|| cache.snapshot().copies_completed == 1);
         assert!(cache_dir.path().join("m").join("c.mkv").is_file());
+    }
+
+    #[test]
+    fn partial_staging_copy_failure_cleans_up_all_state() {
+        let master_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+
+        let content = vec![7u8; 3 * COPY_CHUNK_BYTES];
+        let (file, modified) = master_file(master_dir.path(), "partial.mkv", &content);
+        let source_path = master_dir.path().join("partial.mkv");
+
+        let config = staging_config(
+            "stage",
+            cache_dir.path(),
+            None,
+            StagingConfig {
+                copy_rate_limit: Some("1MiB".to_string()),
+                ..StagingConfig::default()
+            },
+        );
+        let cache = new_cache(&config);
+        let backing = HandleBacking::new(Arc::clone(&file), "master", None, None);
+
+        assert!(matches!(
+            cache.start_or_attach(
+                request(
+                    "m",
+                    "partial.mkv",
+                    &file,
+                    content.len() as u64,
+                    modified,
+                    &backing,
+                ),
+                &no_lease,
+            ),
+            StartOutcome::Started
+        ));
+
+        let temporary_directory = cache_dir.path().join("m");
+
+        // Wait until the first complete chunk has reached the temporary file.
+        // The staging directory is created lazily when the copy starts.
+        wait_until(|| {
+            std::fs::read_dir(&temporary_directory)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(".partial.mkv.")
+                        && name.ends_with(".jpcopy")
+                        && entry
+                            .metadata()
+                            .is_ok_and(|metadata| metadata.len() >= COPY_CHUNK_BYTES as u64)
+                })
+        });
+
+        // The copier is throttled after writing that chunk. Shorten the
+        // already-open source so its next read returns EOF unexpectedly.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source_path)
+            .unwrap()
+            .set_len(COPY_CHUNK_BYTES as u64)
+            .unwrap();
+
+        wait_until(|| cache.snapshot().copies_failed == 1);
+
+        let destination = cache_dir.path().join("m").join("partial.mkv");
+        assert!(!destination.exists(), "failed copy must not be published");
+
+        let remaining_temporary_files: Vec<_> = std::fs::read_dir(&temporary_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(".partial.mkv.") && name.ends_with(".jpcopy")
+            })
+            .collect();
+
+        assert!(
+            remaining_temporary_files.is_empty(),
+            "failed copy must remove its partial temporary file"
+        );
+
+        assert_eq!(backing.source(), "master");
+        assert!(!backing.has_ticket());
+
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.copies_started, 1);
+        assert_eq!(snapshot.copies_failed, 1);
+        assert_eq!(snapshot.copies_completed, 0);
+        assert_eq!(snapshot.copies_cancelled, 0);
+        assert_eq!(snapshot.copies_in_progress, 0);
+        assert_eq!(snapshot.bytes_copied, 0);
+        assert_eq!(snapshot.staged_files, 0);
+        assert_eq!(snapshot.staged_bytes, 0);
+        assert!(
+            snapshot.last_error.as_deref().is_some_and(|error| {
+                error.contains("master file ended before the expected size")
+            }),
+            "expected unexpected-EOF failure, got {:?}",
+            snapshot.last_error
+        );
+
+        let inner = lock(&cache.inner, "test StagingCache.inner");
+        assert_eq!(inner.reserved_bytes, 0);
+        assert!(inner.jobs.is_empty());
     }
 
     #[test]
@@ -2466,5 +2869,32 @@ mod tests {
                 .is_empty(),
             "reflection staging must not create a policy-cache link"
         );
+    }
+}
+
+#[cfg(test)]
+mod staging_attempt_throttle_tests {
+    use super::*;
+
+    #[test]
+    fn staging_attempt_throttle_applies_after_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staging-throttle-test");
+        std::fs::write(&path, b"test").unwrap();
+        let file = Arc::new(File::open(path).unwrap());
+        let backing = HandleBacking::new(file, "master", None, None);
+        let start = Instant::now();
+
+        assert!(backing.try_begin_staging_attempt_at(start));
+        backing.mark_authorized();
+        assert!(backing.is_authorized());
+
+        assert!(
+            !backing.try_begin_staging_attempt_at(start + Duration::from_millis(999)),
+            "authorization must not bypass staging-attempt throttling"
+        );
+        assert!(backing.try_begin_staging_attempt_at(start + Duration::from_secs(1)));
+        assert!(!backing.try_begin_staging_attempt_at(start + Duration::from_millis(1999)));
+        assert!(backing.try_begin_staging_attempt_at(start + Duration::from_secs(2)));
     }
 }
