@@ -20,6 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - version: "10.7.7"
+            compose_file: tests/jellyfin/compose-10-7.yaml
+            startup_script: tests/jellyfin/checkpoint-a-10-7.sh
           - version: "10.11.11"
             compose_file: tests/jellyfin/compose-11.yaml
             startup_script: tests/jellyfin/checkpoint-a-11.sh
@@ -35,7 +38,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Install Rust build dependencies
         run: |
@@ -64,6 +67,9 @@ jobs:
 
       - name: Check library creation and inventory (Checkpoint C)
         run: python3 tests/jellyfin/checkpoint-c.py
+
+      - name: Check media delivery, library mutations, and pagination (Checkpoint F)
+        run: python3 tests/jellyfin/checkpoint-f.py
 
       - name: Check authentication, outage, and restart (Checkpoint D)
         run: python3 tests/jellyfin/checkpoint-d.py
