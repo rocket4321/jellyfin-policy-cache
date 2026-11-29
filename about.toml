@@ -6,9 +6,6 @@ accepted = [
     "BSD-3-Clause",
     "BSD-2-Clause",
     "ISC",
-    "Zlib",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
-    "Unlicense",
-    "BSL-1.0",
 ]

@@ -140,8 +140,7 @@ When you add or change an option, behavior, command, or metric:
    a paragraph explaining the *why* when it is not obvious.
 4. Fill in the pull request template: what changed, why, how you tested it,
    and any user-visible or configuration impact.
-5. Be ready to iterate. Maintainers aim to respond within [PLACEHOLDER: e.g.
-   one week]; ping the thread if it has been longer.
+5. Be ready to iterate. The repository owner, [rocket4321](https://github.com/rocket4321), reviews contributions as time permits. There is no guaranteed response time. If you have not received a response, follow up through the [GitHub issue tracker](https://github.com/rocket4321/jellyfin-policy-cache/issues).
 
 ### Using AI tools
 
@@ -154,11 +153,9 @@ external tools.
 ## Licensing of contributions
 
 By contributing, you agree that your contribution is licensed under the
-project's license (see [LICENSE](LICENSE)). [PLACEHOLDER: if you require a
-Developer Certificate of Origin, state it here and ask contributors to sign
-off commits with `git commit -s`.]
+project's license (see [LICENSE](LICENSE)). No Developer Certificate of Origin is currently required.
 
 ## Questions
 
-Use [PLACEHOLDER: GitHub Discussions link] for questions and ideas, and issues
-for confirmed bugs and concrete feature requests.
+Use the [GitHub issue tracker](https://github.com/rocket4321/jellyfin-policy-cache/issues) for questions, ideas, confirmed bugs, and concrete feature requests. Check existing issues before opening a new one.
+
