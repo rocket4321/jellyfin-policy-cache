@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
 
 SERVERS = [
+    ("10.7.7", "http://127.0.0.1:18094"),
     ("10.11.11", "http://127.0.0.1:18095"),
     ("12.0.0", "http://127.0.0.1:18096"),
 ]
@@ -161,8 +162,13 @@ def provision(version, base):
     )
     require(status, (200,), "Verify modern API-key authentication", result)
 
-    legacy_status, _ = request(
+    legacy_status, legacy_result = request(
         base, "/System/Info", token=credentials["api_key"], legacy=True
+    )
+    legacy_expected = 401 if version == "12.0.0" else 200
+    require(
+        legacy_status, (legacy_expected,),
+        "Legacy X-Emby-Token behavior", legacy_result
     )
 
     credentials["version"] = version
@@ -174,7 +180,7 @@ def provision(version, base):
     print(f"Administrator:           {credentials['username']}")
     print(f"User ID:                 {credentials['user_id']}")
     print("Modern API-key auth:     PASS")
-    print(f"Legacy X-Emby-Token:     HTTP {legacy_status}")
+    print(f"Legacy X-Emby-Token:     HTTP {legacy_status} (expected)")
     print(f"Credentials:             {path}")
     print("API key:                 stored (not displayed)")
 
@@ -189,7 +195,7 @@ def main():
         provision(version, base)
     print(
         f"\nCheckpoint B passed on Jellyfin {selected}."
-        if selected else "\nCheckpoint B passed on both Jellyfin versions."
+        if selected else "\nCheckpoint B passed on all configured Jellyfin versions."
     )
 
 

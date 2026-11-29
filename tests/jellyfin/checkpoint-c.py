@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
 
 SERVERS = [
+    ("10.7.7", "credentials-10.7.7.json"),
     ("10.11.11", "credentials-10.11.11.json"),
     ("12.0.0", "credentials-12.0.0.json"),
 ]
@@ -36,13 +37,15 @@ FIELDS = [
 ]
 
 
-def request(base, path, token, method="GET"):
+def request(base, path, token, method="GET", body=None):
     headers = {
         "Accept": "application/json",
         "Authorization": f'MediaBrowser Token="{token}"',
     }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
-        base + path, headers=headers, method=method
+        base + path, data=(json.dumps(body).encode() if body is not None else None), headers=headers, method=method
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as response:
@@ -102,7 +105,7 @@ def provision_libraries(base, token):
             "refreshLibrary": "false",
         })
         status, result = request(
-            base, "/Library/VirtualFolders?" + params, token, "POST"
+            base, "/Library/VirtualFolders?" + params, token, "POST", body={}
         )
         require(status, (200, 204), f"Create library {name}", result)
         print(f"  Created library: {name}")
@@ -196,7 +199,7 @@ def main():
         run(version, filename)
     print(
         f"\nCheckpoint C passed on Jellyfin {selected}."
-        if selected else "\nCheckpoint C passed on both Jellyfin versions."
+        if selected else "\nCheckpoint C passed on all configured Jellyfin versions."
     )
 
 

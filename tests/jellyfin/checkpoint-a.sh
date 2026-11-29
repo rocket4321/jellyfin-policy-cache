@@ -26,8 +26,15 @@ for attempt in $(seq 1 120); do
     if response="$(curl -fsS --max-time 3 "$INFO_URL" 2>/dev/null)"; then
         if version="$(printf '%s' "$response" | python3 -c '
 import json, sys
-data = json.load(sys.stdin)
-print(data["Version"])
+try:
+    data = json.load(sys.stdin)
+    version = data.get("Version", "") if isinstance(data, dict) else ""
+    if version:
+        print(version)
+    else:
+        sys.exit(1)
+except (ValueError, TypeError):
+    sys.exit(1)
 ')"; then
             ready=true
             break
@@ -43,6 +50,11 @@ if [ "$ready" != true ]; then
     docker compose ps
     echo
     docker compose logs --tail=100 jellyfin
+    exit 1
+fi
+
+if [[ "$version" != 12.0.0* ]]; then
+    echo "ERROR: Expected Jellyfin 12.0.0, got: $version" >&2
     exit 1
 fi
 

@@ -180,6 +180,7 @@ def test_server(version, base):
 def main():
     selected = os.environ.get("JPC_JELLYFIN_VERSION")
     servers = [
+        ("10.7.7", "http://127.0.0.1:18094"),
         ("10.11.11", "http://127.0.0.1:18095"),
         ("12.0.0", "http://127.0.0.1:18096"),
     ]

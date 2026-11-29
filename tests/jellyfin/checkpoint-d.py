@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
 
 SERVERS = [
+    ("10.7.7", "credentials-10.7.7.json", "jpc-jellyfin-10-7-test"),
     ("10.11.11", "credentials-10.11.11.json", "jpc-jellyfin-11-test"),
     ("12.0.0", "credentials-12.0.0.json", "jpc-jellyfin-test"),
 ]
@@ -156,7 +157,7 @@ def main():
         check_server(version, filename, container)
     print(
         f"\nCheckpoint D passed on Jellyfin {selected}."
-        if selected else "\nCheckpoint D passed on both Jellyfin versions."
+        if selected else "\nCheckpoint D passed on all configured Jellyfin versions."
     )
 
 
