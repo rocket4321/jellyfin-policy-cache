@@ -2597,7 +2597,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
         let selected_version = std::env::var("JPC_JELLYFIN_VERSION").ok();
-        let versions = ["10.11.11", "12.0.0"];
+        let versions = ["10.7.7", "10.11.11", "12.0.0"];
 
         if selected_version
             .as_deref()
@@ -3064,7 +3064,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
         let selected = std::env::var("JPC_JELLYFIN_VERSION").ok();
-        let versions = ["10.11.11", "12.0.0"];
+        let versions = ["10.7.7", "10.11.11", "12.0.0"];
         if selected
             .as_deref()
             .is_some_and(|version| !versions.contains(&version))

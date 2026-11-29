@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires the two local Jellyfin integration-test servers"]
+    #[ignore = "requires the local Jellyfin integration-test servers"]
     async fn live_jellyfin_compatibility() -> Result<(), Box<dyn Error + Send + Sync>> {
         let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
             .map(PathBuf::from)
@@ -400,7 +400,9 @@ mod tests {
         .collect();
 
         let selected_version = match std::env::var("JPC_JELLYFIN_VERSION") {
-            Ok(version) if ["10.11.11", "12.0.0"].contains(&version.as_str()) => Some(version),
+            Ok(version) if ["10.7.7", "10.11.11", "12.0.0"].contains(&version.as_str()) => {
+                Some(version)
+            }
             Ok(version) => {
                 return Err(format!("Unsupported JPC_JELLYFIN_VERSION: {version}").into());
             }
@@ -408,11 +410,14 @@ mod tests {
             Err(error) => return Err(error.into()),
         };
 
-        for version in ["10.11.11", "12.0.0"].into_iter().filter(|version| {
-            selected_version
-                .as_deref()
-                .is_none_or(|selected| selected == *version)
-        }) {
+        for version in ["10.7.7", "10.11.11", "12.0.0"]
+            .into_iter()
+            .filter(|version| {
+                selected_version
+                    .as_deref()
+                    .is_none_or(|selected| selected == *version)
+            })
+        {
             let credential_path = data_dir.join(format!("credentials-{version}.json"));
             let credentials: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&credential_path)?)?;

@@ -103,6 +103,7 @@ The socket path above is the documented default; use your configured path if
 - [24. Command Semantics at a Glance](#24-command-semantics-at-a-glance)
 - [25. Recommended Operational Sequence](#25-recommended-operational-sequence)
 - [26. Current Socket Interface](#26-current-socket-interface)
+- [27. Jellyfin Compatibility](#27-jellyfin-compatibility)
 
 ---
 
@@ -3492,6 +3493,31 @@ When a staged file becomes selected for a policy cache, it can be promoted into 
 - `reload full` applies configuration changes.
 - `reload full force` retains its existing reload-force behavior. It does not bypass the cache reconciliation deletion limit.
 - Staging cache definitions are applied on `reload full`: limits and copy settings update in place; a changed `path` creates a new staging cache object (copies in flight on the old one finish or cancel on their own). A reload fails before changing any view if a staging directory cannot be created.
+
+## 27. Jellyfin Compatibility
+
+JPC uses the Jellyfin MediaBrowser authorization scheme with API-key
+authentication. The oldest Jellyfin version verified by the compatibility
+tests is 10.7.7.
+
+JPC v0.1.43 passed the complete local compatibility test sequence against
+Jellyfin 10.7.7, 10.11.11, and 12.0.0. Checkpoints A–F covered startup,
+authentication, library inventory, outage and restart handling,
+playback-session transitions, media streaming, pagination, and library
+mutation.
+
+The Rust playback-gate and mounted-FUSE integration tests passed against
+all three versions. The Rust API compatibility integration test passed
+against 10.11.11 and 12.0.0; it does not support 10.7.7.
+
+The compatibility matrix, authentication behavior, test results, and
+test procedure are documented in
+[Jellyfin Compatibility](docs/JELLYFIN_COMPATIBILITY.md).
+
+Versions older than 10.7.7 and releases between the tested versions
+have not been individually verified. The GitHub Actions compatibility
+workflow is manually dispatched and has not yet been verified by a
+hosted workflow run.
 
 ## License
 
