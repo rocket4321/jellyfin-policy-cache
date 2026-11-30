@@ -27,6 +27,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
       - uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-about
@@ -50,7 +52,7 @@ jobs:
           tar -C dist -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@v2
         with:
           files: |
             jellyfin-policy-cache-*.tar.gz

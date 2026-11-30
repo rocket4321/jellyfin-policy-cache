@@ -2,6 +2,8 @@ name: Jellyfin Compatibility
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 8 * * 1"
 
 permissions:
   contents: read
@@ -11,34 +13,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Prepare Jellyfin test matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Generate target matrix
+        id: matrix
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            targets=weekly
+          else
+            targets=manual
+          fi
+
+          matrix="$(python3 tests/jellyfin/config.py --matrix "$targets")"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Selected target matrix: $matrix"
+
   compatibility:
-    name: Jellyfin ${{ matrix.version }}
+    name: Jellyfin ${{ matrix.target.id }}
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - version: "10.7.7"
-            compose_file: tests/jellyfin/compose-10-7.yaml
-            startup_script: tests/jellyfin/checkpoint-a-10-7.sh
-          - version: "10.11.11"
-            compose_file: tests/jellyfin/compose-11.yaml
-            startup_script: tests/jellyfin/checkpoint-a-11.sh
-          - version: "12.0.0"
-            compose_file: tests/jellyfin/compose.yaml
-            startup_script: tests/jellyfin/checkpoint-a.sh
+        target: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     env:
-      JPC_JELLYFIN_VERSION: ${{ matrix.version }}
+      JPC_JELLYFIN_VERSION: ${{ matrix.target.id }}
+      JPC_JELLYFIN_IMAGE: ${{ matrix.target.image }}
+      JPC_JELLYFIN_CONTAINER: ${{ matrix.target.container_name }}
+      JPC_JELLYFIN_PORT: ${{ matrix.target.port }}
       JPC_JELLYFIN_TEST_DATA: tests/jellyfin/.data
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust build dependencies
         run: |
@@ -60,7 +80,7 @@ jobs:
           bash tests/jellyfin/generate-fixtures.sh
 
       - name: Start Jellyfin and check readiness (Checkpoint A)
-        run: bash "${{ matrix.startup_script }}"
+        run: bash tests/jellyfin/checkpoint-a-manifest.sh
 
       - name: Provision administrator and API key (Checkpoint B)
         run: python3 tests/jellyfin/provision.py
@@ -84,19 +104,16 @@ jobs:
         run: cargo test --locked live_jellyfin_mounted_fuse_read_tracks_real_session_transitions -- --ignored --nocapture
 
       - name: Run JPC Rust API compatibility test
-        run: |
-          cargo test --locked \
-            live_jellyfin_compatibility \
-            -- --ignored --nocapture
+        run: cargo test --locked live_jellyfin_compatibility -- --ignored --nocapture
 
       - name: Show Jellyfin logs on failure
         if: failure()
         run: |
-          docker compose -f "${{ matrix.compose_file }}" \
-            logs --no-color --tail=200
+          docker compose -p "${{ matrix.target.compose_project }}" \
+            -f tests/jellyfin/compose.yaml logs --no-color --tail=200
 
       - name: Stop test Jellyfin and remove test volumes
         if: always()
         run: |
-          docker compose -f "${{ matrix.compose_file }}" \
-            down --volumes --remove-orphans
+          docker compose -p "${{ matrix.target.compose_project }}" \
+            -f tests/jellyfin/compose.yaml down --volumes --remove-orphans
