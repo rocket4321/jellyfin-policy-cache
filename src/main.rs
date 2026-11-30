@@ -5,6 +5,8 @@ mod config;
 mod filesystem;
 mod io_stats;
 mod jellyfin;
+#[cfg(test)]
+mod jellyfin_test_support;
 mod library_snapshot;
 mod master_availability;
 mod metrics;

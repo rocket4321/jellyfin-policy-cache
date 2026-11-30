@@ -3,17 +3,35 @@
 This document records the Jellyfin server versions tested by JPC v0.1.43
 and the authentication behavior required by its API client.
 
-## Compatibility matrix
+## Compatibility targets
 
-| Jellyfin version | Container image | Modern Authorization header | Legacy X-Emby-Token | Local test status |
-|---|---|---|---|---|
-| 10.7.7 | `jellyfin/jellyfin:10.7.7` | HTTP 200 | HTTP 200 | Passed |
-| 10.11.11 | `ghcr.io/jellyfin/jellyfin:10.11.11` | HTTP 200 | HTTP 200 (default configuration) | Passed |
-| 12.0.0 | `ghcr.io/jellyfin/jellyfin:12.0` | HTTP 200 | HTTP 401 | Passed |
+The compatibility targets are defined centrally in
+`tests/jellyfin/versions.json`. This manifest is the single source of truth
+for the Jellyfin container images, expected server versions, test ports,
+container names, and authentication expectations.
 
-Jellyfin 10.7.7 is the oldest version verified by this test matrix. Versions older
-than 10.7.7 have not been tested. Releases between the listed versions have
-not all been individually tested.
+The current targets are:
+
+| Target | Container image | Expected server version | Legacy X-Emby-Token |
+|---|---|---|---|
+| 10.7.7 | `jellyfin/jellyfin:10.7.7` | 10.7.7 | HTTP 200 |
+| 10.11.11 | `ghcr.io/jellyfin/jellyfin:10.11.11` | 10.11.11 | HTTP 200 (default configuration) |
+| 12.0.0 | `ghcr.io/jellyfin/jellyfin@sha256:74f4d87d9cf262c52d62be6be265c0355c6a7e21d0477ab6c654a49a4f8b1fd4` | 12.0.0 | HTTP 401 |
+| latest | `ghcr.io/jellyfin/jellyfin:latest` | Rolling | HTTP 200 or 401 |
+
+The `manual` and `weekly` manifest properties determine which targets
+are selected by the compatibility workflow:
+
+- Manual runs test the three pinned versions.
+- Scheduled weekly runs test the rolling `latest` image.
+
+The `latest` image is not a pinned version. Its actual server version is
+reported and checked for successful startup, but is not compared against
+a fixed expected version.
+
+Jellyfin 10.7.7 is the oldest version verified by this test matrix. Versions
+older than 10.7.7 have not been tested. Releases between the pinned versions
+have not all been individually tested.
 
 ## Authentication behavior
 
@@ -24,19 +42,32 @@ Authorization: MediaBrowser Token="API_KEY"
 ```
 
 The integration provisioning test also probes the legacy `X-Emby-Token`
-header. The observed results were HTTP 200 for 10.7.7 and 10.11.11, and
-HTTP 401 for 12.0.0.
+header. The observed results were:
+
+- HTTP 200 for 10.7.7 and 10.11.11.
+- HTTP 401 for 12.0.0 and the tested `latest` image (12.4.0).
 
 Jellyfin 10.11 deployments may have legacy authorization disabled by
 configuration. The HTTP 200 result for 10.11.11 reflects the tested
 default configuration; deployments with that setting changed may reject
-the legacy header. JPC itself uses the modern authorization header.
+the legacy header.
+
+The `latest` target allows either HTTP 200 or HTTP 401 for the legacy
+header because it tracks a rolling image. JPC itself uses the modern
+authorization header.
 
 ## Integration test environment
 
 The compatibility workflow is
-`.github/workflows/jellyfin-compatibility.yml`. It is manually dispatched
-and runs separate jobs for the configured Jellyfin versions.
+`.github/workflows/jellyfin-compatibility.yml`.
+
+It supports two execution modes:
+
+- **Manual dispatch:** tests the pinned versions defined by the manifest.
+- **Scheduled execution:** runs weekly on Monday at 08:00 UTC against
+  the rolling `latest` image.
+
+The workflow creates a separate job for each selected target.
 
 The complete local sequence is run with:
 
@@ -44,10 +75,17 @@ The complete local sequence is run with:
 bash tests/jellyfin/run-all.sh
 ```
 
-The runner generates test media fixtures, starts each Jellyfin version,
-runs its compatibility checkpoints and applicable Rust live tests, and
-cleans up the containers and named volumes. The generated `.data/`
-directory is retained locally and is gitignored.
+To test one specific target locally:
+
+```bash
+JPC_JELLYFIN_VERSION=latest bash tests/jellyfin/run-all.sh
+```
+
+The runner reads target configuration from the manifest, generates test
+media fixtures, starts the selected Jellyfin version, runs its compatibility
+checkpoints and Rust live tests, and cleans up the containers and named
+volumes. The generated `.data/` directory is retained locally and is
+gitignored.
 
 The checkpoints are:
 
@@ -58,7 +96,7 @@ The checkpoints are:
 5. **E — Playback sessions:** exercise real playback-session start, progress, and stop reports.
 6. **F — Media and inventory behavior:** verify HTTP byte-range streaming against fixture bytes, paginated inventory without duplicate IDs, and library indexing after adding and removing a media file.
 
-All six checkpoints passed locally against all three configured versions.
+## Rust live integration tests
 
 The Rust live integration tests are:
 
@@ -66,25 +104,31 @@ The Rust live integration tests are:
 - `live_jellyfin_mounted_fuse_read_tracks_real_session_transitions`
 - `live_jellyfin_compatibility`
 
-The playback-gate and mounted-FUSE tests passed against all three
-versions. The API compatibility test passed against 10.11.11 and
-12.0.0; it is not run against 10.7.7 because that test does not support
-that version.
+All three tests passed against each of the four tested targets:
+10.7.7, 10.11.11, 12.0.0, and `latest` (12.4.0).
 
-The ordinary local Rust test suite passed: 433 passed, 0 failed, and
-3 ignored. Those three ignored tests are the live integration tests,
-which are run separately by the compatibility runner where supported.
-
-These results establish local compatibility test coverage. They do not
-represent a completed GitHub Actions run; the workflow remains manually
-dispatchable and must be run separately to verify the hosted workflow.
+The tests are run separately by the compatibility runner because they
+are ignored during the ordinary Rust test suite.
 
 ## Current test status
 
-The minimum Jellyfin version established by the current test matrix is
-10.7.7. All three listed versions passed checkpoints A–F and the
-Rust live tests applicable to each version. The API compatibility test
-was run against 10.11.11 and 12.0.0 only.
+The complete local compatibility sequence passed against all four
+targets:
 
-This matrix records the exact versions tested and does not imply that
-every intervening release has been individually tested.
+| Target | Actual server version | Checkpoints A–F | Rust live tests |
+|---|---:|---|---|
+| 10.7.7 | 10.7.7 | Passed | All three passed |
+| 10.11.11 | 10.11.11 | Passed | All three passed |
+| 12.0.0 | 12.0.0 | Passed | All three passed |
+| latest | 12.4.0 | Passed | All three passed |
+
+These results establish local compatibility test coverage for the
+specific server versions tested. The rolling `latest` result applies
+to the image version observed during that run; it does not guarantee
+compatibility with future releases.
+
+The GitHub Actions workflow has been configured for manual and scheduled
+execution, but a successful local run does not establish that the hosted
+workflow itself has passed. A hosted workflow run is still required to
+verify that environment.
+

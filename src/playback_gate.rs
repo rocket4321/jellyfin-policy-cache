@@ -2597,24 +2597,10 @@ printf '%s' 'mounted deferred playback read' > '{}'
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
         let selected_version = std::env::var("JPC_JELLYFIN_VERSION").ok();
-        let versions = ["10.7.7", "10.11.11", "12.0.0"];
+        let versions =
+            crate::jellyfin_test_support::selected_versions(selected_version.as_deref())?;
 
-        if selected_version
-            .as_deref()
-            .is_some_and(|version| !versions.contains(&version))
-        {
-            return Err(format!(
-                "Unsupported JPC_JELLYFIN_VERSION: {}",
-                selected_version.unwrap()
-            )
-            .into());
-        }
-
-        for version in versions.into_iter().filter(|version| {
-            selected_version
-                .as_deref()
-                .is_none_or(|selected| selected == *version)
-        }) {
+        for version in versions {
             eprintln!("Testing mounted FUSE playback read against Jellyfin {version}");
 
             let credentials: serde_json::Value = serde_json::from_slice(&std::fs::read(
@@ -3063,20 +3049,11 @@ printf '%s' 'mounted deferred playback read' > '{}'
         let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
-        let selected = std::env::var("JPC_JELLYFIN_VERSION").ok();
-        let versions = ["10.7.7", "10.11.11", "12.0.0"];
-        if selected
-            .as_deref()
-            .is_some_and(|version| !versions.contains(&version))
-        {
-            return Err(format!("Unsupported JPC_JELLYFIN_VERSION: {}", selected.unwrap()).into());
-        }
+        let selected_version = std::env::var("JPC_JELLYFIN_VERSION").ok();
+        let versions =
+            crate::jellyfin_test_support::selected_versions(selected_version.as_deref())?;
 
-        for version in versions.into_iter().filter(|version| {
-            selected
-                .as_deref()
-                .is_none_or(|selected| selected == *version)
-        }) {
+        for version in versions {
             eprintln!("Testing live playback gate against Jellyfin {version}");
             let credentials: serde_json::Value = serde_json::from_slice(&std::fs::read(
                 data_dir.join(format!("credentials-{version}.json")),

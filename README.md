@@ -3500,33 +3500,25 @@ JPC uses the Jellyfin MediaBrowser authorization scheme with API-key
 authentication. The oldest Jellyfin version verified by the compatibility
 tests is 10.7.7.
 
-JPC v0.1.43 passed the complete local compatibility test sequence against
-Jellyfin 10.7.7, 10.11.11, and 12.0.0. Checkpoints A–F covered startup,
-authentication, library inventory, outage and restart handling,
-playback-session transitions, media streaming, pagination, and library
-mutation.
+The compatibility targets are maintained in one manifest:
+`tests/jellyfin/versions.json`. It defines the container images, expected
+versions, test ports, and authentication expectations used by the local
+runner and GitHub Actions workflow.
 
-The Rust playback-gate and mounted-FUSE integration tests passed against
-all three versions. The Rust API compatibility integration test passed
-against 10.11.11 and 12.0.0; it does not support 10.7.7.
+The pinned compatibility targets are Jellyfin 10.7.7, 10.11.11, and
+12.0.0. A separate rolling `latest` target is tested by the weekly
+GitHub Actions schedule.
 
-The compatibility matrix, authentication behavior, test results, and
-test procedure are documented in
-[Jellyfin Compatibility](docs/JELLYFIN_COMPATIBILITY.md).
+The GitHub Actions workflow,
+`.github/workflows/jellyfin-compatibility.yml`, supports manual dispatch
+of the pinned matrix and a weekly scheduled run of the rolling `latest`
+image. The hosted workflow has not yet been verified by a successful
+GitHub Actions run.
 
-Versions older than 10.7.7 and releases between the tested versions
-have not been individually verified. The GitHub Actions compatibility
-workflow is manually dispatched and has not yet been verified by a
-hosted workflow run.
+See [Jellyfin Compatibility](docs/JELLYFIN_COMPATIBILITY.md) for the
+complete matrix, authentication behavior, test procedure, and results.
 
-## License
-
-This project is licensed under the GNU Affero General Public License
-version 3.0 only (AGPL-3.0-only). See [LICENSE](LICENSE).
-
-The AGPL permits commercial use. It requires source-code availability
-under its terms in the circumstances described in the license,
-including when users interact remotely with a modified version.
-
-This project is independent of Jellyfin and is not affiliated with
-or endorsed by the Jellyfin project.
+Versions older than 10.7.7 and releases between the pinned versions
+have not been individually verified. The rolling `latest` result only
+establishes compatibility with the image version observed during that
+particular test run.
