@@ -33,10 +33,9 @@ pub fn selected_versions(
             .collect()),
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use super::selected_versions;
+    use super::{Manifest, selected_versions};
 
     #[test]
     fn selected_versions_rejects_unknown_version() {
@@ -51,9 +50,20 @@ mod tests {
 
     #[test]
     fn selected_versions_defaults_to_manual_targets() {
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../tests/jellyfin/versions.json"))
+                .expect("Jellyfin version manifest should be valid");
+
+        let expected: Vec<String> = manifest
+            .targets
+            .into_iter()
+            .filter(|target| target.manual)
+            .map(|target| target.id)
+            .collect();
+
         let versions = selected_versions(None).expect("manual targets should be selected");
 
-        assert_eq!(versions, vec!["10.7.7", "10.11.11", "12.0.0"]);
+        assert_eq!(versions, expected);
     }
 
     #[test]
