@@ -127,8 +127,18 @@ specific server versions tested. The rolling `latest` result applies
 to the image version observed during that run; it does not guarantee
 compatibility with future releases.
 
-The GitHub Actions workflow has been configured for manual and scheduled
-execution, but a successful local run does not establish that the hosted
-workflow itself has passed. A hosted workflow run is still required to
-verify that environment.
+The GitHub Actions compatibility workflow completed successfully on
+November 29, 2026, verifying all three pinned targets on GitHub-hosted
+runners:
+
+| Target | Hosted workflow result |
+|---|---|
+| 10.7.7 | Passed |
+| 10.11.11 | Passed |
+| 12.0.0 | Passed |
+
+This confirms that the hosted workflow successfully executed the
+compatibility checks for each pinned target. The local results above
+also cover the rolling `latest` image. Hosted verification of the
+rolling `latest` target is not recorded here.
 
