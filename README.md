@@ -3517,8 +3517,8 @@ GitHub Actions schedule.
 The GitHub Actions workflow,
 `.github/workflows/jellyfin-compatibility.yml`, supports manual dispatch
 of the pinned matrix and a weekly scheduled run of the rolling `latest`
-image. The hosted workflow has not yet been verified by a successful
-GitHub Actions run.
+image. Both hosted execution modes have completed successfully, including
+all three pinned targets and the rolling `latest` target.
 
 See [Jellyfin Compatibility](docs/JELLYFIN_COMPATIBILITY.md) for the
 complete matrix, authentication behavior, test procedure, and results.
