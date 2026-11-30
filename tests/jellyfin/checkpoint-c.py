@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import json
-import os
 import sys
 import time
 import urllib.error
@@ -8,14 +7,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from config import selected_targets
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
-
-SERVERS = [
-    ("10.7.7", "credentials-10.7.7.json"),
-    ("10.11.11", "credentials-10.11.11.json"),
-    ("12.0.0", "credentials-12.0.0.json"),
-]
 
 LIBRARIES = [
     ("JPC Test Movies", "movies", "/media/movies"),
@@ -191,16 +186,13 @@ def run(version, filename):
 
 
 def main():
-    selected = os.environ.get('JPC_JELLYFIN_VERSION')
-    servers = [s for s in SERVERS if not selected or s[0] == selected]
-    if selected and not servers:
-        raise RuntimeError(f'Unsupported JPC_JELLYFIN_VERSION: {selected}')
-    for version, filename in servers:
-        run(version, filename)
-    print(
-        f"\nCheckpoint C passed on Jellyfin {selected}."
-        if selected else "\nCheckpoint C passed on all configured Jellyfin versions."
-    )
+    targets = selected_targets()
+    for target in targets:
+        version = target["id"]
+        run(version, f"credentials-{version}.json")
+
+    selected = ", ".join(target["id"] for target in targets)
+    print(f"\nCheckpoint C passed on Jellyfin targets: {selected}.")
 
 
 if __name__ == "__main__":

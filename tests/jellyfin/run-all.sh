@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+CONFIG="$SCRIPT_DIR/config.py"
+COMPOSE_FILE="$SCRIPT_DIR/compose.yaml"
 
 cd "$ROOT_DIR"
 
@@ -17,21 +19,41 @@ docker compose version >/dev/null
 
 export JPC_JELLYFIN_TEST_DATA="$SCRIPT_DIR/.data"
 
+if [[ -n "${JPC_JELLYFIN_VERSION:-}" ]]; then
+    python3 "$CONFIG" --get "$JPC_JELLYFIN_VERSION" id >/dev/null
+    TARGET_LIST="$JPC_JELLYFIN_VERSION"
+else
+    TARGET_LIST="$(python3 "$CONFIG" --list manual)"
+fi
+
+if [[ -z "$TARGET_LIST" ]]; then
+    echo "ERROR: No Jellyfin test targets selected." >&2
+    exit 1
+fi
+
 echo "===== Generate Jellyfin media fixtures ====="
 bash "$SCRIPT_DIR/generate-fixtures.sh"
 
 run_version() (
     local version="$1"
-    local compose_file="$2"
-    local startup_script="$3"
+    local project
+    local status
+
+    export JPC_JELLYFIN_VERSION="$version"
+    export JPC_JELLYFIN_IMAGE="$(python3 "$CONFIG" --get "$version" image)"
+    export JPC_JELLYFIN_CONTAINER="$(python3 "$CONFIG" --get "$version" container_name)"
+    export JPC_JELLYFIN_PORT="$(python3 "$CONFIG" --get "$version" port)"
+    project="$(python3 "$CONFIG" --get "$version" compose_project)"
 
     cleanup() {
-        local status=$?
+        status=$?
         trap - EXIT
 
         echo
         echo "===== Cleaning up Jellyfin $version ====="
-        if ! docker compose -f "$compose_file" down --volumes --remove-orphans; then
+
+        if ! docker compose -p "$project" -f "$COMPOSE_FILE" \
+            down --volumes --remove-orphans; then
             echo "ERROR: Docker cleanup failed for Jellyfin $version." >&2
             if (( status == 0 )); then
                 status=1
@@ -43,14 +65,12 @@ run_version() (
 
     trap cleanup EXIT
 
-    export JPC_JELLYFIN_VERSION="$version"
-
     echo
     echo "=============================================="
     echo "===== Jellyfin $version compatibility run ====="
     echo "=============================================="
 
-    bash "$SCRIPT_DIR/$startup_script"
+    bash "$SCRIPT_DIR/checkpoint-a-manifest.sh"
     python3 "$SCRIPT_DIR/provision.py"
     python3 "$SCRIPT_DIR/checkpoint-c.py"
     python3 "$SCRIPT_DIR/checkpoint-f.py"
@@ -68,29 +88,18 @@ run_version() (
         live_jellyfin_mounted_fuse_read_tracks_real_session_transitions \
         -- --ignored --nocapture
 
-    if [[ "$version" == "10.7.7" ]]; then
-        echo "Skipping live_jellyfin_compatibility: this test supports 10.11.11 and 12.0.0."
-    else
-        cargo test --locked \
-            live_jellyfin_compatibility \
-            -- --ignored --nocapture
-    fi
+    cargo test --locked \
+        live_jellyfin_compatibility \
+        -- --ignored --nocapture
 
     echo
     echo "===== Jellyfin $version: all checkpoints and Rust tests passed ====="
 )
 
-run_version "10.7.7" \
-    "$SCRIPT_DIR/compose-10-7.yaml" \
-    "checkpoint-a-10-7.sh"
-
-run_version "10.11.11" \
-    "$SCRIPT_DIR/compose-11.yaml" \
-    "checkpoint-a-11.sh"
-
-run_version "12.0.0" \
-    "$SCRIPT_DIR/compose.yaml" \
-    "checkpoint-a.sh"
+while IFS= read -r version; do
+    [[ -z "$version" ]] && continue
+    run_version "$version"
+done <<< "$TARGET_LIST"
 
 echo
-echo "All Jellyfin compatibility tests passed on all three versions."
+echo "All selected Jellyfin compatibility tests passed."

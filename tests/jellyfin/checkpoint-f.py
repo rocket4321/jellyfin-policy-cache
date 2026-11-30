@@ -2,7 +2,6 @@
 """Exercise media streaming, library mutations, and inventory pagination."""
 
 import json
-import os
 import shutil
 import sys
 import time
@@ -11,15 +10,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from config import selected_targets
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
 MEDIA = DATA / "media"
-
-SERVERS = [
-    ("10.7.7", "credentials-10.7.7.json"),
-    ("10.11.11", "credentials-10.11.11.json"),
-    ("12.0.0", "credentials-12.0.0.json"),
-]
 
 FIELDS = [
     "Path", "MediaSources", "DateCreated", "DateLastContentAdded",
@@ -323,13 +318,9 @@ def run(version, filename):
 
 
 def main():
-    selected = os.environ.get("JPC_JELLYFIN_VERSION")
-    servers = [server for server in SERVERS if not selected or server[0] == selected]
-    if selected and not servers:
-        raise RuntimeError(f"Unsupported JPC_JELLYFIN_VERSION: {selected}")
-
-    for version, filename in servers:
-        run(version, filename)
+    for target in selected_targets():
+        version = target["id"]
+        run(version, f"credentials-{version}.json")
 
 
 if __name__ == "__main__":

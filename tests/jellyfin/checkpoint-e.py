@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 import urllib.error
@@ -12,6 +11,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+
+from config import selected_targets
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
@@ -178,17 +179,10 @@ def test_server(version, base):
 
 
 def main():
-    selected = os.environ.get("JPC_JELLYFIN_VERSION")
-    servers = [
-        ("10.7.7", "http://127.0.0.1:18094"),
-        ("10.11.11", "http://127.0.0.1:18095"),
-        ("12.0.0", "http://127.0.0.1:18096"),
-    ]
-    if selected:
-        servers = [server for server in servers if server[0] == selected]
-        if not servers:
-            raise JellyfinError(f"unsupported JPC_JELLYFIN_VERSION: {selected}")
-    for version, base in servers:
+    targets = selected_targets()
+    for target in targets:
+        version = target["id"]
+        base = f"http://127.0.0.1:{target['port']}"
         test_server(version, base)
     print("\nPlayback-session checkpoint passed.")
 

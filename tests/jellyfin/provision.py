@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 import json
-import os
 import secrets
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+from config import selected_targets
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
-
-SERVERS = [
-    ("10.7.7", "http://127.0.0.1:18094"),
-    ("10.11.11", "http://127.0.0.1:18095"),
-    ("12.0.0", "http://127.0.0.1:18096"),
-]
 
 APP = "JPC-Integration-Test"
 CLIENT = 'MediaBrowser Client="JPC Integration Tests", Device="Local Test", DeviceId="jpc-integration-tests", Version="0.1.0"'
@@ -58,13 +53,22 @@ def require(status, expected, operation, detail=None):
         )
 
 
-def provision(version, base):
-    print(f"\n===== Jellyfin {version} =====")
+def provision(target):
+    version = target["id"]
+    base = f"http://127.0.0.1:{target['port']}"
+    expected_version = target["expected_version"]
+    print(f"\n===== Jellyfin target {version} =====")
+
     info_status, info = request(base, "/System/Info/Public")
     require(info_status, (200,), "Read public server information")
 
-    if not info.get("Version", "").startswith(version):
-        raise RuntimeError(f"Expected {version}, received {info.get('Version')}")
+    server_version = info.get("Version")
+    if not server_version:
+        raise RuntimeError("Jellyfin did not report a server version")
+    if expected_version and not server_version.startswith(expected_version):
+        raise RuntimeError(
+            f"Expected {expected_version}, received {server_version}"
+        )
 
     path = DATA / f"credentials-{version}.json"
     credentials = json.loads(path.read_text()) if path.exists() else None
@@ -165,17 +169,19 @@ def provision(version, base):
     legacy_status, legacy_result = request(
         base, "/System/Info", token=credentials["api_key"], legacy=True
     )
-    legacy_expected = 401 if version == "12.0.0" else 200
+    legacy_expected = tuple(target["legacy_auth_statuses"])
     require(
-        legacy_status, (legacy_expected,),
+        legacy_status, legacy_expected,
         "Legacy X-Emby-Token behavior", legacy_result
     )
 
     credentials["version"] = version
+    credentials["server_version"] = server_version
     credentials["url"] = base
     save(path, credentials)
 
-    print(f"Version:                 {version}")
+    print(f"Target:                  {version}")
+    print(f"Server version:          {server_version}")
     print(f"Startup wizard complete: {info.get('StartupWizardCompleted') or 'now'}")
     print(f"Administrator:           {credentials['username']}")
     print(f"User ID:                 {credentials['user_id']}")
@@ -186,17 +192,13 @@ def provision(version, base):
 
 
 def main():
-    selected = os.environ.get('JPC_JELLYFIN_VERSION')
-    servers = [s for s in SERVERS if not selected or s[0] == selected]
-    if selected and not servers:
-        raise RuntimeError(f'Unsupported JPC_JELLYFIN_VERSION: {selected}')
+    targets = selected_targets()
     DATA.mkdir(parents=True, exist_ok=True)
-    for version, base in servers:
-        provision(version, base)
-    print(
-        f"\nCheckpoint B passed on Jellyfin {selected}."
-        if selected else "\nCheckpoint B passed on all configured Jellyfin versions."
-    )
+    for target in targets:
+        provision(target)
+
+    selected = ", ".join(target["id"] for target in targets)
+    print(f"\nCheckpoint B passed on Jellyfin targets: {selected}.")
 
 
 if __name__ == "__main__":

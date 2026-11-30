@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "targets": [
+    {
+      "id": "10.7.7",
+      "image": "jellyfin/jellyfin:10.7.7",
+      "expected_version": "10.7.7",
+      "port": 18094,
+      "compose_project": "jpc-jellyfin-10-7-test",
+      "container_name": "jpc-jellyfin-10-7-test",
+      "legacy_auth_statuses": [200],
+      "manual": true,
+      "weekly": false
+    },
+    {
+      "id": "10.11.11",
+      "image": "ghcr.io/jellyfin/jellyfin:10.11.11",
+      "expected_version": "10.11.11",
+      "port": 18095,
+      "compose_project": "jpc-jellyfin-11-test",
+      "container_name": "jpc-jellyfin-11-test",
+      "legacy_auth_statuses": [200],
+      "manual": true,
+      "weekly": false
+    },
+    {
+      "id": "12.0.0",
+      "image": "ghcr.io/jellyfin/jellyfin@sha256:74f4d87d9cf262c52d62be6be265c0355c6a7e21d0477ab6c654a49a4f8b1fd4",
+      "expected_version": "12.0.0",
+      "port": 18096,
+      "compose_project": "jpc-jellyfin-test",
+      "container_name": "jpc-jellyfin-test",
+      "legacy_auth_statuses": [401],
+      "manual": true,
+      "weekly": false
+    },
+    {
+      "id": "latest",
+      "image": "ghcr.io/jellyfin/jellyfin:latest",
+      "expected_version": null,
+      "port": 18097,
+      "compose_project": "jpc-jellyfin-latest-test",
+      "container_name": "jpc-jellyfin-latest-test",
+      "legacy_auth_statuses": [200, 401],
+      "manual": false,
+      "weekly": true
+    }
+  ]
+}

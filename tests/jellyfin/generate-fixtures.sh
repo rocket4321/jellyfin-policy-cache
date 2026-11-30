@@ -3,7 +3,23 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MEDIA_DIR="$SCRIPT_DIR/.data/media"
-IMAGE="ghcr.io/jellyfin/jellyfin:12.0"
+CONFIG="$SCRIPT_DIR/config.py"
+
+for command in docker python3; do
+    if ! command -v "$command" >/dev/null 2>&1; then
+        echo "ERROR: Required command not found: $command" >&2
+        exit 1
+    fi
+done
+
+IMAGE="$(python3 "$CONFIG" --get 12.0.0 image)"
+
+if [[ -z "$IMAGE" ]]; then
+    echo "ERROR: Could not resolve Jellyfin 12.0.0 image." >&2
+    exit 1
+fi
+
+echo "Fixture generator image: $IMAGE"
 
 mkdir -p \
     "$MEDIA_DIR/movies/JPC Test Movie (2020)" \
@@ -29,3 +45,5 @@ generate_video "tv/JPC Test Series (2020)/Season 01/JPC Test Series S01E02.mp4"
 
 echo "Generated media fixtures:"
 find "$MEDIA_DIR" -type f -printf '%P (%s bytes)\n' | sort
+
+

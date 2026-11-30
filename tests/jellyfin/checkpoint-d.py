@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -10,14 +9,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from config import selected_targets
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".data"
-
-SERVERS = [
-    ("10.7.7", "credentials-10.7.7.json", "jpc-jellyfin-10-7-test"),
-    ("10.11.11", "credentials-10.11.11.json", "jpc-jellyfin-11-test"),
-    ("12.0.0", "credentials-12.0.0.json", "jpc-jellyfin-test"),
-]
 
 EXPECTED_COUNTS = {"Movie": 1, "Series": 1, "Episode": 2}
 
@@ -95,8 +90,13 @@ def get_inventory(base, token, user_id):
     return counts
 
 
-def check_server(version, filename, container):
-    print(f"\n===== Jellyfin {version} =====")
+def check_server(target):
+    version = target["id"]
+    expected_version = target["expected_version"]
+    filename = f"credentials-{version}.json"
+    container = target["container_name"]
+
+    print(f"\n===== Jellyfin target {version} =====")
     credentials = json.loads((DATA / filename).read_text())
     base = credentials["url"]
     token = credentials["api_key"]
@@ -104,8 +104,12 @@ def check_server(version, filename, container):
 
     status, info = request(base, "/System/Info/Public")
     require_status(status, 200, "Unauthenticated public readiness", info)
-    if not info.get("Version", "").startswith(version):
-        raise RuntimeError(f"Unexpected server version: {info.get('Version')}")
+    server_version = info.get("Version")
+    if not server_version or (
+        expected_version and not server_version.startswith(expected_version)
+    ):
+        raise RuntimeError(f"Unexpected server version: {server_version}")
+    print(f"  Server version:          {server_version}")
     print("  Public readiness:        PASS")
 
     status, detail = request(base, "/System/Info")
@@ -132,8 +136,12 @@ def check_server(version, filename, container):
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         status, info = request(base, "/System/Info/Public")
-        if status == 200 and info.get("Version", "").startswith(version):
-            break
+        if status == 200 and isinstance(info, dict):
+            server_version = info.get("Version")
+            if server_version and (
+                not expected_version or server_version.startswith(expected_version)
+            ):
+                break
         time.sleep(2)
     else:
         raise RuntimeError("Server did not become ready after restart")
@@ -149,17 +157,12 @@ def check_server(version, filename, container):
 
 
 def main():
-    selected = os.environ.get('JPC_JELLYFIN_VERSION')
-    servers = [s for s in SERVERS if not selected or s[0] == selected]
-    if selected and not servers:
-        raise RuntimeError(f'Unsupported JPC_JELLYFIN_VERSION: {selected}')
-    for version, filename, container in servers:
-        check_server(version, filename, container)
-    print(
-        f"\nCheckpoint D passed on Jellyfin {selected}."
-        if selected else "\nCheckpoint D passed on all configured Jellyfin versions."
-    )
+    targets = selected_targets()
+    for target in targets:
+        check_server(target)
 
+    selected = ", ".join(target["id"] for target in targets)
+    print(f"\nCheckpoint D passed on Jellyfin targets: {selected}.")
 
 if __name__ == "__main__":
     try:

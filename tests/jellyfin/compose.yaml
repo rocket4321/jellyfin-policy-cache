@@ -1,11 +1,9 @@
-name: jpc-jellyfin-test
-
 services:
   jellyfin:
-    image: ghcr.io/jellyfin/jellyfin:12.0
-    container_name: jpc-jellyfin-test
+    image: ${JPC_JELLYFIN_IMAGE:?JPC_JELLYFIN_IMAGE is required}
+    container_name: ${JPC_JELLYFIN_CONTAINER:?JPC_JELLYFIN_CONTAINER is required}
     ports:
-      - "127.0.0.1:18096:8096"
+      - "127.0.0.1:${JPC_JELLYFIN_PORT:?JPC_JELLYFIN_PORT is required}:8096"
     volumes:
       - config:/config
       - cache:/cache
@@ -14,6 +12,4 @@ services:
 
 volumes:
   config:
-    name: jpc-jellyfin-test-config
   cache:
-    name: jpc-jellyfin-test-cache
