@@ -1,3 +1,4 @@
+
 name: Release
 
 on:
@@ -32,7 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-about
-        run: cargo install --locked --features cli cargo-about
+        run: cargo install --locked --version 0.9.3 --features cli cargo-about
 
       - name: Generate third-party license report
         run: cargo about generate about.hbs > THIRD-PARTY-LICENSES.html
@@ -42,15 +43,46 @@ jobs:
           echo user_allow_other | sudo tee -a /etc/fuse.conf
           cargo test --locked
 
-      - name: Build and package
+      - name: Build, smoke-test, and package
         run: |
           cargo build --release --locked
+
+          binary="target/release/jellyfin-policy-cache"
+          "$binary" --version
+          "$binary" --help > /dev/null
+
           name="jellyfin-policy-cache-${GITHUB_REF_NAME}-x86_64-linux"
+          archive="$name.tar.gz"
+          checksum="$archive.sha256"
+
           mkdir -p "dist/$name"
-          cp target/release/jellyfin-policy-cache README.md config.sample.yaml "dist/$name/"
+          cp "$binary" README.md config.sample.yaml "dist/$name/"
           cp LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "dist/$name/"
-          tar -C dist -czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+          tar -C dist -czf "$archive" "$name"
+          sha256sum "$archive" > "$checksum"
+
+          echo "===== Verify archive contents ====="
+          tar -tzf "$archive" | sort > actual.contents
+          printf '%s\n' \
+            "$name/" \
+            "$name/CHANGELOG.md" \
+            "$name/LICENSE" \
+            "$name/README.md" \
+            "$name/THIRD-PARTY-LICENSES.html" \
+            "$name/config.sample.yaml" \
+            "$name/jellyfin-policy-cache" \
+            | sort > expected.contents
+          diff -u expected.contents actual.contents
+
+          echo "===== Verify extracted binary ====="
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf "$verify_dir" actual.contents expected.contents' EXIT
+          tar -xzf "$archive" -C "$verify_dir"
+          test -x "$verify_dir/$name/jellyfin-policy-cache"
+
+          echo "===== Verify SHA-256 checksum ====="
+          sha256sum --check "$checksum"
 
       - uses: softprops/action-gh-release@v2
         with:
@@ -59,3 +91,4 @@ jobs:
             jellyfin-policy-cache-*.tar.gz.sha256
             THIRD-PARTY-LICENSES.html
           generate_release_notes: true
+
