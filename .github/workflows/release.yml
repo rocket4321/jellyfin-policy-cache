@@ -84,7 +84,7 @@ jobs:
           echo "===== Verify SHA-256 checksum ====="
           sha256sum --check "$checksum"
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             jellyfin-policy-cache-*.tar.gz
