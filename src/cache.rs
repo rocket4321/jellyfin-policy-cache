@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::debug;
@@ -78,6 +79,7 @@ pub(crate) fn create_temporary_copy(destination: &Path) -> std::io::Result<(Path
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temporary)
         {
             Ok(file) => return Ok((temporary, file)),
@@ -568,7 +570,37 @@ impl CacheStore {
     }
 
     pub fn ensure_exists(&self) -> std::io::Result<()> {
-        fs::create_dir_all(&self.path)
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => {
+                let target_metadata = if metadata.file_type().is_symlink() {
+                    fs::metadata(&self.path)?
+                } else {
+                    metadata
+                };
+
+                if !target_metadata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("cache root '{}' is not a directory", self.path.display()),
+                    ));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = self.path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+
+                match fs::DirBuilder::new().mode(0o700).create(&self.path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        self.ensure_exists()
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn validate_write_access(&self) -> std::io::Result<()> {
@@ -585,6 +617,7 @@ impl CacheStore {
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&temporary)
             {
                 Ok(file) => break (temporary, file),
@@ -619,11 +652,8 @@ impl CacheStore {
         master_id: &str,
         relative_path: &std::path::Path,
     ) -> std::io::Result<()> {
-        if let Some(parent) = self.path_for(master_id, relative_path).parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        Ok(())
+        let destination = self.path_for(master_id, relative_path);
+        ensure_cache_parent_directories(&self.path, &destination, true)
     }
 
     pub fn copy_in_cancellable(
@@ -782,7 +812,7 @@ impl CacheStore {
     }
     pub fn evict(&self, master_id: &str, relative_path: &std::path::Path) -> std::io::Result<()> {
         let path = self.path_for(master_id, relative_path);
-        ensure_no_symlinked_parent_directories(&self.path, &path)?;
+        ensure_cache_parent_directories(&self.path, &path, false)?;
 
         self.remove(master_id, relative_path)?;
 
@@ -793,55 +823,76 @@ impl CacheStore {
         Ok(())
     }
 }
-fn ensure_no_symlinked_parent_directories(cache_root: &Path, target: &Path) -> std::io::Result<()> {
+fn ensure_cache_parent_directories(
+    cache_root: &Path,
+    target: &Path,
+    create_missing: bool,
+) -> std::io::Result<()> {
     let relative = target.strip_prefix(cache_root).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "eviction target is outside the cache root",
+            "cache target is outside the cache root",
         )
     })?;
 
+    let physical_root = cache_root.canonicalize()?;
     let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-    let mut current = cache_root.to_path_buf();
-
-    let check_directory = |path: &Path| -> std::io::Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-
-        if metadata.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to evict through symlinked cache directory '{}'",
-                    path.display()
-                ),
-            ));
-        }
-
-        if !metadata.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotADirectory,
-                format!("cache parent '{}' is not a directory", path.display()),
-            ));
-        }
-
-        Ok(())
-    };
-
-    check_directory(&current)?;
+    let mut current = physical_root;
 
     for component in parent.components() {
         match component {
-            std::path::Component::Normal(name) => {
-                current.push(name);
-                check_directory(&current)?;
-            }
-            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => current.push(name),
+            std::path::Component::CurDir => continue,
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "eviction target contains an invalid parent component",
+                    "cache target contains an invalid parent component",
                 ));
             }
+        }
+
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to traverse symlinked cache directory '{}'",
+                        current.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("cache parent '{}' is not a directory", current.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create_missing => {
+                match fs::DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+
+                let metadata = fs::symlink_metadata(&current)?;
+                if metadata.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to traverse symlinked cache directory '{}'",
+                            current.display()
+                        ),
+                    ));
+                }
+                if !metadata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("cache parent '{}' is not a directory", current.display()),
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
 

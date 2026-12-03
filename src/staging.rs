@@ -522,6 +522,17 @@ pub enum PromoteOutcome {
 }
 
 impl StagingCache {
+    /// Remove failure records whose staging retry backoff has expired.
+    pub fn prune_expired_failures(&self) -> usize {
+        let failure_backoff = self.settings().staging.failure_backoff;
+        let mut inner = lock(&self.inner, "StagingCache.inner");
+        let previous = inner.failures.len();
+        inner
+            .failures
+            .retain(|_, failed_at| failed_at.elapsed() < failure_backoff);
+        previous - inner.failures.len()
+    }
+
     pub fn new(config: &CacheConfig, shutdown: Arc<AtomicBool>) -> Result<Arc<Self>, String> {
         let settings = Self::parse_settings(config)?;
         let store = CacheStore::new(config);
@@ -1228,6 +1239,8 @@ impl StagingCache {
         skipped_masters: &HashSet<String>,
         force: bool,
     ) -> Result<usize, String> {
+        self.prune_expired_failures();
+
         self.rescan()
             .map_err(|error| format!("staging cache '{}' scan failed: {error}", self.id))?;
 
@@ -1602,6 +1615,19 @@ impl StagingRegistry {
         snapshots
     }
 
+    /// Prune expired copy-failure records in every registered staging cache.
+    pub fn prune_expired_failures_all(&self) -> usize {
+        let caches: Vec<Arc<StagingCache>> = lock(&self.caches, "StagingRegistry.caches")
+            .values()
+            .cloned()
+            .collect();
+
+        caches
+            .iter()
+            .map(|cache| cache.prune_expired_failures())
+            .sum()
+    }
+
     /// Run maintenance on every staging cache. Returns error messages.
     pub fn maintain_all(
         &self,
@@ -1816,7 +1842,7 @@ mod tests {
             "master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::BeforeOperation,
+                activation: vec![crate::config::ActivationTrigger::BeforeOperation],
                 ..Default::default()
             },
             vec![ready_dir.path().to_path_buf()],
@@ -2044,7 +2070,7 @@ mod tests {
             "master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::BeforeOperation,
+                activation: vec![crate::config::ActivationTrigger::BeforeOperation],
                 ..Default::default()
             },
             vec![ready_dir.path().to_path_buf()],
@@ -2185,7 +2211,7 @@ mod tests {
             "master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::BeforeOperation,
+                activation: vec![crate::config::ActivationTrigger::BeforeOperation],
                 ..Default::default()
             },
             vec![ready_dir.path().to_path_buf()],
@@ -2362,7 +2388,7 @@ mod tests {
             "master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::BeforeOperation,
+                activation: vec![crate::config::ActivationTrigger::BeforeOperation],
                 ..Default::default()
             },
             vec![ready_dir.path().to_path_buf()],
@@ -2768,6 +2794,35 @@ mod tests {
 
         assert_eq!(outcome, PromoteOutcome::NotStaged);
         assert!(staged.exists());
+    }
+
+    #[test]
+    fn prune_expired_failures_removes_expired_and_preserves_recent_ones() {
+        let stage_dir = tempfile::tempdir().unwrap();
+        let staging = StagingConfig {
+            failure_backoff: "10s".into(),
+            ..StagingConfig::default()
+        };
+        let config = staging_config("stage", stage_dir.path(), None, staging);
+        let cache = new_cache(&config);
+
+        let expired_key = ("m".to_string(), PathBuf::from("expired.mkv"));
+        let recent_key = ("m".to_string(), PathBuf::from("recent.mkv"));
+
+        {
+            let mut inner = lock(&cache.inner, "StagingCache.inner");
+            inner.failures.insert(
+                expired_key.clone(),
+                Instant::now() - Duration::from_secs(20),
+            );
+            inner.failures.insert(recent_key.clone(), Instant::now());
+        }
+
+        assert_eq!(cache.prune_expired_failures(), 1);
+
+        let inner = lock(&cache.inner, "StagingCache.inner");
+        assert!(!inner.failures.contains_key(&expired_key));
+        assert!(inner.failures.contains_key(&recent_key));
     }
 
     #[test]

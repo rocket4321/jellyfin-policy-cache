@@ -2,6 +2,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,6 +10,75 @@ use crate::jellyfin::MediaLibrary;
 
 const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_snapshot_directory(path: &Path) -> std::io::Result<()> {
+    let mut current = PathBuf::new();
+
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => current.push("/"),
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(name) => current.push(name),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "snapshot directory contains an unsupported path component",
+                ));
+            }
+        }
+
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                tracing::warn!(
+                    "Snapshot creation path traverses symlinked directory '{}'.",
+                    current.display()
+                );
+                if !fs::metadata(&current)?.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("snapshot path '{}' is not a directory", current.display()),
+                    ));
+                }
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("snapshot path '{}' is not a directory", current.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+
+                let metadata = fs::symlink_metadata(&current)?;
+                if metadata.file_type().is_symlink() {
+                    tracing::warn!(
+                        "Snapshot creation path traverses symlinked directory '{}'.",
+                        current.display()
+                    );
+                    if !fs::metadata(&current)?.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotADirectory,
+                            format!("snapshot path '{}' is not a directory", current.display()),
+                        ));
+                    }
+                } else if !metadata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("snapshot path '{}' is not a directory", current.display()),
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LibrarySnapshot {
@@ -43,6 +113,7 @@ pub fn snapshot_path(base_dir: &Path, master_id: &str) -> PathBuf {
 
 fn write_snapshot_atomically(path: &Path, json: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_snapshot_directory(parent)?;
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
 
     let (temp_path, mut file) = loop {
@@ -56,6 +127,7 @@ fn write_snapshot_atomically(path: &Path, json: &[u8]) -> std::io::Result<()> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temp_path)
         {
             Ok(file) => break (temp_path, file),
@@ -358,8 +430,6 @@ pub fn save(
     library: &MediaLibrary,
     master_files: &std::collections::HashMap<String, MasterFileMetadata>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    fs::create_dir_all(base_dir)?;
-
     let path = snapshot_path(base_dir, master_id);
     let snapshot = LibrarySnapshot {
         format_version: SNAPSHOT_FORMAT_VERSION,
@@ -378,8 +448,6 @@ pub fn save_library_preserving_master_files(
     master_id: &str,
     library: &MediaLibrary,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    fs::create_dir_all(base_dir)?;
-
     let path = snapshot_path(base_dir, master_id);
     let previous = match fs::read(&path) {
         Ok(json) => {
@@ -739,6 +807,84 @@ mod tests {
         assert_eq!(
             updated_metadata.master_metadata_saved_at,
             original_metadata.master_metadata_saved_at
+        );
+    }
+
+    #[test]
+    fn new_snapshot_directory_and_file_have_restrictive_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_dir = temp.path().join("snapshots");
+        let library = MediaLibrary {
+            items: Vec::new(),
+            next_up: Vec::new(),
+        };
+
+        save(&base_dir, "test_master", &library, &Default::default()).unwrap();
+
+        let file = snapshot_path(&base_dir, "test_master");
+        assert_eq!(
+            fs::metadata(&base_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn snapshot_save_preserves_existing_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_dir = temp.path().join("snapshots");
+        fs::create_dir(&base_dir).unwrap();
+        fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let library = MediaLibrary {
+            items: Vec::new(),
+            next_up: Vec::new(),
+        };
+        save(&base_dir, "test_master", &library, &Default::default()).unwrap();
+
+        assert_eq!(
+            fs::metadata(&base_dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(snapshot_path(&base_dir, "test_master"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn snapshot_save_accepts_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("actual-snapshots");
+        let alias = temp.path().join("snapshot-alias");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &alias).unwrap();
+
+        let library = MediaLibrary {
+            items: Vec::new(),
+            next_up: Vec::new(),
+        };
+        save(&alias, "test_master", &library, &Default::default()).unwrap();
+
+        assert!(snapshot_path(&target, "test_master").is_file());
+        assert!(
+            fs::symlink_metadata(&alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 }

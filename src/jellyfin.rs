@@ -489,4 +489,183 @@ mod tests {
         eprintln!("Live Jellyfin compatibility test passed.");
         Ok(())
     }
+
+    fn mock_jellyfin_item(id: &str, item_type: &str, path: Option<&str>) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "Id": id,
+            "Type": item_type,
+            "Name": id
+        });
+        if let Some(path) = path {
+            item["Path"] = serde_json::Value::String(path.to_string());
+        }
+        item
+    }
+
+    async fn start_jellyfin_mock(
+        responses: Vec<serde_json::Value>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut targets = Vec::new();
+
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+
+                loop {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+
+                let request_text = String::from_utf8_lossy(&request);
+                let target = request_text
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_string();
+                targets.push(target);
+
+                let body = response.to_string();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            }
+
+            targets
+        });
+
+        (format!("http://{address}"), server)
+    }
+
+    fn mock_jellyfin_api(url: String) -> JellyfinApi {
+        JellyfinApi::new(&JellyfinConfig {
+            url,
+            api_key: "offline-test-key".into(),
+            user_id: "offline-test-user".into(),
+            request_timeout: Some("2s".into()),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn items_response_parses_optional_fields_and_rejects_missing_required_fields() {
+        let response: super::ItemsResponse = serde_json::from_str(
+            r#"{"Items":[{"Id":"movie-1","Type":"Movie","Name":"Movie 1","Path":"/media/movie.mkv"}],"TotalRecordCount":1}"#,
+        )
+        .unwrap();
+
+        assert_eq!(response.total_record_count, 1);
+        assert_eq!(response.items.len(), 1);
+
+        let item = response.items.into_iter().next().unwrap();
+        let media_item = item.into_media_item().unwrap();
+        assert_eq!(media_item.id, "movie-1");
+        assert!(!media_item.played);
+        assert_eq!(media_item.play_count, 0);
+        assert!(media_item.size.is_none());
+
+        assert!(serde_json::from_str::<super::ItemsResponse>(r#"{"Items":[]}"#).is_err());
+        assert!(serde_json::from_str::<super::ItemsResponse>("not-json").is_err());
+    }
+
+    #[tokio::test]
+    async fn load_library_continues_after_short_page_and_deduplicates_items() {
+        let responses = vec![
+            serde_json::json!({
+                "Items": [
+                    mock_jellyfin_item("movie-1", "Movie", Some("/media/one.mkv")),
+                    mock_jellyfin_item("series-1", "Series", Some("/media/series"))
+                ],
+                "TotalRecordCount": 4
+            }),
+            serde_json::json!({
+                "Items": [
+                    mock_jellyfin_item("series-1", "Series", Some("/media/series")),
+                    mock_jellyfin_item("episode-1", "Episode", None)
+                ],
+                "TotalRecordCount": 4
+            }),
+        ];
+        let (url, server) = start_jellyfin_mock(responses).await;
+        let api = mock_jellyfin_api(url);
+
+        let library = api.load_library().await.unwrap();
+        let targets = server.await.unwrap();
+
+        assert_eq!(library.items.len(), 2);
+        assert_eq!(library.items[0].id, "movie-1");
+        assert_eq!(library.items[1].id, "series-1");
+        assert_eq!(targets.len(), 2);
+        assert!(targets[0].contains("StartIndex=0"));
+        assert!(targets[1].contains("StartIndex=2"));
+    }
+
+    #[tokio::test]
+    async fn load_next_up_continues_short_page_when_total_count_is_present() {
+        let responses = vec![
+            serde_json::json!({
+                "Items": [
+                    mock_jellyfin_item("episode-1", "Episode", Some("/media/one.mkv")),
+                    mock_jellyfin_item("episode-2", "Episode", Some("/media/two.mkv"))
+                ],
+                "TotalRecordCount": 3
+            }),
+            serde_json::json!({
+                "Items": [
+                    mock_jellyfin_item("episode-2", "Episode", Some("/media/two.mkv")),
+                    mock_jellyfin_item("episode-3", "Episode", None)
+                ],
+                "TotalRecordCount": 3
+            }),
+        ];
+        let (url, server) = start_jellyfin_mock(responses).await;
+        let api = mock_jellyfin_api(url);
+
+        let next_up = api.load_next_up().await.unwrap();
+        let targets = server.await.unwrap();
+
+        assert_eq!(next_up.len(), 2);
+        assert_eq!(next_up[0].id, "episode-1");
+        assert_eq!(next_up[1].id, "episode-2");
+        assert_eq!(targets.len(), 2);
+        assert!(targets[0].contains("StartIndex=0"));
+        assert!(targets[1].contains("StartIndex=2"));
+    }
+
+    #[tokio::test]
+    async fn load_next_up_stops_after_short_page_without_total_count() {
+        let responses = vec![serde_json::json!({
+            "Items": [
+                mock_jellyfin_item("episode-1", "Episode", Some("/media/one.mkv"))
+            ]
+        })];
+        let (url, server) = start_jellyfin_mock(responses).await;
+        let api = mock_jellyfin_api(url);
+
+        let next_up = api.load_next_up().await.unwrap();
+        let targets = server.await.unwrap();
+
+        assert_eq!(next_up.len(), 1);
+        assert_eq!(next_up[0].id, "episode-1");
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].contains("StartIndex=0"));
+    }
 }

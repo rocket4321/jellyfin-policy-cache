@@ -1,6 +1,6 @@
 use crate::config::{
-    ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig, CommandSpec, ManualCommandPolicy,
-    MasterAvailabilityConfig, parse_duration,
+    AutomaticCommandPolicy, AvailabilityConfig, CommandSpec, DeactivationTrigger,
+    ManualCommandPolicy, MasterAvailabilityConfig, parse_duration,
 };
 use jiff::Timestamp;
 use std::{
@@ -45,6 +45,7 @@ struct MasterState {
     last_detected_online: Option<bool>,
     last_detected_at: Option<Timestamp>,
     idle_since: Option<std::time::Instant>,
+    after_operation_pending: bool,
     idle_deactivations: u64,
 }
 #[derive(Clone)]
@@ -69,6 +70,7 @@ pub struct MasterAvailabilityManager {
     settings: std::sync::RwLock<AvailabilitySettings>,
     // Entries are retained after removal so outstanding leases can be released.
     entries: Mutex<HashMap<String, Arc<MasterEntry>>>,
+    after_operation_notify: tokio::sync::Notify,
 }
 
 fn settings_read_lock(
@@ -106,6 +108,7 @@ impl MasterAvailabilityManager {
                 masters: HashMap::new(),
             }),
             entries: Mutex::new(HashMap::new()),
+            after_operation_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -192,12 +195,15 @@ impl MasterAvailabilityManager {
         Ok((Arc::clone(&settings.global), Arc::clone(master)))
     }
 
-    /// Whether playback-read matching may trigger automatic activation.
-    pub fn playback_read_activation_enabled(&self, id: &str) -> Result<bool, String> {
+    /// Whether playback matching may trigger automatic activation.
+    pub fn playback_match_activation_enabled(&self, id: &str) -> Result<bool, String> {
         let (global, master) = self.settings_for(id)?;
         Ok(global.enabled
             && master.config.enabled
-            && master.config.activation == crate::config::ActivationPolicy::OnReadMiss)
+            && master
+                .config
+                .activation
+                .contains(&crate::config::ActivationTrigger::PlaybackMatch))
     }
 
     /// Return the manual-offline flag without probing or changing master state.
@@ -248,9 +254,12 @@ impl MasterAvailabilityManager {
         result
     }
 
-    pub async fn activation_policy_async(&self, id: &str) -> Result<ActivationPolicy, String> {
+    pub async fn activation_triggers_async(
+        &self,
+        id: &str,
+    ) -> Result<Vec<crate::config::ActivationTrigger>, String> {
         let (_, master) = self.settings_for(id)?;
-        Ok(master.config.activation)
+        Ok(master.config.activation.clone())
     }
 
     pub async fn set_manual_offline(&self, id: &str) -> Result<(), String> {
@@ -723,6 +732,18 @@ impl MasterAvailabilityManager {
         // Deliberately do not require active configuration here:
         // a lease acquired before removal must still be releasable.
         let entry = self.entry(id)?;
+        let after_operation_enabled = {
+            let settings = settings_read_lock(&self.settings);
+            settings.global.enabled
+                && settings.masters.get(id).is_some_and(|master| {
+                    master.config.enabled
+                        && master
+                            .config
+                            .deactivation
+                            .contains(&DeactivationTrigger::AfterOperation)
+                })
+        };
+
         let mut state = entry.state.lock().await;
 
         if state.active_leases == 0 {
@@ -731,11 +752,84 @@ impl MasterAvailabilityManager {
 
         state.active_leases -= 1;
 
+        let notify =
+            state.active_leases == 0 && after_operation_enabled && state.orchestrator_started;
+
         if state.active_leases == 0 {
             state.idle_since = Some(std::time::Instant::now());
+
+            if notify {
+                state.after_operation_pending = true;
+            }
+        }
+
+        drop(state);
+
+        if notify {
+            self.after_operation_notify.notify_one();
         }
 
         Ok(())
+    }
+
+    /// Wait for a final-lease-release notification.
+    pub async fn wait_for_after_operation_notification(&self) {
+        self.after_operation_notify.notified().await;
+    }
+
+    /// Process automatic shutdown requests queued by final lease releases.
+    ///
+    /// Shutdown commands run here, never inside the FUSE lease-release path.
+    pub async fn deactivate_after_operation_masters(&self) -> Vec<(String, Result<(), String>)> {
+        let entries: Vec<(String, Arc<MasterEntry>)> = entries_lock(&self.entries)
+            .iter()
+            .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+            .collect();
+
+        let mut results = Vec::new();
+
+        for (id, entry) in entries {
+            let eligible_by_config = {
+                let settings = settings_read_lock(&self.settings);
+                settings.global.enabled
+                    && settings.masters.get(&id).is_some_and(|master| {
+                        master.config.enabled
+                            && master
+                                .config
+                                .deactivation
+                                .contains(&DeactivationTrigger::AfterOperation)
+                            && master.config.shutdown.as_ref().is_some_and(|shutdown| {
+                                !matches!(shutdown.automatic, AutomaticCommandPolicy::Never)
+                            })
+                    })
+            };
+
+            let due = {
+                let mut state = entry.state.lock().await;
+                if !state.after_operation_pending {
+                    false
+                } else {
+                    state.after_operation_pending = false;
+                    eligible_by_config
+                        && !state.manual_offline
+                        && state.active_leases == 0
+                        && state.orchestrator_started
+                }
+            };
+
+            if !due {
+                continue;
+            }
+
+            tracing::info!(
+                "Master '{}' has released its final file lease; deactivating.",
+                id
+            );
+
+            results.push((id.clone(), self.shutdown_master(&id, false).await));
+        }
+
+        results
     }
 
     /// Deactivate automatically activated masters that have no file leases.
@@ -755,7 +849,13 @@ impl MasterAvailabilityManager {
             settings
                 .masters
                 .iter()
-                .filter(|(_, master)| master.config.enabled)
+                .filter(|(_, master)| {
+                    master.config.enabled
+                        && master
+                            .config
+                            .deactivation
+                            .contains(&DeactivationTrigger::Idle)
+                })
                 .filter_map(|(id, master)| {
                     let shutdown = master.config.shutdown.as_ref()?;
                     if matches!(shutdown.automatic, AutomaticCommandPolicy::Never) {
@@ -1089,8 +1189,11 @@ mod tests {
     }
 
     #[test]
-    fn playback_read_activation_requires_enabled_on_read_miss_policy() {
-        let check = |global_enabled, master_enabled, activation, expected| {
+    fn playback_match_activation_requires_enabled_playback_match_trigger() {
+        let check = |global_enabled,
+                     master_enabled,
+                     activation: Vec<crate::config::ActivationTrigger>,
+                     expected| {
             let manager = MasterAvailabilityManager::new(AvailabilityConfig {
                 enabled: global_enabled,
                 ..AvailabilityConfig::default()
@@ -1106,16 +1209,42 @@ mod tests {
             );
 
             assert_eq!(
-                manager.playback_read_activation_enabled("master").unwrap(),
+                manager.playback_match_activation_enabled("master").unwrap(),
                 expected
             );
         };
 
-        check(false, true, ActivationPolicy::OnReadMiss, false);
-        check(true, false, ActivationPolicy::OnReadMiss, false);
-        check(true, true, ActivationPolicy::Never, false);
-        check(true, true, ActivationPolicy::BeforeOperation, false);
-        check(true, true, ActivationPolicy::OnReadMiss, true);
+        check(
+            false,
+            true,
+            vec![crate::config::ActivationTrigger::PlaybackMatch],
+            false,
+        );
+        check(
+            true,
+            false,
+            vec![crate::config::ActivationTrigger::PlaybackMatch],
+            false,
+        );
+        check(true, true, Vec::new(), false);
+        check(
+            true,
+            true,
+            vec![crate::config::ActivationTrigger::BeforeOperation],
+            false,
+        );
+        check(
+            true,
+            true,
+            vec![crate::config::ActivationTrigger::OnReadMiss],
+            false,
+        );
+        check(
+            true,
+            true,
+            vec![crate::config::ActivationTrigger::PlaybackMatch],
+            true,
+        );
     }
 
     #[test]
@@ -1274,6 +1403,249 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn after_operation_deactivation_manager(path: &std::path::Path) -> MasterAvailabilityManager {
+        let mut config = shutdown_config(crate::config::CommandSpec {
+            program: "rmdir".into(),
+            args: vec![path.to_string_lossy().into_owned()],
+        });
+        config.deactivation = vec![crate::config::DeactivationTrigger::AfterOperation];
+        config.shutdown.as_mut().unwrap().automatic = crate::config::AutomaticCommandPolicy::Always;
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                poll_interval: "5ms".into(),
+                ..Default::default()
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "1s".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        manager.register_master("test", config, vec![path.to_path_buf()]);
+        manager
+    }
+
+    #[tokio::test]
+    async fn after_operation_deactivation_waits_for_final_lease_and_runs_deferred() {
+        let path = temporary_ready_directory("after-operation-final-lease");
+        let manager = after_operation_deactivation_manager(&path);
+        mark_test_master_automatically_started(&manager).await;
+
+        manager.acquire_lease("test").await.unwrap();
+        manager.acquire_lease("test").await.unwrap();
+
+        manager.release_lease("test").await.unwrap();
+        assert!(
+            manager
+                .deactivate_after_operation_masters()
+                .await
+                .is_empty()
+        );
+        assert!(path.exists());
+
+        manager.release_lease("test").await.unwrap();
+
+        // Releasing the final lease only queues shutdown; it does not run
+        // the shutdown command in the lease-release path.
+        assert!(path.exists());
+
+        let results = manager.deactivate_after_operation_masters().await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1.is_ok(), "unexpected result: {results:?}");
+        assert!(!path.exists());
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .unwrap();
+        assert!(!status.orchestrator_started);
+        assert_eq!(status.idle_deactivations, 1);
+    }
+
+    #[tokio::test]
+    async fn after_operation_deactivation_ignores_idle_delay_when_both_triggers_are_enabled() {
+        let path = temporary_ready_directory("after-operation-with-idle-delay");
+        let mut config = shutdown_config(crate::config::CommandSpec {
+            program: "rmdir".into(),
+            args: vec![path.to_string_lossy().into_owned()],
+        });
+        config.deactivation = vec![
+            crate::config::DeactivationTrigger::Idle,
+            crate::config::DeactivationTrigger::AfterOperation,
+        ];
+        let shutdown = config.shutdown.as_mut().unwrap();
+        shutdown.automatic = crate::config::AutomaticCommandPolicy::Always;
+        shutdown.idle_delay = Some("60s".into());
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: crate::config::ReadinessConfig {
+                poll_interval: "5ms".into(),
+                ..Default::default()
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "1s".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        manager.register_master("test", config, vec![path.to_path_buf()]);
+        mark_test_master_automatically_started(&manager).await;
+
+        manager.acquire_lease("test").await.unwrap();
+        manager.release_lease("test").await.unwrap();
+        assert!(path.exists(), "lease release should only queue shutdown");
+
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.deactivate_after_operation_masters(),
+        )
+        .await
+        .expect("after-operation shutdown must not wait for idle_delay");
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1.is_ok(), "unexpected result: {results:?}");
+        assert!(
+            !path.exists(),
+            "after-operation should shut down immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_operation_notification_wakes_deactivation_worker() {
+        let path = temporary_ready_directory("after-operation-notification");
+        let manager = Arc::new(after_operation_deactivation_manager(&path));
+        mark_test_master_automatically_started(&manager).await;
+
+        manager.acquire_lease("test").await.unwrap();
+
+        // This mirrors the production supervisor's wait-then-process loop.
+        let worker_manager = Arc::clone(&manager);
+        let worker = tokio::spawn(async move {
+            worker_manager.wait_for_after_operation_notification().await;
+            worker_manager.deactivate_after_operation_masters().await
+        });
+
+        manager.release_lease("test").await.unwrap();
+
+        let results = tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("deactivation worker was not woken")
+            .expect("deactivation worker panicked");
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1.is_ok(), "unexpected result: {results:?}");
+        assert!(!path.exists(), "notification should cause shutdown");
+    }
+
+    #[tokio::test]
+    async fn after_operation_deactivation_skips_shutdown_after_lease_reacquisition() {
+        let path = temporary_ready_directory("after-operation-reacquired-lease");
+        let manager = after_operation_deactivation_manager(&path);
+        mark_test_master_automatically_started(&manager).await;
+
+        manager.acquire_lease("test").await.unwrap();
+        manager.release_lease("test").await.unwrap();
+
+        // A new operation acquires a lease before the deferred worker runs.
+        manager.acquire_lease("test").await.unwrap();
+
+        assert!(
+            manager
+                .deactivate_after_operation_masters()
+                .await
+                .is_empty()
+        );
+        assert!(path.exists(), "shutdown must be skipped while leased");
+        assert_eq!(manager.active_leases("test").await.unwrap(), 1);
+
+        // The newly acquired lease is now the final lease.
+        manager.release_lease("test").await.unwrap();
+
+        let results = manager.deactivate_after_operation_masters().await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1.is_ok(), "unexpected result: {results:?}");
+        assert!(
+            !path.exists(),
+            "shutdown should run after the new final release"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_operation_shutdown_failure_clears_manual_offline_without_retry() {
+        let path = temporary_ready_directory("after-operation-shutdown-failure");
+        let mut config = shutdown_config(crate::config::CommandSpec {
+            program: "false".into(),
+            args: vec![],
+        });
+        config.deactivation = vec![crate::config::DeactivationTrigger::AfterOperation];
+        config.shutdown.as_mut().unwrap().automatic = crate::config::AutomaticCommandPolicy::Always;
+
+        let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        manager.register_master("test", config, vec![path.clone()]);
+        mark_test_master_automatically_started(&manager).await;
+
+        manager.acquire_lease("test").await.unwrap();
+        manager.release_lease("test").await.unwrap();
+
+        let results = manager.deactivate_after_operation_masters().await;
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0]
+                .1
+                .as_ref()
+                .is_err_and(|error| error.contains("shutdown command")),
+            "expected shutdown command failure, got: {results:?}"
+        );
+
+        let status = manager
+            .statuses()
+            .await
+            .into_iter()
+            .find(|status| status.id == "test")
+            .expect("master status should exist");
+        assert!(!status.manual_offline);
+        assert_eq!(status.state, "shutdown_failed");
+        assert!(status.orchestrator_started);
+
+        assert!(
+            manager
+                .deactivate_after_operation_masters()
+                .await
+                .is_empty(),
+            "a failed request must not be retried without another final lease release"
+        );
+        assert!(path.exists());
+
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn after_operation_deactivation_does_not_stop_unmanaged_master() {
+        let path = temporary_ready_directory("after-operation-unmanaged");
+        let manager = after_operation_deactivation_manager(&path);
+
+        manager.acquire_lease("test").await.unwrap();
+        manager.release_lease("test").await.unwrap();
+
+        assert!(
+            manager
+                .deactivate_after_operation_masters()
+                .await
+                .is_empty()
+        );
+        assert!(path.exists());
+
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[tokio::test]
@@ -1474,7 +1846,7 @@ mod tests {
     fn activation_config(command: crate::config::CommandSpec) -> MasterAvailabilityConfig {
         MasterAvailabilityConfig {
             enabled: true,
-            activation: ActivationPolicy::OnReadMiss,
+            activation: vec![crate::config::ActivationTrigger::OnReadMiss],
             wake: Some(crate::config::LifecycleCommandConfig {
                 command,
                 timeout: "2s".into(),
@@ -2048,6 +2420,7 @@ mod tests {
             program: "rmdir".into(),
             args: vec![path.to_string_lossy().into_owned()],
         });
+        config.deactivation = vec![DeactivationTrigger::Idle];
         let shutdown = config.shutdown.as_mut().unwrap();
         shutdown.automatic = AutomaticCommandPolicy::Always;
         shutdown.idle_delay = idle_delay.map(str::to_string);
@@ -2209,7 +2582,8 @@ mod tests {
             "test",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::OnReadMiss,
+                activation: vec![crate::config::ActivationTrigger::OnReadMiss],
+                deactivation: vec![DeactivationTrigger::Idle],
                 wake: Some(crate::config::LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: wake_helper.to_string_lossy().into_owned(),

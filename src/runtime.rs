@@ -353,12 +353,183 @@ pub fn check_fuse_requirements() -> std::io::Result<()> {
     Ok(())
 }
 
+fn access_policy_requires_allow_other(access: &config::AccessPolicy) -> bool {
+    matches!(
+        access,
+        config::AccessPolicy::Preset(config::AccessPreset::All) | config::AccessPolicy::Users(_)
+    )
+}
+
+fn effective_uid_from_proc_status(status: &str) -> Option<u32> {
+    let uid_line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    uid_line
+        .split_once(':')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+fn fuse_conf_has_user_allow_other(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        let active = line.split('#').next().unwrap_or("").trim();
+        active.split_whitespace().next() == Some("user_allow_other")
+    })
+}
+
+fn validate_allow_other_prerequisite(
+    view_id: &str,
+    mount: &Path,
+    access: &config::AccessPolicy,
+) -> std::io::Result<()> {
+    if !access_policy_requires_allow_other(access) {
+        return Ok(());
+    }
+
+    let process_status = std::fs::read_to_string("/proc/self/status")?;
+    let effective_uid = effective_uid_from_proc_status(&process_status).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "could not determine the effective UID from /proc/self/status",
+        )
+    })?;
+
+    if effective_uid == 0 {
+        return Ok(());
+    }
+
+    let fuse_conf = std::fs::read_to_string("/etc/fuse.conf").map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "Cannot mount view/reflection '{view_id}' at '{}': this access policy requires \
+                 FUSE allow_other, but /etc/fuse.conf could not be read ({error}). Add an \
+                 uncommented 'user_allow_other' line to /etc/fuse.conf, or use the \
+                 'owner' or 'root-and-owner' access policy.",
+                mount.display()
+            ),
+        )
+    })?;
+
+    if !fuse_conf_has_user_allow_other(&fuse_conf) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Cannot mount view/reflection '{view_id}' at '{}': this access policy requires \
+                 FUSE allow_other, but /etc/fuse.conf does not contain an active \
+                 'user_allow_other' directive. Add an uncommented 'user_allow_other' line \
+                 to /etc/fuse.conf and restart JPC, or use the 'owner' or 'root-and-owner' \
+                 access policy.",
+                mount.display()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn validate_config_allow_other_prerequisite(config: &config::Config) -> std::io::Result<()> {
+    validate_config_allow_other_prerequisite_with(
+        config,
+        || std::fs::read_to_string("/proc/self/status"),
+        || std::fs::read_to_string("/etc/fuse.conf"),
+    )
+}
+
+fn validate_config_allow_other_prerequisite_with<ReadStatus, ReadFuseConf>(
+    config: &config::Config,
+    read_status: ReadStatus,
+    read_fuse_conf: ReadFuseConf,
+) -> std::io::Result<()>
+where
+    ReadStatus: FnOnce() -> std::io::Result<String>,
+    ReadFuseConf: FnOnce() -> std::io::Result<String>,
+{
+    let affected_mounts: Vec<(&str, &str, &str)> = config
+        .views
+        .iter()
+        .filter(|view| access_policy_requires_allow_other(config.effective_view_access(view)))
+        .map(|view| ("view", view.id.as_str(), view.mount.as_str()))
+        .chain(
+            config
+                .reflections
+                .iter()
+                .filter(|reflection| {
+                    access_policy_requires_allow_other(
+                        config.effective_reflection_access(reflection),
+                    )
+                })
+                .map(|reflection| {
+                    (
+                        "reflection",
+                        reflection.id.as_str(),
+                        reflection.mount.as_str(),
+                    )
+                }),
+        )
+        .collect();
+
+    if affected_mounts.is_empty() {
+        return Ok(());
+    }
+
+    let process_status = read_status()?;
+    let effective_uid = effective_uid_from_proc_status(&process_status).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "could not determine the effective UID from /proc/self/status",
+        )
+    })?;
+
+    if effective_uid == 0 {
+        return Ok(());
+    }
+
+    let mount_list = affected_mounts
+        .iter()
+        .map(|(kind, id, mount)| format!("  - {kind} '{id}' at '{mount}'"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let fuse_conf = read_fuse_conf().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "Cannot start or reload this configuration: these mounts require FUSE \
+                 allow_other, but /etc/fuse.conf could not be read ({error}). Add an \
+                 uncommented 'user_allow_other' line to /etc/fuse.conf, or change their \
+                 effective access policies to 'owner' or 'root-and-owner'.\n\
+                 Affected mounts:\n{mount_list}"
+            ),
+        )
+    })?;
+
+    if !fuse_conf_has_user_allow_other(&fuse_conf) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Cannot start or reload this configuration: these mounts require FUSE \
+                 allow_other, but /etc/fuse.conf does not contain an active \
+                 'user_allow_other' directive. Add an uncommented 'user_allow_other' \
+                 line to /etc/fuse.conf and restart JPC, or change their effective \
+                 access policies to 'owner' or 'root-and-owner'.\n\
+                 Affected mounts:\n{mount_list}"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn mount_view(
     view_id: &str,
     mount: &std::path::Path,
     filesystem: filesystem::ViewFilesystem,
     access: config::AccessPolicy,
 ) -> std::io::Result<(filesystem::ViewFilesystem, fuser::BackgroundSession)> {
+    validate_allow_other_prerequisite(view_id, mount, &access)?;
+
     if !mount.exists() {
         tracing::warn!(
             "Mountpoint '{}' does not exist; creating it.",
@@ -1042,6 +1213,10 @@ pub async fn reload_full(
     force: bool,
 ) -> Result<ReloadResult, Box<dyn std::error::Error + Send + Sync>> {
     let new_config = load_reload_config_blocking(config_path).await?;
+    if apply {
+        validate_config_allow_other_prerequisite(&new_config)?;
+    }
+
     let session_poll_apis = if apply {
         crate::playback_gate::ensure_configured()?;
         new_config
@@ -2879,5 +3054,187 @@ mod tests {
             diff.removed[0].1,
             std::path::PathBuf::from("media/removed.mkv")
         );
+    }
+}
+
+#[cfg(test)]
+mod allow_other_prerequisite_tests {
+    use super::{
+        access_policy_requires_allow_other, effective_uid_from_proc_status,
+        fuse_conf_has_user_allow_other, validate_config_allow_other_prerequisite_with,
+    };
+    use crate::config::{AccessPolicy, AccessPreset, AccessUsers, Config};
+    use std::cell::Cell;
+
+    fn sample_config() -> Config {
+        serde_yaml::from_str(include_str!("../config.sample.yaml"))
+            .expect("sample configuration should deserialize")
+    }
+
+    fn non_root_status() -> String {
+        "Name:\ttest\nUid:\t1000\t1000\t1000\t1000\n".to_owned()
+    }
+
+    #[test]
+    fn detects_active_user_allow_other_directive() {
+        assert!(fuse_conf_has_user_allow_other("user_allow_other\n"));
+        assert!(fuse_conf_has_user_allow_other("  user_allow_other  \n"));
+        assert!(fuse_conf_has_user_allow_other(
+            "user_allow_other # permit non-root mounts\n"
+        ));
+    }
+
+    #[test]
+    fn ignores_commented_or_nonmatching_directives() {
+        assert!(!fuse_conf_has_user_allow_other("#user_allow_other\n"));
+        assert!(!fuse_conf_has_user_allow_other("  # user_allow_other\n"));
+        assert!(!fuse_conf_has_user_allow_other("not_user_allow_other\n"));
+        assert!(!fuse_conf_has_user_allow_other(""));
+    }
+
+    #[test]
+    fn parses_effective_uid_from_proc_status() {
+        let status = "Name:\ttest\nUid:\t1000\t1001\t1002\t1003\n";
+        assert_eq!(effective_uid_from_proc_status(status), Some(1001));
+        assert_eq!(effective_uid_from_proc_status("Name:\ttest\n"), None);
+    }
+
+    #[test]
+    fn identifies_policies_that_require_allow_other() {
+        assert!(access_policy_requires_allow_other(&AccessPolicy::default()));
+        assert!(access_policy_requires_allow_other(&AccessPolicy::Preset(
+            AccessPreset::All
+        )));
+        assert!(access_policy_requires_allow_other(&AccessPolicy::Users(
+            AccessUsers { users: vec![1000] }
+        )));
+
+        assert!(!access_policy_requires_allow_other(&AccessPolicy::Preset(
+            AccessPreset::Owner
+        )));
+        assert!(!access_policy_requires_allow_other(&AccessPolicy::Preset(
+            AccessPreset::RootAndOwner
+        )));
+    }
+
+    #[test]
+    fn skips_system_file_reads_when_no_mount_requires_allow_other() {
+        let mut config = sample_config();
+        config.access = AccessPolicy::Preset(AccessPreset::Owner);
+
+        let status_read = Cell::new(false);
+        let fuse_read = Cell::new(false);
+
+        let result = validate_config_allow_other_prerequisite_with(
+            &config,
+            || {
+                status_read.set(true);
+                Ok(non_root_status())
+            },
+            || {
+                fuse_read.set(true);
+                Ok(String::new())
+            },
+        );
+
+        assert!(result.is_ok());
+        assert!(!status_read.get());
+        assert!(!fuse_read.get());
+    }
+
+    #[test]
+    fn root_skips_fuse_conf_check() {
+        let config = sample_config();
+        let fuse_read = Cell::new(false);
+
+        let result = validate_config_allow_other_prerequisite_with(
+            &config,
+            || Ok("Name:\ttest\nUid:\t0\t0\t0\t0\n".to_owned()),
+            || {
+                fuse_read.set(true);
+                Ok(String::new())
+            },
+        );
+
+        assert!(result.is_ok());
+        assert!(!fuse_read.get());
+    }
+
+    #[test]
+    fn reports_all_affected_mounts_when_directive_is_missing() {
+        let config = sample_config();
+
+        let error = validate_config_allow_other_prerequisite_with(
+            &config,
+            || Ok(non_root_status()),
+            || Ok("# user_allow_other\n".to_owned()),
+        )
+        .expect_err("missing directive should fail");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let message = error.to_string();
+        assert!(message.contains("view 'view_secondary'"));
+        assert!(message.contains("reflection 'reflect_exfat'"));
+        assert!(message.contains("user_allow_other"));
+    }
+
+    #[test]
+    fn checks_users_policy_and_accepts_active_directive() {
+        let mut config = sample_config();
+        config.access = AccessPolicy::Users(AccessUsers { users: vec![1000] });
+
+        let result = validate_config_allow_other_prerequisite_with(
+            &config,
+            || Ok(non_root_status()),
+            || Ok("user_allow_other\n".to_owned()),
+        );
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn effective_restrictive_overrides_remove_mounts_from_preflight() {
+        let mut config = sample_config();
+        config.access = AccessPolicy::Preset(AccessPreset::All);
+        config.views[0].access = Some(AccessPolicy::Preset(AccessPreset::Owner));
+        config.reflections[0].access = Some(AccessPolicy::Preset(AccessPreset::RootAndOwner));
+
+        let status_read = Cell::new(false);
+        let fuse_read = Cell::new(false);
+
+        let result = validate_config_allow_other_prerequisite_with(
+            &config,
+            || {
+                status_read.set(true);
+                Ok(non_root_status())
+            },
+            || {
+                fuse_read.set(true);
+                Ok(String::new())
+            },
+        );
+
+        assert!(result.is_ok());
+        assert!(!status_read.get());
+        assert!(!fuse_read.get());
+    }
+
+    #[test]
+    fn effective_users_override_still_requires_allow_other() {
+        let mut config = sample_config();
+        config.access = AccessPolicy::Preset(AccessPreset::Owner);
+        config.views[0].access = Some(AccessPolicy::Users(AccessUsers { users: vec![1000] }));
+
+        let error = validate_config_allow_other_prerequisite_with(
+            &config,
+            || Ok(non_root_status()),
+            || Ok(String::new()),
+        )
+        .expect_err("users override still requires allow_other");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("view 'view_secondary'"));
+        assert!(!error.to_string().contains("reflection 'reflect_exfat'"));
     }
 }

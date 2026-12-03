@@ -524,3 +524,195 @@ impl RuntimeStatus {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn runtime_status() -> RuntimeStatus {
+        RuntimeStatus::new(Arc::new(Mutex::new(crate::io_stats::IoStats::default())))
+    }
+
+    #[test]
+    fn namespace_scans_are_sorted_and_replaced_by_target() {
+        let registry = new_namespace_scan_registry();
+
+        record_namespace_scan(
+            &registry,
+            "z-target",
+            "failed",
+            1,
+            2,
+            3,
+            Some("error".into()),
+        );
+        record_namespace_scan(&registry, "a-target", "succeeded", 10, 0, 0, None);
+        record_namespace_scan(&registry, "z-target", "succeeded", 20, 1, 0, None);
+
+        let scans = namespace_scan_statuses(&registry);
+        assert_eq!(scans.len(), 2);
+        assert_eq!(scans[0].target, "a-target");
+        assert_eq!(scans[1].target, "z-target");
+        assert_eq!(scans[1].outcome, "succeeded");
+        assert_eq!(scans[1].entries_discovered, 20);
+        assert_eq!(scans[1].skipped_entries, 1);
+        assert_eq!(scans[1].error, None);
+    }
+
+    #[test]
+    fn retain_namespace_scans_removes_inactive_targets() {
+        let status = runtime_status();
+        let registry = status.namespace_scan_registry();
+
+        record_namespace_scan(&registry, "active", "succeeded", 1, 0, 0, None);
+        record_namespace_scan(&registry, "removed", "failed", 2, 0, 0, None);
+
+        status.retain_namespace_scans(&HashSet::from(["active".to_string()]));
+
+        let scans = namespace_scan_statuses(&registry);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].target, "active");
+    }
+
+    #[test]
+    fn snapshot_dataset_preserves_success_time_and_clears_attempt_fields() {
+        let saved_at = Timestamp::now();
+        let dataset = SnapshotDatasetStatus::new(Some(saved_at));
+
+        assert_eq!(dataset.last_successful_save_at, Some(saved_at));
+        assert_eq!(dataset.last_attempt_at, None);
+        assert_eq!(dataset.last_attempt_outcome, None);
+        assert_eq!(dataset.last_attempt_message, None);
+
+        let empty = SnapshotDatasetStatus::new(None);
+        assert_eq!(empty.last_successful_save_at, None);
+    }
+
+    #[test]
+    fn cache_validation_attempt_records_outcome_without_resetting_counts() {
+        let mut status = runtime_status();
+        status.cache_validations.insert(
+            "cache-a".into(),
+            CacheValidationStatus {
+                checked_at: None,
+                files_checked: 12,
+                valid_files: 10,
+                invalid_files: 2,
+                missing_files: 1,
+                size_mismatches: 1,
+                modified_mismatches: 0,
+                unreadable_files: 0,
+                permission_errors: 0,
+                last_attempt_at: None,
+                last_attempt_outcome: None,
+                last_attempt_message: None,
+            },
+        );
+
+        status.record_cache_validation_attempt(
+            "cache-a",
+            "failed",
+            Some("validation error".into()),
+        );
+
+        let validation = &status.cache_validations["cache-a"];
+        assert_eq!(validation.files_checked, 12);
+        assert_eq!(validation.valid_files, 10);
+        assert_eq!(validation.invalid_files, 2);
+        assert_eq!(validation.last_attempt_outcome.as_deref(), Some("failed"));
+        assert_eq!(
+            validation.last_attempt_message.as_deref(),
+            Some("validation error")
+        );
+        assert!(validation.last_attempt_at.is_some());
+    }
+
+    #[test]
+    fn refresh_success_time_survives_later_failed_attempts() {
+        let mut status = runtime_status();
+
+        status.begin_refresh();
+        assert!(matches!(
+            status.refresh.as_ref().unwrap().outcome,
+            RefreshOutcome::Running
+        ));
+        assert!(status.refresh.as_ref().unwrap().last_completed_at.is_none());
+
+        status.finish_refresh(RefreshOutcome::Succeeded, None);
+        let successful_at = status.refresh.as_ref().unwrap().last_success_at;
+        assert!(successful_at.is_some());
+
+        for outcome in [RefreshOutcome::PartialFailure, RefreshOutcome::Interrupted] {
+            status.begin_refresh();
+            let refresh = status.refresh.as_ref().unwrap();
+            assert_eq!(refresh.last_success_at, successful_at);
+            assert!(refresh.last_completed_at.is_none());
+
+            status.finish_refresh(outcome, Some("not fully successful".into()));
+            let refresh = status.refresh.as_ref().unwrap();
+            assert_eq!(refresh.last_success_at, successful_at);
+            assert!(refresh.last_completed_at.is_some());
+            assert_eq!(refresh.message.as_deref(), Some("not fully successful"));
+        }
+    }
+
+    #[test]
+    fn reflection_updates_existing_entry_and_remove_is_idempotent() {
+        let mut status = runtime_status();
+
+        status.add_reflection("reflection-a", "/old", "master-old");
+        status.add_reflection("reflection-a", "/new", "master-new");
+
+        assert_eq!(status.reflections.len(), 1);
+        assert_eq!(status.reflections[0].mount, "/new");
+        assert_eq!(status.reflections[0].master, "master-new");
+        assert!(status.reflections[0].mounted);
+
+        status.remove_reflection("reflection-a");
+        status.remove_reflection("reflection-a");
+        assert!(status.reflections.is_empty());
+    }
+
+    #[test]
+    fn view_stats_update_only_matching_view() {
+        let mut status = runtime_status();
+        status.add_view("view-a", "/mount", "master", "cache");
+
+        status.update_view_stats("missing", 99, 99, 99);
+        assert_eq!(status.views[0].selected_count, 0);
+
+        status.update_view_stats("view-a", 10, 7, 12);
+        assert_eq!(status.views[0].selected_count, 10);
+        assert_eq!(status.views[0].cached_count, 7);
+        assert_eq!(status.views[0].actual_count, 12);
+    }
+
+    #[test]
+    fn status_serialization_uses_expected_enum_names_and_skips_internal_maps() {
+        let mut status = runtime_status();
+        status.state = ProcessState::Running;
+        status.reconciliation_blocked_by_deletion_limit = true;
+
+        let snapshot = status.snapshot();
+        let value = serde_json::to_value(snapshot).unwrap();
+
+        assert_eq!(value["state"], "Running");
+        assert!(
+            value
+                .get("reconciliation_blocked_by_deletion_limit")
+                .is_none()
+        );
+        assert!(value.get("cache_stats_errors").is_none());
+        assert!(value.get("cache_stats_last_success").is_none());
+
+        assert_eq!(
+            serde_json::to_value(RefreshOutcome::PartialFailure).unwrap(),
+            "partial_failure"
+        );
+        assert_eq!(
+            serde_json::to_value(MountCheckState::Warning).unwrap(),
+            "warning"
+        );
+    }
+}

@@ -39,7 +39,8 @@ masters:
     # has had no open files for a while (useful with a staging cache below).
     # availability:
     #   enabled: true
-    #   activation: on-read-miss
+    #   activation: [playback-match]
+    #   deactivation: [idle]
     #   wake:
     #     command: { program: "/usr/local/bin/wake-master" }
     #     automatic: always
@@ -72,7 +73,7 @@ caches:
 
 views:
   - id: view_secondary
-    mount: "./mount-secondary"
+    mount: "/mnt/jellyfin-secondary"
     master: jellyfin_main
     cache: cache_main
     cache_tiers: [cache_main, staging_main]
@@ -87,7 +88,7 @@ views:
 
 reflections:
   - id: reflect_exfat
-    mount: "./mount"
+    mount: "/mnt/jellyfin-reflection"
     master: jellyfin_main
     root: "/media/exfat"
     subpaths:

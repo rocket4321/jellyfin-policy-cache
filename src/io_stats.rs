@@ -201,3 +201,146 @@ impl IoStats {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared_stats() -> SharedIoStats {
+        Arc::new(Mutex::new(IoStats::default()))
+    }
+
+    #[test]
+    fn default_snapshot_contains_zero_values() {
+        let snapshot = IoStats::default().snapshot();
+
+        assert_eq!(snapshot.files_copied, 0);
+        assert_eq!(snapshot.bytes_copied, 0);
+        assert_eq!(snapshot.copy_time_ms, 0);
+        assert_eq!(snapshot.cache_reads, 0);
+        assert_eq!(snapshot.cache_read_bytes, 0);
+        assert_eq!(snapshot.cache_read_time_ms, 0);
+        assert_eq!(snapshot.master_reads, 0);
+        assert_eq!(snapshot.master_read_bytes, 0);
+        assert_eq!(snapshot.master_read_time_ms, 0);
+        assert_eq!(snapshot.copy_throughput_bytes_per_sec, 0.0);
+        assert_eq!(snapshot.cache_read_throughput_bytes_per_sec, 0.0);
+        assert_eq!(snapshot.master_read_throughput_bytes_per_sec, 0.0);
+        assert_eq!(snapshot.peak_active_copies, 0);
+        assert_eq!(snapshot.peak_active_cache_reads, 0);
+        assert_eq!(snapshot.peak_active_master_reads, 0);
+        assert_eq!(snapshot.copy_errors, 0);
+        assert_eq!(snapshot.cache_read_errors, 0);
+        assert_eq!(snapshot.master_read_errors, 0);
+    }
+
+    #[test]
+    fn snapshot_converts_durations_and_calculates_throughput() {
+        let stats = IoStats {
+            files_copied: 2,
+            bytes_copied: 2_000,
+            copy_time: Duration::from_secs(2),
+            cache_reads: 3,
+            cache_read_bytes: 6_000,
+            cache_read_time: Duration::from_millis(1_500),
+            master_reads: 4,
+            master_read_bytes: 12_000,
+            master_read_time: Duration::from_secs(3),
+            ..IoStats::default()
+        };
+
+        let snapshot = stats.snapshot();
+
+        assert_eq!(snapshot.files_copied, 2);
+        assert_eq!(snapshot.copy_time_ms, 2_000);
+        assert_eq!(snapshot.cache_read_time_ms, 1_500);
+        assert_eq!(snapshot.master_read_time_ms, 3_000);
+        assert_eq!(snapshot.copy_throughput_bytes_per_sec, 1_000.0);
+        assert_eq!(snapshot.cache_read_throughput_bytes_per_sec, 4_000.0);
+        assert_eq!(snapshot.master_read_throughput_bytes_per_sec, 4_000.0);
+    }
+
+    #[test]
+    fn zero_duration_produces_zero_throughput() {
+        let stats = IoStats {
+            bytes_copied: 100,
+            cache_read_bytes: 200,
+            master_read_bytes: 300,
+            ..IoStats::default()
+        };
+
+        let snapshot = stats.snapshot();
+
+        assert_eq!(snapshot.copy_throughput_bytes_per_sec, 0.0);
+        assert_eq!(snapshot.cache_read_throughput_bytes_per_sec, 0.0);
+        assert_eq!(snapshot.master_read_throughput_bytes_per_sec, 0.0);
+    }
+
+    #[test]
+    fn active_guards_update_independent_counters_and_peaks() {
+        let stats = shared_stats();
+
+        let copy_a = ActiveIoGuard::new(stats.clone(), ActiveIoKind::Copy);
+        let copy_b = ActiveIoGuard::new(stats.clone(), ActiveIoKind::Copy);
+        let cache = ActiveIoGuard::new(stats.clone(), ActiveIoKind::CacheRead);
+        let master = ActiveIoGuard::new(stats.clone(), ActiveIoKind::MasterRead);
+
+        {
+            let current = lock_stats(&stats);
+            assert_eq!(current.active_copies, 2);
+            assert_eq!(current.active_cache_reads, 1);
+            assert_eq!(current.active_master_reads, 1);
+            assert_eq!(current.peak_active_copies, 2);
+            assert_eq!(current.peak_active_cache_reads, 1);
+            assert_eq!(current.peak_active_master_reads, 1);
+        }
+
+        drop(copy_a);
+        drop(cache);
+        drop(master);
+
+        {
+            let current = lock_stats(&stats);
+            assert_eq!(current.active_copies, 1);
+            assert_eq!(current.active_cache_reads, 0);
+            assert_eq!(current.active_master_reads, 0);
+            assert_eq!(current.peak_active_copies, 2);
+            assert_eq!(current.peak_active_cache_reads, 1);
+            assert_eq!(current.peak_active_master_reads, 1);
+        }
+
+        drop(copy_b);
+
+        let current = lock_stats(&stats);
+        assert_eq!(current.active_copies, 0);
+        assert_eq!(current.active_cache_reads, 0);
+        assert_eq!(current.active_master_reads, 0);
+    }
+
+    #[test]
+    fn active_guard_drop_returns_counter_to_zero_and_preserves_peak() {
+        let stats = shared_stats();
+
+        {
+            let _guard = ActiveIoGuard::new(stats.clone(), ActiveIoKind::MasterRead);
+            assert_eq!(lock_stats(&stats).active_master_reads, 1);
+        }
+
+        let current = lock_stats(&stats);
+        assert_eq!(current.active_master_reads, 0);
+        assert_eq!(current.peak_active_master_reads, 1);
+    }
+
+    #[test]
+    fn sequential_guards_preserve_historical_peak() {
+        let stats = shared_stats();
+
+        for _ in 0..3 {
+            let _guard = ActiveIoGuard::new(stats.clone(), ActiveIoKind::CacheRead);
+        }
+
+        let current = lock_stats(&stats);
+        assert_eq!(current.active_cache_reads, 0);
+        assert_eq!(current.peak_active_cache_reads, 1);
+    }
+}

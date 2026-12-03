@@ -373,12 +373,17 @@ pub enum ManualCommandPolicy {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-#[derive(Default)]
-pub enum ActivationPolicy {
-    #[default]
-    Never,
+pub enum ActivationTrigger {
     BeforeOperation,
+    PlaybackMatch,
     OnReadMiss,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeactivationTrigger {
+    Idle,
+    AfterOperation,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -428,24 +433,14 @@ impl LifecycleCommandConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MasterAvailabilityConfig {
     pub enabled: bool,
-    pub activation: ActivationPolicy,
+    pub activation: Vec<ActivationTrigger>,
+    pub deactivation: Vec<DeactivationTrigger>,
     pub wake: Option<LifecycleCommandConfig>,
     pub shutdown: Option<LifecycleCommandConfig>,
-}
-
-impl Default for MasterAvailabilityConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            activation: ActivationPolicy::Never,
-            wake: None,
-            shutdown: None,
-        }
-    }
 }
 
 impl MasterAvailabilityConfig {
@@ -466,6 +461,14 @@ impl MasterAvailabilityConfig {
         }
 
         if let Some(shutdown) = &self.shutdown {
+            if shutdown.idle_delay.is_some()
+                && !self.deactivation.contains(&DeactivationTrigger::Idle)
+            {
+                return Err(
+                    "shutdown.idle_delay requires deactivation to include 'idle'".to_string(),
+                );
+            }
+
             if !matches!(shutdown.automatic, AutomaticCommandPolicy::Never) {
                 let wake_reactivates = self
                     .wake
@@ -599,7 +602,7 @@ fn default_cache_stats_ttl() -> String {
     "5s".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JellyfinConfig {
     pub url: String,
@@ -608,6 +611,18 @@ pub struct JellyfinConfig {
 
     #[serde(default)]
     pub request_timeout: Option<String>,
+}
+
+impl std::fmt::Debug for JellyfinConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JellyfinConfig")
+            .field("url", &self.url)
+            .field("api_key", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }
 
 impl JellyfinConfig {
@@ -1375,6 +1390,21 @@ pub enum ConfigError {
     #[error("invalid metrics configuration: {0}")]
     InvalidMetricsConfig(String),
 
+    #[error("invalid path for {object} field '{field}': '{path}': {reason}")]
+    InvalidConfiguredPath {
+        object: String,
+        field: &'static str,
+        path: String,
+        reason: &'static str,
+    },
+
+    #[error("master '{master_id}' has invalid Jellyfin {field}: {reason}")]
+    InvalidJellyfinConfig {
+        master_id: String,
+        field: &'static str,
+        reason: String,
+    },
+
     #[error("master '{master_id}' has invalid exclusion path '{path}': {reason}")]
     InvalidMasterExclusion {
         master_id: String,
@@ -1534,6 +1564,32 @@ fn is_mountpoint_in_mountinfo(path: &str, mounts: &str) -> bool {
     }
 
     false
+}
+
+fn validate_absolute_config_path(
+    object: String,
+    field: &'static str,
+    value: &str,
+) -> Result<(), ConfigError> {
+    let path = std::path::Path::new(value);
+    let reason = if !path.is_absolute() {
+        Some("must be an absolute path")
+    } else if value.contains('\0') {
+        Some("must not contain NUL bytes")
+    } else {
+        None
+    };
+
+    if let Some(reason) = reason {
+        return Err(ConfigError::InvalidConfiguredPath {
+            object,
+            field,
+            path: value.to_string(),
+            reason,
+        });
+    }
+
+    Ok(())
 }
 
 fn validate_name(kind: &'static str, name: &str) -> Result<(), ConfigError> {
@@ -1847,6 +1903,46 @@ impl Config {
 
             Self::validate_master_path_mappings(master)?;
 
+            let jellyfin_url = reqwest::Url::parse(&master.jellyfin.url).map_err(|error| {
+                ConfigError::InvalidJellyfinConfig {
+                    master_id: master.id.clone(),
+                    field: "url",
+                    reason: format!("must be a valid absolute URL: {error}"),
+                }
+            })?;
+
+            if !matches!(jellyfin_url.scheme(), "http" | "https") {
+                return Err(ConfigError::InvalidJellyfinConfig {
+                    master_id: master.id.clone(),
+                    field: "url",
+                    reason: "scheme must be 'http' or 'https'".to_string(),
+                });
+            }
+
+            if jellyfin_url.host_str().is_none() {
+                return Err(ConfigError::InvalidJellyfinConfig {
+                    master_id: master.id.clone(),
+                    field: "url",
+                    reason: "must include a host".to_string(),
+                });
+            }
+
+            if master.jellyfin.api_key.trim().is_empty() {
+                return Err(ConfigError::InvalidJellyfinConfig {
+                    master_id: master.id.clone(),
+                    field: "api_key",
+                    reason: "must not be empty or whitespace-only".to_string(),
+                });
+            }
+
+            if master.jellyfin.user_id.trim().is_empty() {
+                return Err(ConfigError::InvalidJellyfinConfig {
+                    master_id: master.id.clone(),
+                    field: "user_id",
+                    reason: "must not be empty or whitespace-only".to_string(),
+                });
+            }
+
             if let Some(value) = &master.jellyfin.request_timeout {
                 master
                     .jellyfin
@@ -1871,6 +1967,8 @@ impl Config {
         let mut cache_ids = std::collections::HashSet::new();
 
         for cache in &self.caches {
+            validate_absolute_config_path(format!("cache '{}'", cache.id), "path", &cache.path)?;
+
             if cache.id.is_empty() {
                 return Err(ConfigError::EmptyCacheId);
             }
@@ -1939,6 +2037,8 @@ impl Config {
         let mut view_ids = std::collections::HashSet::new();
 
         for view in &self.views {
+            validate_absolute_config_path(format!("view '{}'", view.id), "mount", &view.mount)?;
+
             if let Some(access) = &view.access {
                 access
                     .validate()
@@ -1983,29 +2083,6 @@ impl Config {
             }
             debug!("    Mount overlap checked.");
 
-            let mount = std::path::Path::new(&view.mount);
-            let mounted = is_mountpoint(mount).map_err(|error| ConfigError::MountCheckFailed {
-                view_name: view.id.clone(),
-                mount: view.mount.clone(),
-                error: error.to_string(),
-            })?;
-
-            if !mounted {
-                let access_path = if mount.exists() {
-                    mount
-                } else {
-                    mount.parent().unwrap_or(mount)
-                };
-
-                check_mount_access(access_path).map_err(|error| {
-                    ConfigError::ViewMountAccessDenied {
-                        view_name: view.id.clone(),
-                        mount: view.mount.clone(),
-                        error: error.to_string(),
-                    }
-                })?;
-            }
-
             if check_mounts {
                 debug!("    Checking mount path...");
                 let mount = std::path::Path::new(&view.mount);
@@ -2020,6 +2097,20 @@ impl Config {
                         mount: view.mount.clone(),
                     });
                 }
+
+                let access_path = if mount.exists() {
+                    mount
+                } else {
+                    mount.parent().unwrap_or(mount)
+                };
+
+                check_mount_access(access_path).map_err(|error| {
+                    ConfigError::ViewMountAccessDenied {
+                        view_name: view.id.clone(),
+                        mount: view.mount.clone(),
+                        error: error.to_string(),
+                    }
+                })?;
 
                 if mount.exists() {
                     if !mount.is_dir() {
@@ -2164,6 +2255,12 @@ impl Config {
         let mut reflection_ids = std::collections::HashSet::new();
 
         for reflection in &self.reflections {
+            validate_absolute_config_path(
+                format!("reflection '{}'", reflection.id),
+                "mount",
+                &reflection.mount,
+            )?;
+
             if let Some(access) = &reflection.access {
                 access
                     .validate()
@@ -2357,6 +2454,12 @@ impl Config {
             })?;
 
         if self.library_snapshots.enabled {
+            validate_absolute_config_path(
+                "library_snapshots".to_string(),
+                "path",
+                &self.library_snapshots.path,
+            )?;
+
             if snapshot_refresh_interval < std::time::Duration::from_secs(5 * 60) {
                 return Err(ConfigError::InvalidRefreshDuration {
                     field: "library_snapshots.refresh_interval".to_string(),
@@ -2743,9 +2846,29 @@ impl MasterConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessPolicy, AccessPreset, AccessUsers, Config, ConfigError};
+    use super::{AccessPolicy, AccessPreset, AccessUsers, Config, ConfigError, JellyfinConfig};
     use crate::config::MasterConfig;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn jellyfin_config_debug_redacts_api_key() {
+        let secret = "distinctive-secret-api-key";
+        let config = JellyfinConfig {
+            url: "http://127.0.0.1:8096".to_string(),
+            api_key: secret.to_string(),
+            user_id: "test-user".to_string(),
+            request_timeout: Some("30s".to_string()),
+        };
+
+        let debug = format!("{config:?}");
+
+        assert!(debug.contains("JellyfinConfig"));
+        assert!(debug.contains("http://127.0.0.1:8096"));
+        assert!(debug.contains("test-user"));
+        assert!(debug.contains("30s"));
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(secret));
+    }
 
     #[test]
     fn config_sample_yaml_deserializes() {
@@ -2756,6 +2879,180 @@ mod tests {
         config
             .validate_with_mount_checks(false)
             .expect("config.sample.yaml should pass configuration validation");
+    }
+
+    #[test]
+    fn configured_cache_path_must_be_absolute() {
+        let yaml = r#"
+masters: []
+caches:
+  - id: cache_main
+    path: ./cache
+views: []
+refresh:
+  interval: 1h
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(matches!(
+            config.validate_with_mount_checks(false),
+            Err(ConfigError::InvalidConfiguredPath {
+                object,
+                field: "path",
+                ..
+            }) if object == "cache 'cache_main'"
+        ));
+    }
+
+    #[test]
+    fn configured_view_mount_must_be_absolute() {
+        let yaml = r#"
+masters:
+  - id: test_master
+    type: jellyfin
+    jellyfin:
+      url: "http://127.0.0.1:8096"
+      api_key: "test"
+      user_id: "test-user"
+caches:
+  - id: cache_main
+    path: /tmp/cache-main
+views:
+  - id: test_view
+    mount: ./view
+    master: test_master
+    cache: cache_main
+    rules: []
+refresh:
+  interval: 1h
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(matches!(
+            config.validate_with_mount_checks(false),
+            Err(ConfigError::InvalidConfiguredPath {
+                object,
+                field: "mount",
+                ..
+            }) if object == "view 'test_view'"
+        ));
+    }
+
+    #[test]
+    fn configured_reflection_mount_must_be_absolute() {
+        let yaml = reflection_config_yaml("/mnt/media", "[]")
+            .replace("mount: /mnt/reflection", "mount: ./reflection");
+        let config: Config = serde_yaml::from_str(&yaml).unwrap();
+        assert!(matches!(
+            config.validate_with_mount_checks(false),
+            Err(ConfigError::InvalidConfiguredPath {
+                object,
+                field: "mount",
+                ..
+            }) if object == "reflection 'jellyfin_media'"
+        ));
+    }
+
+    #[test]
+    fn enabled_snapshot_path_must_be_absolute_but_disabled_default_is_valid() {
+        let relative_path_yaml = r#"
+masters: []
+caches: []
+views: []
+refresh:
+  interval: 1h
+library_snapshots:
+  enabled: true
+  path: ./snapshots
+  refresh_interval: 6h
+"#;
+        let config: Config = serde_yaml::from_str(relative_path_yaml).unwrap();
+        assert!(matches!(
+            config.validate_with_mount_checks(false),
+            Err(ConfigError::InvalidConfiguredPath {
+                object,
+                field: "path",
+                ..
+            }) if object == "library_snapshots"
+        ));
+
+        let disabled_yaml = r#"
+masters: []
+caches: []
+views: []
+refresh:
+  interval: 1h
+"#;
+        let config: Config = serde_yaml::from_str(disabled_yaml).unwrap();
+        assert_eq!(config.library_snapshots.path, "./snapshots");
+        assert!(config.validate_with_mount_checks(false).is_ok());
+    }
+
+    fn validate_test_jellyfin_settings(
+        url: &str,
+        api_key: &str,
+        user_id: &str,
+    ) -> Result<(), ConfigError> {
+        let yaml = format!(
+            r#"
+masters:
+  - id: test_master
+    type: jellyfin
+    jellyfin:
+      url: "{url}"
+      api_key: "{api_key}"
+      user_id: "{user_id}"
+caches: []
+views: []
+refresh:
+  interval: 1h
+"#
+        );
+        let config: Config = serde_yaml::from_str(&yaml).unwrap();
+        config.validate_with_mount_checks(false)
+    }
+
+    #[test]
+    fn jellyfin_url_requires_valid_http_or_https_url_with_host() {
+        for url in ["not-a-url", "ftp://example.com", "http://["] {
+            let error = validate_test_jellyfin_settings(url, "test-key", "test-user")
+                .expect_err("invalid Jellyfin URL should be rejected");
+            assert!(
+                matches!(
+                    &error,
+                    ConfigError::InvalidJellyfinConfig { field: "url", .. }
+                ),
+                "unexpected error for URL {url:?}: {error:?}"
+            );
+        }
+
+        assert!(
+            validate_test_jellyfin_settings(
+                "https://jellyfin.example.com:8920",
+                "test-key",
+                "test-user"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn jellyfin_api_key_and_user_id_must_not_be_blank() {
+        for (api_key, user_id, expected_field) in [
+            ("", "test-user", "api_key"),
+            ("   ", "test-user", "api_key"),
+            ("test-key", "", "user_id"),
+            ("test-key", "  ", "user_id"),
+        ] {
+            let error = validate_test_jellyfin_settings("http://127.0.0.1:8096", api_key, user_id)
+                .expect_err("blank Jellyfin credentials should be rejected");
+
+            assert!(matches!(
+                error,
+                ConfigError::InvalidJellyfinConfig { field, .. } if field == expected_field
+            ));
+            if !api_key.is_empty() {
+                assert!(!error.to_string().contains(api_key));
+            }
+        }
     }
 
     #[test]
@@ -4735,9 +5032,65 @@ refresh:
         ));
     }
 
+    #[test]
+    fn availability_trigger_lists_default_to_empty() {
+        let config: crate::config::MasterAvailabilityConfig =
+            serde_yaml::from_str("enabled: true\n").unwrap();
+
+        assert!(config.enabled);
+        assert!(config.activation.is_empty());
+        assert!(config.deactivation.is_empty());
+
+        let explicit_empty: crate::config::MasterAvailabilityConfig =
+            serde_yaml::from_str("enabled: true\nactivation: []\ndeactivation: []\n").unwrap();
+
+        assert!(explicit_empty.activation.is_empty());
+        assert!(explicit_empty.deactivation.is_empty());
+    }
+
+    #[test]
+    fn availability_trigger_lists_deserialize_independently() {
+        use crate::config::{ActivationTrigger, DeactivationTrigger};
+
+        let yaml = r#"
+enabled: true
+activation: [playback-match, on-read-miss]
+deactivation: [idle, after-operation]
+"#;
+        let config: crate::config::MasterAvailabilityConfig = serde_yaml::from_str(yaml).unwrap();
+
+        assert_eq!(
+            config.activation,
+            vec![
+                ActivationTrigger::PlaybackMatch,
+                ActivationTrigger::OnReadMiss,
+            ]
+        );
+        assert_eq!(
+            config.deactivation,
+            vec![
+                DeactivationTrigger::Idle,
+                DeactivationTrigger::AfterOperation,
+            ]
+        );
+    }
+
+    #[test]
+    fn availability_trigger_lists_reject_unknown_values() {
+        for yaml in [
+            "activation: [unknown-trigger]\n",
+            "deactivation: [unknown-trigger]\n",
+        ] {
+            assert!(
+                serde_yaml::from_str::<crate::config::MasterAvailabilityConfig>(yaml).is_err(),
+                "expected rejection for: {yaml}"
+            );
+        }
+    }
+
     fn idle_availability(automatic_wake: &str, automatic_shutdown: &str, idle: &str) -> String {
         format!(
-            "    availability:\n      enabled: true\n      activation: on-read-miss\n      wake:\n        command:\n          program: /bin/true\n        automatic: {automatic_wake}\n      shutdown:\n        command:\n          program: /bin/true\n        automatic: {automatic_shutdown}\n        idle_delay: {idle}\n"
+            "    availability:\n      enabled: true\n      activation: [on-read-miss]\n      deactivation: [idle]\n      wake:\n        command:\n          program: /bin/true\n        automatic: {automatic_wake}\n      shutdown:\n        command:\n          program: /bin/true\n        automatic: {automatic_shutdown}\n        idle_delay: {idle}\n"
         )
     }
 

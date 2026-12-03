@@ -1,0 +1,46 @@
+[Unit]
+Description=Jellyfin Policy Cache
+
+# Dependent Storage Locations for cache and snapshots 
+RequiresMountsFor=/media/ext2/jellyfin-policy-cache
+RequiresMountsFor=/media/ext2/jellyfin-policy-cache-snapshots
+After=media-ext2.mount
+
+# Dependent Services on JPC
+Before=jellyfin.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=300
+
+User=jellyfin-policy-cache
+Group=jellyfin-policy-cache
+
+WorkingDirectory=/etc/jellyfin-policy-cache/config
+
+#Environment="RUST_LOG=debug"
+
+ExecStartPre=-/bin/rm -f '/var/log/jellyfin-policy-cache/jellyfin-policy-cache.pid'
+ExecStart=/usr/local/bin/jellyfin-policy-cache \
+  --pid-file /var/log/jellyfin-policy-cache/jellyfin-policy-cache.pid \
+  --auto-unmount-stale \
+  --no-startup-refresh \
+  --status-socket /run/jellyfin-policy-cache/jellyfin-policy-cache.sock \
+  --log-file /var/log/jellyfin-policy-cache/jellyfin-policy-cache.log \
+  --http-listen 0.0.0.0:9876 \
+  --http-allowed-subnet 192.168.1.0/24
+
+RuntimeDirectory=jellyfin-policy-cache
+RuntimeDirectoryMode=0750
+LogsDirectory=jellyfin-policy-cache
+LogsDirectoryMode=0750
+
+Restart=on-failure
+RestartSec=5s
+
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target
+

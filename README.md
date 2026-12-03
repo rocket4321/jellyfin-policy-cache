@@ -248,6 +248,18 @@ access:
 
 Only the listed Linux UIDs are allowed. Root (UID 0) is always permitted with an explicit UID allowlist. The list must contain at least one UID. Group-based access rules are not supported.
 
+For non-root JPC processes, the `all` and explicit `users` policies require
+FUSE's `user_allow_other` setting. Ensure `/etc/fuse.conf` contains an
+uncommented line with exactly `user_allow_other`, then restart JPC. Without
+that setting, FUSE rejects mounts that request `allow_other`. The `owner` and
+`root-and-owner` presets do not require it.
+
+**Security note:** `access: all` allows any local user to access and read files
+exposed by the mount; it does not restrict access to the Jellyfin service
+account. Normal Unix file permission checks still apply to the files exposed
+through the mount. Use `owner`, `root-and-owner`, or an explicit UID allowlist
+when access should be restricted.
+
 Views and reflections can override the global policy with their own access setting. For example:
 
 ```yaml
@@ -284,7 +296,7 @@ masters:
 
     availability:
       enabled: false
-      activation: never
+      activation: []
 ```
 
 ### Master fields
@@ -364,6 +376,14 @@ cache_order:
 | `role` | No | `policy` (default) or `staging`; see [Staging caches](#staging-caches) |
 | `staging` | No | Staging-only settings; rejected on `policy` caches |
 
+**Filesystem permissions.** Newly created cache directories use mode `0700`;
+newly created cache files, including temporary copy files, use mode `0600`.
+This applies to both policy and staging caches. Existing cache directories
+and files are not automatically chmod'ed or migrated at startup.
+
+The configured cache root may be a symlink. Symlinked directories below the
+cache root are rejected when JPC creates or manages cache files.
+
 ### Staging caches
 
 A cache with `role: staging` holds files that are copied **on demand** while a
@@ -400,7 +420,7 @@ share one staging cache.
 
 1. A view checks its policy-cache tiers and staging cache before reading from the master. A reflection checks its configured staging cache; reflections do not use policy caches.
 2. For an uncached read on a **reflection with a configured staging cache**, JPC's playback gate can defer the master read while checking Jellyfin `/Sessions`. Views do not use the playback gate. A pending reflection read is eligible for playback-triggered activation only when the session's `NowPlayingItem.Path` exactly matches the requested Jellyfin path for the same master and `PlayState.IsPaused` is `false`.
-3. When a matching session is found, JPC can activate the master only if global availability and the master's availability are enabled and its activation policy is `on-read-miss`. A manual-offline override prevents automatic activation. Failed session polling does not authorize a master open.
+3. When a matching session is found, JPC can activate the master only if global availability and the master's availability are enabled and its activation triggers include `playback-match`. A manual-offline override prevents automatic activation. Failed session polling does not authorize a master open.
 4. Once the master is available, JPC opens the file and retains a master lease in the FUSE handle. A staging copy is started or joined only when a current, unpaused Jellyfin session for the same master has a `NowPlayingItem.Path` exactly matching the file's requested Jellyfin path. This staging authorization check also applies to ordinary FUSE reads; those reads are not deferred while waiting for a session. Staging begins only after the actual file size matches the indexed master-file size. The staging worker acquires a separate master lease for the duration of its copy.
 5. When the copy completes, open handles for the file are switched to the staged copy. Reads are positional, so the reading process is not interrupted. Reads already in progress against the master finish before the corresponding handle releases its master lease.
 6. Once all dependent file leases have been released, the master becomes eligible for automatic idle deactivation if JPC automatically activated it and automatic shutdown is enabled. The optional `shutdown.idle_delay` controls the grace period before deactivation. When omitted, the delay defaults to 60 seconds.
@@ -1032,9 +1052,17 @@ library_snapshots:
 
 When this section is explicitly supplied, `enabled` and `path` are required. Only `refresh_interval` has a field-level default.
 
+**Filesystem permissions.** Newly created snapshot directories use mode
+`0700`; newly created snapshot files and atomic temporary files use mode
+`0600`. This applies to library snapshots, namespace snapshots, and scan
+reports. Existing snapshot directories and files are left unchanged.
+
+Snapshot paths may traverse symlinked directories. JPC follows those
+symlinks and emits a warning when the creation path traverses a symlink.
+
 Snapshots allow the application to retain a library namespace for use when the master is unavailable, subject to snapshot validity and the configured master/path mapping identity.
 
-Staging-copy auto-refresh recovery: The optional `availability.auto_refresh_after_staging_copy` setting can retry a failed snapshot refresh after a qualifying `on-read-miss` activation and successful staging copy. Qualifying activations include ordinary uncached master opens and playback-gated reads on reflections when the playback poller actually wakes the master. The setting requires `library_snapshots.enabled: true` and uses `library_snapshots.refresh_interval` as its retry interval. See [Staging-copy auto-refresh recovery](#staging-copy-auto-refresh-recovery).
+Staging-copy auto-refresh recovery: The optional `availability.auto_refresh_after_staging_copy` setting can retry a failed snapshot refresh after a qualifying activation and successful staging copy. Qualifying activations include ordinary uncached master opens activated through `on-read-miss`, and playback-gated reads activated through `playback-match` when the playback poller actually wakes the master. The setting requires `library_snapshots.enabled: true` and uses `library_snapshots.refresh_interval` as its retry interval. See [Staging-copy auto-refresh recovery](#staging-copy-auto-refresh-recovery).
 
 ## 2.9 Library retry configuration
 
@@ -1143,7 +1171,7 @@ availability:
 | Field | Default | Description |
 |---|---|---|
 | `enabled` | `false` | Enables global availability orchestration |
-| `auto_refresh_after_staging_copy` | `false` | Enables failure-recovery snapshot refresh after a qualifying ordinary or playback-gated `on-read-miss` activation and successful staging copy |
+| `auto_refresh_after_staging_copy` | `false` | Enables failure-recovery snapshot refresh after a qualifying ordinary `on-read-miss` or playback-gated `playback-match` activation and successful staging copy |
 | `readiness.timeout` | `120s` | Maximum time allowed for readiness checks |
 | `readiness.poll_interval` | `2s` | Interval between readiness checks |
 | `readiness.filesystem.enabled` | `true` | Enables filesystem readiness checks |
@@ -1179,7 +1207,7 @@ masters:
 
     availability:
       enabled: true
-      activation: before-operation
+      activation: [before-operation]
 
       wake:
         command:
@@ -1225,15 +1253,19 @@ Lifecycle commands use the same structured `CommandSpec` format as readiness com
 
 Commands are executed directly without a shell. Arguments containing spaces should be represented as individual YAML list items. Do not combine a complete command line into a single string.
 
-### 2.12.2 Activation policies
+### 2.12.2 Activation triggers
 
-The activation policy determines when the application attempts to make an unavailable master available:
+Activation triggers independently determine when JPC attempts to make an unavailable master available. Configure a list containing any combination of these values. An empty list disables automatic activation.
 
-- `never`: do not automatically activate the master.
 - `before-operation`: before an operation that needs the master, attempt activation and wait for readiness. Operations that can be satisfied from cache do not require activation.
-- `on-read-miss`: permits activation for an ordinary master open that fails with `ENOENT`. It also permits playback-gated activation after a matching unpaused Jellyfin session authorizes a pending read. Other open errors do not trigger the ordinary read-miss policy.
+- `playback-match`: permit activation when a pending playback-gated read is authorized by a matching unpaused Jellyfin session. This trigger applies to reflections configured with a staging cache.
+- `on-read-miss`: permit activation when an ordinary master open fails with `ENOENT`. Other open errors do not trigger this activation.
 
-Activation policy controls the trigger for activation. The `automatic` and `manual` lifecycle command options below separately control whether configured wake or shutdown commands may run automatically or manually.
+  **Operational warning:** A Jellyfin library scan that accesses uncached files through a reflection can activate an offline master when that reflection has a staging cache configured. This occurs when an ordinary master open encounters `ENOENT` and the master's `on-read-miss` activation trigger is enabled. JPC can then run the configured automatic wake command, provided global and per-master availability are enabled. Take care when scheduling or manually initiating Jellyfin library scans if the master is expected to remain offline.
+
+The triggers are independent. For example, `activation: [playback-match, on-read-miss]` enables both playback-gated and ordinary read-miss activation. Neither requires the other.
+
+Activation triggers control when JPC attempts activation. The `automatic` and `manual` lifecycle command options below separately control whether configured wake or shutdown commands may run automatically or manually.
 
 **Playback-gated reads**
 
@@ -1247,7 +1279,7 @@ A matching session must:
 - Have a `NowPlayingItem.Path` exactly matching the requested Jellyfin path. 
 - Have `PlayState.IsPaused` set to `false`.
 
-A matching session can trigger automatic master activation only when global availability is enabled, the master's availability is enabled, and the master's activation policy is on-read-miss. The never and before-operation policies do not permit this playback-triggered activation. A manual-offline override also blocks it.
+A matching session can trigger automatic master activation only when global availability is enabled, the master's availability is enabled, and its activation triggers include `playback-match`. The `on-read-miss` and `before-operation` triggers do not enable playback-triggered activation. A manual-offline override also blocks it.
 
 If polling fails or no matching session is found, JPC does not treat that as authorization to open the master. Each pending read waits for at most the configured --playback-read-delay. The deferred read then completes with ETIMEDOUT if no matching session authorizes it before the deadline. A later read is a new request and receives a fresh wait.
 
@@ -1280,9 +1312,12 @@ continues without staging; it is not made to wait or fail because of the
 staging check. A later read can retry the check.
 
 This prevents background library scans and other non-playback access from
-starting staging copies. It does not prevent those operations from reading
-uncached master files normally. Session polling is authorization for staging,
-not a requirement for ordinary master access.
+starting staging copies. It does not prevent those operations from attempting
+to read uncached master files through the normal master-availability path.
+Depending on the configured activation triggers, those attempts can activate
+an offline master; in particular, see the `on-read-miss` operational warning
+in Section 2.12.2. Session polling is authorization for staging, not a
+requirement for ordinary master access.
 
 The `availability.auto_refresh_after_staging_copy` option is independent of
 this authorization rule. It controls whether a qualifying activation followed
@@ -1334,8 +1369,8 @@ The default automatic policy is `never`; the default manual policy is `enabled`.
 ### 2.12.4 Activation and deactivation behavior
 
 - Cached content can be served without activating an unavailable master.
-- Operations that require the master can trigger activation according to the configured activation policy.
-- `on-read-miss` allows a cache miss to trigger master activation.
+- Operations that require the master can trigger activation according to the configured activation triggers.
+- `on-read-miss` allows an uncached master open that returns `ENOENT` to trigger master activation.
 - Readiness checks determine whether the master is ready for use.
 - Deactivation waits for dependent file leases and handles to be released.
 - If dependent leases or handles do not release before the configured deactivation timeout, deactivation fails according to the configured timeout policy.
@@ -1346,7 +1381,7 @@ The global availability setting and the individual master's `availability.enable
 
 ### Staging-copy auto-refresh recovery
 
-The optional `availability.auto_refresh_after_staging_copy` setting enables a failure-recovery mechanism for library snapshot refreshes associated with qualifying `on-read-miss` master activation.
+The optional `availability.auto_refresh_after_staging_copy` setting enables a failure-recovery mechanism for library snapshot refreshes associated with qualifying ordinary `on-read-miss` activation or playback-gated `playback-match` activation. In either path, the activation must actually wake the master; a master that was already online does not qualify.
 
 It is disabled by default:
 
@@ -1384,16 +1419,16 @@ The retry interval begins when unavailability is first recorded. Repeated offlin
 **Qualifying activation paths**
 
 There are two qualifying paths:
-- Ordinary on-read-miss activation: An uncached master open encounters ENOENT and successfully activates the master through its on-read-miss policy.
-- Playback-gated activation on a reflection: A pending uncached read on a reflection with a configured staging cache is authorized by a matching unpaused Jellyfin session. The playback poller must actually wake the master. A gate bypass or a master that was already online does not qualify.
-  Views do not use the playback gate. Their qualifying path is ordinary on-read-miss activation.
+- Ordinary on-read-miss activation: An uncached master open encounters ENOENT and successfully activates the master through the `on-read-miss` activation trigger.
+- Playback-gated activation on a reflection: A pending uncached read on a reflection with a configured staging cache is authorized by a matching unpaused Jellyfin session. The master must have the `playback-match` activation trigger configured, and the playback poller must actually wake it. A gate bypass or a master that was already online does not qualify.
+  Views do not use the playback gate. Their qualifying path is activation through the `on-read-miss` trigger.
 
 **Eligibility and retry rules**
 
 The following rules apply:
 - A confirmed unavailable state must previously have been recorded during startup cache validation or periodic snapshot refresh. 
 - The previous unavailable observation or failed auto-refresh must have aged at least library_snapshots.refresh_interval. 
-- The master must subsequently be activated through one of the qualifying on-read-miss paths described above. 
+- The master must subsequently be activated through one of the qualifying activation paths described above. 
 - The staging copy must complete successfully before the auto-refresh is submitted. 
 - A normal master open that does not trigger activation, a cache hit, an unsuccessful staging copy, a playback-gate bypass, or an unrelated activation does not trigger this mechanism.
 
@@ -1413,7 +1448,7 @@ If the refresh fails, the failure is recorded for a later eligible retry. A refr
 
 - Global availability.enabled must be true.
 - The individual master's availability.enabled must be true.
-- The master must use activation: on-read-miss.
+- The master must include `on-read-miss` for the ordinary path or `playback-match` for the playback-gated path in its activation trigger list.
 - library_snapshots.enabled must be true.
 - library_snapshots.refresh_interval determines the minimum delay between eligible attempts.
 - availability.auto_refresh_after_staging_copy defaults to false.
@@ -1422,11 +1457,12 @@ The option does not change ordinary periodic refresh scheduling, library retry b
 
 ### Idle deactivation
 
-PC can automatically deactivate a master after its file leases have been released. This prevents the master from remaining powered on unnecessarily after playback or other operations have finished.
+JPC can automatically deactivate a master after its file leases have been released. This prevents the master from remaining powered on unnecessarily after playback or other operations have finished.
 
 ```yaml
 availability:
-  activation: on-read-miss
+  activation: [on-read-miss]
+  deactivation: [idle]
   wake:
     command: { program: "/usr/local/bin/wake-master" }
     automatic: always
@@ -1441,10 +1477,12 @@ The following conditions apply:
 - The global and individual master availability settings must be enabled. 
 - The master must have been automatically activated by JPC. A master that was already online independently is not automatically deactivated by this idle mechanism, even when shutdown.automatic is always. 
 - `shutdown.automatic` must be `always` or `when-started`. `never` disables automatic idle deactivation. 
-- A wake command with automatic: always must be configured so that JPC can automatically activate the master again when needed. 
+- A wake command with `automatic: always` must be configured so that JPC can automatically activate the master again when needed. 
 - All active file leases must be released before deactivation can begin. 
-- `shutdown.idle_delay` is optional and defaults to 60 seconds. When configured, it must be a valid positive duration. It specifies how long JPC waits after the master becomes idle before attempting deactivation. 
-- Automatic deactivation is delayed while a refresh is running, then performed after the ongoing refresh attempt finishes.
+- `shutdown.idle_delay` applies to the `idle` trigger. It is optional and defaults to 60 seconds. When configured, it must be a valid positive duration. It specifies how long JPC waits after the master becomes idle before attempting deactivation.
+- `after-operation` is an independent deactivation trigger. It requests shutdown as soon as the final active JPC lease is released, without a grace period.
+- Configure `deactivation: [idle]` for delayed idle deactivation, `deactivation: [after-operation]` for immediate post-operation deactivation, or `deactivation: [idle, after-operation]` to enable both. When both are configured, either trigger can initiate shutdown; `after-operation` does not wait for `shutdown.idle_delay`.
+- Automatic idle deactivation is delayed while a refresh is running, then performed after the ongoing refresh attempt finishes.
 
 After successful automatic deactivation, the master is offline without a manual-offline override, allowing a subsequent operation to activate it again.
 
@@ -1484,7 +1522,7 @@ masters:
     type: jellyfin
     availability:
       enabled: true
-      activation: before-operation
+      activation: [before-operation]
       wake:
         command:
           program: "/usr/local/bin/wake-master"
@@ -1508,13 +1546,20 @@ The example commands are placeholders; replace them with commands appropriate fo
 
 Commands use structured `program` and `args` fields. They are executed directly without a shell; each argument is passed separately.
 
-#### Activation policies
+#### Activation triggers
+
+Activation triggers are independent. Configure a list of any combination of
+the following values. An empty list disables automatic activation.
 
 | Value | Behavior |
 |---|---|
-| `never` | Do not automatically activate the master through the activation policy. |
 | `before-operation` | Ensure the master is ready before an operation that requires it. |
-| `on-read-miss` | Attempt activation when opening the master source returns `ENOENT`, or when a matching unpaused Jellyfin session authorizes a pending playback-gated read. Other open errors do not trigger the ordinary read-miss policy. |
+| `playback-match` | Activate the master when a pending playback-gated read is authorized by a matching unpaused Jellyfin session. |
+| `on-read-miss` | Attempt activation when opening the master source returns `ENOENT`. Other open errors do not trigger this activation. |
+
+For example, `activation: [playback-match, on-read-miss]` enables both
+playback-gated and ordinary read-miss activation. Neither trigger requires
+the other to be configured.
 
 #### Lifecycle command policies
 
@@ -1535,6 +1580,15 @@ Readiness defaults to a `120s` timeout and a `2s` polling interval. Filesystem c
 Deactivation defaults to a `30s` timeout. Currently, `deactivation.on_timeout` supports only `fail`. Shutdown is not considered successful merely because the shutdown command exited successfully: the application must also confirm that the master is offline.
 
 A shutdown is refused while active file leases remain. Once shutdown begins, the master is marked offline to block new activations while deactivation is in progress.
+
+The `idle` and `after-operation` deactivation triggers are independent.
+`idle` deactivates an automatically started master after its configured
+`shutdown.idle_delay` (60 seconds by default). `after-operation` requests
+shutdown as soon as the final active lease is released, without a grace
+period. If both are configured, either trigger can initiate deactivation;
+the `after-operation` trigger can therefore initiate shutdown before the
+idle delay expires. Configure `deactivation: []` to disable automatic
+deactivation triggers.
 
 ---
 
@@ -1854,8 +1908,8 @@ without a suffix (seconds). Zero, negative values, and durations greater than
 120 seconds are rejected. For example:
 
 ```bash
-jellyfin-policy-cache \\
-  --playback-read-delay 10s \\
+jellyfin-policy-cache \
+  --playback-read-delay 10s \
   --playback-poll-interval 5s
 ```
 
@@ -2886,6 +2940,57 @@ Example:
 
 The production service should use its configured systemd unit, configuration directory, runtime directory, and storage paths.
 
+The repository includes [`jpc-systemd.sample.service`](jpc-systemd.sample.service)
+as a starting point. Copy it to
+`/etc/systemd/system/jellyfin-policy-cache.service`, review every path, account,
+mount dependency, and network setting, then run `systemctl daemon-reload`.
+
+The sample uses `Type=notify` because JPC sends systemd a READY notification
+after its virtual filesystems have mounted. `WorkingDirectory` determines the
+default `config.yaml` location; with the sample, that is
+`/etc/jellyfin-policy-cache/config/config.yaml`. The sample also uses
+`RuntimeDirectory` for the status socket and `LogsDirectory` for its PID and
+log files. systemd creates those directories with the configured service
+account ownership.
+
+`Before=jellyfin.service` establishes ordering only; it does not by itself
+cause JPC to start when Jellyfin starts. If Jellyfin must require JPC, add a
+drop-in to the Jellyfin unit with `Requires=jellyfin-policy-cache.service`
+and `After=jellyfin-policy-cache.service`, then reload systemd. Adapt this
+dependency to the actual Jellyfin unit name and desired failure behavior.
+
+The sample enables the optional HTTP metrics listener on all IPv4 interfaces
+but restricts clients to the example `192.168.1.0/24` subnet. Change this to
+your intended interface and trusted subnet, or remove both HTTP options to
+disable the endpoint. See [Monitoring Logs and Metrics](#15-monitoring-logs-and-metrics)
+and [SECURITY.md](SECURITY.md) before exposing it.
+
+The service account configured by systemd's `User` and `Group` settings must
+own the cache and snapshot directories and their contents. It must also be
+able to traverse their parent directories.
+
+JPC applies restrictive permissions to newly created cache and snapshot
+content, but does not repair permissions on existing content at startup.
+Administrators upgrading from an earlier version should inspect and secure
+existing storage manually.
+
+For ordinary directory paths, the following commands set ownership and
+permissions recursively. First inspect the configured paths with `namei -l`.
+If a configured path is a symlink, resolve its target before applying these
+commands. Do not apply them to unrelated mount-point ancestors.
+
+```bash
+CACHE=/path/to/cache
+SNAPSHOTS=/path/to/snapshots
+OWNER=jellyfin-policy-cache:jellyfin-policy-cache
+
+sudo chown -R "$OWNER" "$CACHE" "$SNAPSHOTS"
+sudo find "$CACHE" "$SNAPSHOTS" -type d -exec chmod 0700 {} +
+sudo find "$CACHE" "$SNAPSHOTS" -type f -exec chmod 0600 {} +
+```
+
+Change `OWNER` to match the service account configured in the systemd unit.
+
 The runtime socket may therefore be different from the development default.
 
 Always check the service configuration for the actual `--status-socket` path before issuing commands.
@@ -2959,7 +3064,7 @@ When the master is unavailable:
 For an uncached read on a reflection with a staging cache, the playback
 gate can wait for a matching, unpaused Jellyfin `/Sessions` entry before
 attempting to access the master. If playback matches and availability is
-enabled with `activation: on-read-miss`, JPC can activate the master and retain
+enabled with the `playback-match` activation trigger, JPC can activate the master and retain
 a lease for the read. Views do not use the playback gate; they can still use
 the configured ordinary master-availability behavior, including
 `on-read-miss` activation. Neither mechanism makes uncached content available
@@ -2994,7 +3099,7 @@ To clear a manual-offline override, use `master online <id>` after the master is
 
 Availability orchestration must be enabled globally and for the individual master. Wake and shutdown commands must also permit the requested manual or automatic operation through their respective policies.
 
-For playback-gated read behavior, including session matching, activation requirements, and timeout handling, see Section 2.12.2, **Activation policies**.
+For playback-gated read behavior, including session matching, activation requirements, and timeout handling, see Section 2.12.2, **Activation triggers**.
 
 ---
 

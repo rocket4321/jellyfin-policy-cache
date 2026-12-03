@@ -3573,14 +3573,14 @@ async fn reload_policy_namespace_blocking(
 mod operation_lease_guard_tests {
     use super::*;
     use crate::config::{
-        ActivationPolicy, AvailabilityConfig, JellyfinConfig, MasterAvailabilityConfig,
+        ActivationTrigger, AvailabilityConfig, JellyfinConfig, MasterAvailabilityConfig,
         MasterConfig, MasterType,
     };
     use crate::master_availability::MasterAvailabilityManager;
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn test_master(policy: ActivationPolicy) -> MasterConfig {
+    fn test_master(triggers: Vec<ActivationTrigger>) -> MasterConfig {
         MasterConfig {
             id: "test".into(),
             master_type: MasterType::Jellyfin,
@@ -3593,7 +3593,7 @@ mod operation_lease_guard_tests {
             path_mappings: vec![],
             exclude: Vec::new(),
             availability: MasterAvailabilityConfig {
-                activation: policy,
+                activation: triggers,
                 ..Default::default()
             },
         }
@@ -3610,15 +3610,20 @@ mod operation_lease_guard_tests {
 
     #[test]
     fn before_operation_gate_matches_only_before_operation_policy() {
-        assert!(requires_before_operation_activation(
-            ActivationPolicy::BeforeOperation
-        ));
-        assert!(!requires_before_operation_activation(
-            ActivationPolicy::Never
-        ));
-        assert!(!requires_before_operation_activation(
-            ActivationPolicy::OnReadMiss
-        ));
+        assert!(requires_before_operation_activation(&[
+            ActivationTrigger::BeforeOperation
+        ]));
+        assert!(!requires_before_operation_activation(&[]));
+        assert!(!requires_before_operation_activation(&[
+            ActivationTrigger::OnReadMiss
+        ]));
+        assert!(!requires_before_operation_activation(&[
+            ActivationTrigger::PlaybackMatch
+        ]));
+        assert!(requires_before_operation_activation(&[
+            ActivationTrigger::OnReadMiss,
+            ActivationTrigger::BeforeOperation,
+        ]));
     }
 
     #[test]
@@ -3634,12 +3639,16 @@ mod operation_lease_guard_tests {
 
     #[tokio::test]
     async fn non_before_operation_policies_do_not_acquire_leases() {
-        for policy in [ActivationPolicy::Never, ActivationPolicy::OnReadMiss] {
+        for triggers in [
+            Vec::new(),
+            vec![ActivationTrigger::OnReadMiss],
+            vec![ActivationTrigger::PlaybackMatch],
+        ] {
             let manager = test_manager(false);
             let mut guard = OperationLeaseGuard::new(&manager);
 
             guard
-                .acquire_before_operation(&test_master(policy))
+                .acquire_before_operation(&test_master(triggers))
                 .await
                 .unwrap();
 
@@ -3654,7 +3663,7 @@ mod operation_lease_guard_tests {
         let mut guard = OperationLeaseGuard::new(&manager);
 
         let error = guard
-            .acquire_before_operation(&test_master(ActivationPolicy::BeforeOperation))
+            .acquire_before_operation(&test_master(vec![ActivationTrigger::BeforeOperation]))
             .await
             .unwrap_err();
 
@@ -3692,7 +3701,7 @@ mod operation_lease_guard_tests {
             }),
             ..Default::default()
         };
-        config.activation = ActivationPolicy::Never;
+        config.activation = Vec::new();
         manager.register_master("test", config, vec![]);
 
         let mut guard = OperationLeaseGuard::new(&manager);
@@ -3733,8 +3742,8 @@ mod operation_lease_guard_tests {
     }
 }
 
-fn requires_before_operation_activation(policy: config::ActivationPolicy) -> bool {
-    policy == config::ActivationPolicy::BeforeOperation
+fn requires_before_operation_activation(triggers: &[config::ActivationTrigger]) -> bool {
+    triggers.contains(&config::ActivationTrigger::BeforeOperation)
 }
 
 struct OperationLeaseGuard {
@@ -3764,7 +3773,7 @@ impl OperationLeaseGuard {
         &mut self,
         master: &config::MasterConfig,
     ) -> Result<(), String> {
-        if master.availability.activation != config::ActivationPolicy::BeforeOperation
+        if !requires_before_operation_activation(&master.availability.activation)
             || self.contains(&master.id)
         {
             return Ok(());
@@ -3856,7 +3865,7 @@ async fn handle_manual_refresh(
     let mut activation_failed_master_ids: HashSet<String> = HashSet::new();
 
     for master in &config.masters {
-        if requires_before_operation_activation(master.availability.activation) {
+        if requires_before_operation_activation(&master.availability.activation) {
             match operation_leases.acquire_before_operation(master).await {
                 Ok(()) => {}
                 Err(error) => {
@@ -3952,7 +3961,11 @@ async fn handle_manual_refresh(
 
         info!("Refreshing view '{}'.", runtime_view.application.view.id);
 
-        match runtime_view.application.update_library(library.clone()) {
+        match runtime_view
+            .application
+            .update_library_async(library.clone())
+            .await
+        {
             app::RefreshSelectionResult::Changed => {
                 info!(
                     "View '{}' selection changed; reloading FUSE namespace.",
@@ -4196,7 +4209,7 @@ async fn handle_validate_cache(
 
         let master = &runtime_view.application.master;
 
-        if requires_before_operation_activation(master.availability.activation)
+        if requires_before_operation_activation(&master.availability.activation)
             && !operation_leases.contains(&master.id)
             && !activation_failed_master_ids.contains(&master.id)
         {
@@ -4228,7 +4241,23 @@ async fn handle_validate_cache(
             continue;
         }
 
-        if !master.is_local_media_available() {
+        let master_for_availability = master.clone();
+        let local_media_available = match tokio::task::spawn_blocking(move || {
+            master_for_availability.is_local_media_available()
+        })
+        .await
+        {
+            Ok(available) => available,
+            Err(error) => {
+                error!(
+                    "Local media availability check failed for master '{}': {error}",
+                    master.id
+                );
+                false
+            }
+        };
+
+        if !local_media_available {
             warn!(
                 "Skipping cache validation for '{}': master '{}' local media is unavailable.",
                 cache_id, master.id
@@ -5683,6 +5712,8 @@ async fn handle_reload_full(
                     runtime_views.len(),
                     sessions.len()
                 );
+
+                staging::registry().prune_expired_failures_all();
             } else {
                 info!("Full reload completed as what-if; no runtime changes were made.");
             }
@@ -5766,6 +5797,8 @@ async fn handle_refresh_reflections_request(
     )
     .await;
 
+    staging::registry().prune_expired_failures_all();
+
     true
 }
 
@@ -5781,7 +5814,10 @@ fn build_session_poll_apis(
         .iter()
         .filter(|master| {
             master.availability.enabled
-                && master.availability.activation == config::ActivationPolicy::OnReadMiss
+                && master
+                    .availability
+                    .activation
+                    .contains(&config::ActivationTrigger::PlaybackMatch)
                 && config.reflections.iter().any(|reflection| {
                     reflection.master == master.id && reflection.staging_cache.is_some()
                 })
@@ -5797,6 +5833,95 @@ fn build_session_poll_apis(
                 })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod session_poll_api_tests {
+    use super::*;
+
+    fn test_config() -> Config {
+        serde_yaml::from_str(
+            r#"
+availability:
+  enabled: true
+masters:
+  - id: playback
+    type: jellyfin
+    jellyfin: &jellyfin
+      url: http://127.0.0.1:8096
+      api_key: test
+      user_id: test
+    availability:
+      enabled: true
+      activation: [playback-match]
+  - id: on-read-miss
+    type: jellyfin
+    jellyfin: *jellyfin
+    availability:
+      enabled: true
+      activation: [on-read-miss]
+  - id: before-operation
+    type: jellyfin
+    jellyfin: *jellyfin
+    availability:
+      enabled: true
+      activation: [before-operation]
+  - id: disabled
+    type: jellyfin
+    jellyfin: *jellyfin
+    availability:
+      enabled: false
+      activation: [playback-match]
+  - id: no-staging
+    type: jellyfin
+    jellyfin: *jellyfin
+    availability:
+      enabled: true
+      activation: [playback-match]
+caches: []
+views: []
+refresh: {}
+reflections:
+  - id: playback-reflection
+    mount: /mnt/playback
+    master: playback
+    root: /media
+    staging_cache: stage
+  - id: on-read-miss-reflection
+    mount: /mnt/on-read-miss
+    master: on-read-miss
+    root: /media
+    staging_cache: stage
+  - id: before-operation-reflection
+    mount: /mnt/before-operation
+    master: before-operation
+    root: /media
+    staging_cache: stage
+  - id: disabled-reflection
+    mount: /mnt/disabled
+    master: disabled
+    root: /media
+    staging_cache: stage
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn session_poll_apis_require_playback_match_and_staging() {
+        let mut config = test_config();
+
+        let poll_apis = build_session_poll_apis(&config).unwrap();
+        let master_ids: Vec<_> = poll_apis
+            .iter()
+            .map(|(master_id, _)| master_id.as_str())
+            .collect();
+
+        assert_eq!(master_ids, ["playback"]);
+
+        config.availability.enabled = false;
+        assert!(build_session_poll_apis(&config).unwrap().is_empty());
+    }
 }
 
 struct ReloadAdoptionContext<'a> {
@@ -6123,7 +6248,8 @@ async fn handle_snapshot_refresh(
 
         match runtime_view
             .application
-            .update_library(snapshot_refresh.library.clone())
+            .update_library_async(snapshot_refresh.library.clone())
+            .await
         {
             app::RefreshSelectionResult::MasterUnavailable => {
                 master_unavailable = true;
@@ -6357,6 +6483,11 @@ async fn main() -> Result<(), String> {
         }
     };
     info!("Configuration loaded.");
+
+    runtime::validate_config_allow_other_prerequisite(&config).map_err(|error| {
+        error!("FUSE allow_other preflight failed: {error}");
+        format!("FUSE allow_other preflight failed: {error}")
+    })?;
 
     // Load the HTTP metrics bearer token once at startup.
     // Token changes require a process restart; configuration reloads do not affect it.
@@ -7092,6 +7223,25 @@ async fn main() -> Result<(), String> {
                     status_guard.update_cache_validation(&application.cache.id, &validation_report);
                 }
 
+                let local_media_available = if !args.no_startup_refresh
+                    && scan_master_inventory
+                    && !config.share_cached_files_across_views
+                {
+                    let master_for_availability = application.master.clone();
+                    tokio::task::spawn_blocking(move || {
+                        master_for_availability.is_local_media_available()
+                    })
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "Local media availability check failed for master '{}': {error}",
+                            application.master.id
+                        )
+                    })?
+                } else {
+                    true
+                };
+
                 if args.no_startup_refresh {
                     info!(
                         "Skipping startup cache population for '{}'.",
@@ -7103,7 +7253,7 @@ async fn main() -> Result<(), String> {
                          is offline and no startup lease was acquired.",
                         application.cache.id, application.master.id
                     );
-                } else if !application.master.is_local_media_available() {
+                } else if !local_media_available {
                     warn!(
                         "Skipping startup cache population for '{}': master '{}' \
                          local media is unavailable.",
@@ -7446,6 +7596,27 @@ async fn main() -> Result<(), String> {
                         Err(error) => {
                             warn!("Idle deactivation of master '{master_id}' failed: {error}")
                         }
+                    }
+                }
+            }
+        }))
+    };
+
+    let _after_operation_supervisor = {
+        let manager = Arc::clone(&availability_manager);
+
+        AbortOnDrop::new(tokio::spawn(async move {
+            loop {
+                manager.wait_for_after_operation_notification().await;
+
+                for (master_id, result) in manager.deactivate_after_operation_masters().await {
+                    match result {
+                        Ok(()) => {
+                            info!("Master '{master_id}' deactivated after its final operation.")
+                        }
+                        Err(error) => warn!(
+                            "After-operation deactivation of master '{master_id}' failed: {error}"
+                        ),
                     }
                 }
             }
@@ -9215,13 +9386,52 @@ mod status_socket_regression_tests {
             },
         );
 
+        let retained_token = Arc::new(());
+        state
+            .in_progress
+            .insert("retained".to_string(), Arc::clone(&retained_token));
+        state
+            .in_progress
+            .insert("removed".to_string(), Arc::new(()));
+
         let configured_master_ids = HashSet::from(["retained".to_string()]);
 
         prune_auto_refresh_retry_records(&mut state, &configured_master_ids);
 
         assert!(state.records.contains_key("retained"));
         assert!(!state.records.contains_key("removed"));
+        assert!(
+            state
+                .in_progress
+                .get("retained")
+                .is_some_and(|token| Arc::ptr_eq(token, &retained_token))
+        );
         assert!(!state.in_progress.contains_key("removed"));
+    }
+
+    #[test]
+    fn repeated_master_unavailable_does_not_reset_retry_window() {
+        let master_id = "master";
+        let first_failure = std::time::Instant::now();
+        let repeated_failure = first_failure + Duration::from_secs(30);
+        let retry_interval = Duration::from_secs(60);
+        let mut state = AutoRefreshRetryState::default();
+
+        record_master_unavailable_if_unset(&mut state, master_id, first_failure);
+        record_master_unavailable_if_unset(&mut state, master_id, repeated_failure);
+
+        let Some(AutoRefreshRetryRecord::MasterUnavailable { failed_at }) =
+            state.records.get(master_id)
+        else {
+            panic!("expected a master-unavailable retry record");
+        };
+
+        assert_eq!(*failed_at, first_failure);
+        assert!(auto_refresh_retry_eligible(
+            state.records.get(master_id),
+            first_failure + retry_interval,
+            retry_interval,
+        ));
     }
 
     #[test]
@@ -9291,5 +9501,43 @@ mod status_socket_regression_tests {
         clear_auto_refresh_retry_after_periodic_success(&mut state, "master");
 
         assert!(!state.records.contains_key("master"));
+    }
+}
+
+#[cfg(test)]
+mod duration_helper_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn format_duration_handles_seconds_and_minutes() {
+        assert_eq!(format_duration(Duration::ZERO), "0s");
+        assert_eq!(format_duration(Duration::from_secs(59)), "59s");
+        assert_eq!(format_duration(Duration::from_secs(60)), "1m 0s");
+        assert_eq!(format_duration(Duration::from_secs(3599)), "59m 59s");
+    }
+
+    #[test]
+    fn format_duration_handles_hours_and_discards_seconds() {
+        assert_eq!(format_duration(Duration::from_secs(3600)), "1h 0m");
+        assert_eq!(format_duration(Duration::from_secs(3661)), "1h 1m");
+        assert_eq!(format_duration(Duration::from_secs(90061)), "25h 1m");
+    }
+
+    #[test]
+    fn scheduled_refresh_system_time_returns_none_for_zero_interval() {
+        assert!(scheduled_refresh_system_time(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn scheduled_refresh_system_time_adds_requested_interval() {
+        let interval = Duration::from_secs(300);
+        let before = SystemTime::now();
+
+        let deadline = scheduled_refresh_system_time(interval).unwrap();
+
+        let after = SystemTime::now();
+        assert!(deadline.duration_since(before).unwrap() >= interval);
+        assert!(deadline.duration_since(after).unwrap() <= interval);
     }
 }

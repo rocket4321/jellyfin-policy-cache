@@ -857,7 +857,7 @@ async fn poll_sessions_once(
                 global.matches_total.fetch_add(1, Ordering::Relaxed);
 
                 let activation_result = async {
-                    if !availability_manager.playback_read_activation_enabled(master_id)? {
+                    if !availability_manager.playback_match_activation_enabled(master_id)? {
                         return Err(DeferredReadError::AccessDenied(format!(
                             "Playback-triggered activation is disabled for master '{}'",
                             master_id
@@ -1808,7 +1808,7 @@ mod tests {
             "master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::Never,
+                activation: Vec::new(),
                 ..Default::default()
             },
             Vec::new(),
@@ -1983,7 +1983,8 @@ mod tests {
             "master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::OnReadMiss,
+                activation: vec![crate::config::ActivationTrigger::PlaybackMatch],
+                deactivation: Vec::new(),
                 wake: Some(crate::config::LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: "sh".into(),
@@ -2130,7 +2131,8 @@ mod tests {
             "master-added-after-startup",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::OnReadMiss,
+                activation: vec![crate::config::ActivationTrigger::PlaybackMatch],
+                deactivation: Vec::new(),
                 wake: Some(crate::config::LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: "mkdir".into(),
@@ -2378,7 +2380,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
             "mounted-test-master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::OnReadMiss,
+                activation: vec![crate::config::ActivationTrigger::PlaybackMatch],
                 wake: Some(crate::config::LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: wake_script.to_string_lossy().into_owned(),
@@ -2811,7 +2813,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
                 "live-mounted-master",
                 crate::config::MasterAvailabilityConfig {
                     enabled: true,
-                    activation: crate::config::ActivationPolicy::OnReadMiss,
+                    activation: vec![crate::config::ActivationTrigger::OnReadMiss],
                     wake: Some(crate::config::LifecycleCommandConfig {
                         command: crate::config::CommandSpec {
                             program: wake_script.to_string_lossy().into_owned(),
@@ -3182,7 +3184,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
                 "live-master",
                 crate::config::MasterAvailabilityConfig {
                     enabled: true,
-                    activation: crate::config::ActivationPolicy::OnReadMiss,
+                    activation: vec![crate::config::ActivationTrigger::OnReadMiss],
                     ..Default::default()
                 },
                 Vec::new(),

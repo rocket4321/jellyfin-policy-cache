@@ -2011,8 +2011,35 @@ impl Application {
         self.cache_selections = selections;
         self.rebuild_effective_cache_selections();
     }
+    #[cfg(test)]
     pub fn update_library(&mut self, library: MediaLibrary) -> RefreshSelectionResult {
-        if !self.master.is_local_media_available() {
+        let available = self.master.is_local_media_available();
+        self.update_library_with_availability(library, available)
+    }
+
+    pub async fn update_library_async(&mut self, library: MediaLibrary) -> RefreshSelectionResult {
+        let master = self.master.clone();
+        let available =
+            match tokio::task::spawn_blocking(move || master.is_local_media_available()).await {
+                Ok(available) => available,
+                Err(error) => {
+                    warn!(
+                        "Could not check local media availability for master '{}': {error}",
+                        self.master.id
+                    );
+                    false
+                }
+            };
+
+        self.update_library_with_availability(library, available)
+    }
+
+    fn update_library_with_availability(
+        &mut self,
+        library: MediaLibrary,
+        available: bool,
+    ) -> RefreshSelectionResult {
+        if !available {
             warn!(
                 "Master '{}' local media is unavailable; preserving current library and selection.",
                 self.master.id

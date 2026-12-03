@@ -915,17 +915,18 @@ fn release_open_file(
 }
 
 fn should_abort_open_after_activation_failure(
-    policy: crate::config::ActivationPolicy,
+    triggers: &[crate::config::ActivationTrigger],
     activation_failed: bool,
 ) -> bool {
-    policy == crate::config::ActivationPolicy::BeforeOperation && activation_failed
+    triggers.contains(&crate::config::ActivationTrigger::BeforeOperation) && activation_failed
 }
+
 fn resolve_source_unless_activation_failed<T>(
-    policy: crate::config::ActivationPolicy,
+    triggers: &[crate::config::ActivationTrigger],
     activation_failed: bool,
     resolve: impl FnOnce() -> T,
 ) -> Option<T> {
-    if should_abort_open_after_activation_failure(policy, activation_failed) {
+    if should_abort_open_after_activation_failure(triggers, activation_failed) {
         None
     } else {
         Some(resolve())
@@ -934,18 +935,23 @@ fn resolve_source_unless_activation_failed<T>(
 
 #[cfg(test)]
 fn should_activate_master_before_open(
-    policy: crate::config::ActivationPolicy,
+    triggers: &[crate::config::ActivationTrigger],
     state: ContentState,
 ) -> bool {
-    policy == crate::config::ActivationPolicy::BeforeOperation
+    triggers.contains(&crate::config::ActivationTrigger::BeforeOperation)
         && matches!(state, ContentState::Master | ContentState::Unavailable)
 }
 
 fn should_activate_master_on_read_miss(
-    policy: crate::config::ActivationPolicy,
+    triggers: &[crate::config::ActivationTrigger],
     source_error: fuser::Errno,
 ) -> bool {
-    policy == crate::config::ActivationPolicy::OnReadMiss && source_error == fuser::Errno::ENOENT
+    triggers.contains(&crate::config::ActivationTrigger::OnReadMiss)
+        && source_error == fuser::Errno::ENOENT
+}
+
+fn auto_refresh_eligible_after_activation(was_woken: bool, source_label: &str) -> bool {
+    was_woken && source_label == "master"
 }
 
 async fn acquire_playback_bypass_lease(
@@ -1668,12 +1674,12 @@ impl Filesystem for ViewFilesystem {
         let master_config = read_lock(&self.master, "ViewFilesystem.master").clone();
         let master_id = master_config.id.clone();
 
-        let activation_policy = if let Some((manager, runtime)) = &self.availability {
-            match runtime.block_on(manager.activation_policy_async(&master_id)) {
-                Ok(policy) => Some(policy),
+        let activation_triggers = if let Some((manager, runtime)) = &self.availability {
+            match runtime.block_on(manager.activation_triggers_async(&master_id)) {
+                Ok(triggers) => Some(triggers),
                 Err(error) => {
                     tracing::warn!(
-                        "Could not read activation policy for '{}': {}",
+                        "Could not read activation triggers for '{}': {}",
                         master_id,
                         error
                     );
@@ -1689,9 +1695,9 @@ impl Filesystem for ViewFilesystem {
         let mut before_operation_activation_failed = false;
         let mut before_operation_lease: Option<String> = None;
 
-        if let Some(policy) = activation_policy
-            && policy == crate::config::ActivationPolicy::BeforeOperation
-        {
+        if activation_triggers.as_deref().is_some_and(|triggers| {
+            triggers.contains(&crate::config::ActivationTrigger::BeforeOperation)
+        }) {
             let state = self.cached_or_unmapped_state_for(&node);
 
             if state.is_none()
@@ -1712,7 +1718,7 @@ impl Filesystem for ViewFilesystem {
         }
 
         let Some(source_result) = resolve_source_unless_activation_failed(
-            activation_policy.unwrap_or(crate::config::ActivationPolicy::Never),
+            activation_triggers.as_deref().unwrap_or(&[]),
             before_operation_activation_failed,
             || self.content_source_for_open(&node),
         ) else {
@@ -1746,13 +1752,14 @@ impl Filesystem for ViewFilesystem {
 
         let should_defer_playback_read = if source_label == "master"
             && self.staging_cache().is_some()
-            && activation_policy == Some(crate::config::ActivationPolicy::OnReadMiss)
-        {
+            && activation_triggers.as_deref().is_some_and(|triggers| {
+                triggers.contains(&crate::config::ActivationTrigger::PlaybackMatch)
+            }) {
             if let Some((manager, runtime)) = &self.availability {
                 let id = read_lock(&self.master, "ViewFilesystem.master").id.clone();
 
                 if manager
-                    .playback_read_activation_enabled(&id)
+                    .playback_match_activation_enabled(&id)
                     .unwrap_or(false)
                 {
                     let probe = runtime.block_on(async {
@@ -1896,7 +1903,6 @@ impl Filesystem for ViewFilesystem {
                 );
 
                 self.release_master_lease(master_lease.as_deref());
-                master_lease = None;
 
                 let source_error = if first_error.kind() == std::io::ErrorKind::NotFound {
                     fuser::Errno::ENOENT
@@ -1906,7 +1912,7 @@ impl Filesystem for ViewFilesystem {
 
                 let should_activate = source_label == "master"
                     && should_activate_master_on_read_miss(
-                        activation_policy.unwrap_or(crate::config::ActivationPolicy::Never),
+                        activation_triggers.as_deref().unwrap_or(&[]),
                         source_error,
                     );
 
@@ -1923,13 +1929,13 @@ impl Filesystem for ViewFilesystem {
                     return;
                 }
 
-                let activated_and_leased = if let Some((manager, runtime)) = &self.availability {
-                    match runtime
-                        .block_on(manager.ensure_online_and_acquire_lease(&master_id, false))
-                    {
-                        Ok(()) => {
+                let was_woken = if let Some((manager, runtime)) = &self.availability {
+                    match runtime.block_on(
+                        manager.ensure_online_and_acquire_lease_with_activation(&master_id, false),
+                    ) {
+                        Ok(was_woken) => {
                             master_lease = Some(master_id.clone());
-                            true
+                            was_woken
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -1937,17 +1943,14 @@ impl Filesystem for ViewFilesystem {
                                 master_id,
                                 error
                             );
-                            false
+                            reply.error(fuser::Errno::EIO);
+                            return;
                         }
                     }
                 } else {
-                    false
-                };
-
-                if !activated_and_leased {
                     reply.error(fuser::Errno::EIO);
                     return;
-                }
+                };
 
                 let retry_source = match self.content_source_for_open(&node) {
                     Ok(source) => source,
@@ -1963,7 +1966,8 @@ impl Filesystem for ViewFilesystem {
                     ContentSource::Master(path) => (path, "master"),
                 };
 
-                auto_refresh_eligible = source_label == "master";
+                auto_refresh_eligible =
+                    auto_refresh_eligible_after_activation(was_woken, source_label);
 
                 if source_label != "master" {
                     self.release_master_lease(master_lease.take().as_deref());
@@ -2974,7 +2978,7 @@ mod tests {
             "master",
             crate::config::MasterAvailabilityConfig {
                 enabled: true,
-                activation: crate::config::ActivationPolicy::OnReadMiss,
+                activation: vec![crate::config::ActivationTrigger::OnReadMiss],
                 ..Default::default()
             },
             Vec::new(),
@@ -5364,44 +5368,48 @@ mod tests {
 
     #[test]
     fn before_operation_activates_only_when_master_is_needed() {
-        use crate::config::ActivationPolicy;
+        use crate::config::ActivationTrigger;
 
         assert!(should_activate_master_before_open(
-            ActivationPolicy::BeforeOperation,
+            &[ActivationTrigger::BeforeOperation],
             ContentState::Master,
         ));
         assert!(should_activate_master_before_open(
-            ActivationPolicy::BeforeOperation,
+            &[ActivationTrigger::BeforeOperation],
             ContentState::Unavailable,
         ));
 
         assert!(!should_activate_master_before_open(
-            ActivationPolicy::BeforeOperation,
+            &[ActivationTrigger::BeforeOperation],
             ContentState::Cache,
         ));
         assert!(!should_activate_master_before_open(
-            ActivationPolicy::BeforeOperation,
+            &[ActivationTrigger::BeforeOperation],
             ContentState::NoMapping,
         ));
         assert!(!should_activate_master_before_open(
-            ActivationPolicy::Never,
+            &[],
             ContentState::Master,
         ));
         assert!(!should_activate_master_before_open(
-            ActivationPolicy::OnReadMiss,
+            &[ActivationTrigger::OnReadMiss],
+            ContentState::Unavailable,
+        ));
+        assert!(!should_activate_master_before_open(
+            &[ActivationTrigger::PlaybackMatch],
             ContentState::Unavailable,
         ));
     }
 
     #[test]
     fn before_operation_activation_failure_skips_source_resolution() {
-        use crate::config::ActivationPolicy;
+        use crate::config::ActivationTrigger;
         use std::cell::Cell;
 
         let called = Cell::new(false);
 
         let result = resolve_source_unless_activation_failed(
-            ActivationPolicy::BeforeOperation,
+            &[ActivationTrigger::BeforeOperation],
             true,
             || {
                 called.set(true);
@@ -5413,7 +5421,7 @@ mod tests {
         assert!(!called.get(), "source resolution must not run");
 
         let result = resolve_source_unless_activation_failed(
-            ActivationPolicy::BeforeOperation,
+            &[ActivationTrigger::BeforeOperation],
             false,
             || {
                 called.set(true);
@@ -5426,24 +5434,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_refresh_requires_actual_wake_and_master_retry() {
+        assert!(auto_refresh_eligible_after_activation(true, "master"));
+        assert!(!auto_refresh_eligible_after_activation(false, "master"));
+        assert!(!auto_refresh_eligible_after_activation(true, "cache"));
+        assert!(!auto_refresh_eligible_after_activation(false, "cache"));
+    }
+
+    #[test]
     fn on_read_miss_activates_only_after_enoent() {
-        use crate::config::ActivationPolicy;
+        use crate::config::ActivationTrigger;
 
         assert!(!should_activate_master_on_read_miss(
-            ActivationPolicy::OnReadMiss,
+            &[ActivationTrigger::OnReadMiss],
             fuser::Errno::EIO,
         ));
 
         assert!(should_activate_master_on_read_miss(
-            ActivationPolicy::OnReadMiss,
+            &[ActivationTrigger::OnReadMiss],
             fuser::Errno::ENOENT,
         ));
         assert!(!should_activate_master_on_read_miss(
-            ActivationPolicy::BeforeOperation,
+            &[ActivationTrigger::BeforeOperation],
             fuser::Errno::ENOENT,
         ));
         assert!(!should_activate_master_on_read_miss(
-            ActivationPolicy::Never,
+            &[ActivationTrigger::PlaybackMatch],
+            fuser::Errno::ENOENT,
+        ));
+        assert!(!should_activate_master_on_read_miss(
+            &[],
             fuser::Errno::ENOENT,
         ));
     }
@@ -5451,7 +5471,7 @@ mod tests {
     #[test]
     fn fuse_open_before_operation_activates_unavailable_master() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -5550,7 +5570,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -5621,7 +5641,7 @@ mod tests {
     #[test]
     fn fuse_open_before_operation_uses_cache_without_activating_master() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -5727,7 +5747,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -5801,7 +5821,7 @@ mod tests {
     #[test]
     fn fuse_open_on_read_miss_serializes_concurrent_file_opens() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -5904,7 +5924,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::OnReadMiss,
+                activation: vec![ActivationTrigger::OnReadMiss],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -5989,7 +6009,7 @@ mod tests {
     #[test]
     fn fuse_open_size_mismatch_uses_master_when_already_online() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -6095,7 +6115,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -6175,7 +6195,7 @@ mod tests {
     #[test]
     fn fuse_open_size_mismatch_master_fallback_open_failure_releases_lease() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -6284,7 +6304,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -6359,7 +6379,7 @@ mod tests {
     #[test]
     fn fuse_open_size_mismatch_cache_larger_uses_master_when_already_online() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -6463,7 +6483,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -6541,7 +6561,7 @@ mod tests {
     #[test]
     fn fuse_open_empty_cache_activates_unavailable_master() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -6656,7 +6676,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -6744,7 +6764,7 @@ mod tests {
     #[test]
     fn fuse_open_empty_cache_fails_when_availability_disabled() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -6849,7 +6869,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
@@ -7016,7 +7036,7 @@ mod tests {
     #[test]
     fn fuse_open_before_operation_aborts_when_activation_fails() {
         use crate::config::{
-            ActivationPolicy, AutomaticCommandPolicy, AvailabilityConfig,
+            ActivationTrigger, AutomaticCommandPolicy, AvailabilityConfig,
             FilesystemReadinessConfig, LifecycleCommandConfig, ManualCommandPolicy,
             MasterAvailabilityConfig, ReadinessConfig,
         };
@@ -7107,7 +7127,7 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: ActivationPolicy::BeforeOperation,
+                activation: vec![ActivationTrigger::BeforeOperation],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),

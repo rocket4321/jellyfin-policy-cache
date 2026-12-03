@@ -9,10 +9,81 @@ use std::{
     time::{Duration, Instant},
 };
 
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
 use crate::config::MasterConfig;
 
 const FORMAT_VERSION: u32 = 1;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_snapshot_directory(path: &Path) -> std::io::Result<()> {
+    let mut current = PathBuf::new();
+
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => current.push("/"),
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(name) => current.push(name),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "snapshot directory contains an unsupported path component",
+                ));
+            }
+        }
+
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                tracing::warn!(
+                    "Snapshot creation path traverses symlinked directory '{}'.",
+                    current.display()
+                );
+                if !fs::metadata(&current)?.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("snapshot path '{}' is not a directory", current.display()),
+                    ));
+                }
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("snapshot path '{}' is not a directory", current.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::DirBuilder::new().mode(0o700).create(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+
+                let metadata = fs::symlink_metadata(&current)?;
+                if metadata.file_type().is_symlink() {
+                    tracing::warn!(
+                        "Snapshot creation path traverses symlinked directory '{}'.",
+                        current.display()
+                    );
+                    if !fs::metadata(&current)?.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotADirectory,
+                            format!("snapshot path '{}' is not a directory", current.display()),
+                        ));
+                    }
+                } else if !metadata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("snapshot path '{}' is not a directory", current.display()),
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(())
+}
 
 type SnapshotResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -67,7 +138,7 @@ impl ScanLog {
         count: usize,
         error: Option<&str>,
     ) -> SnapshotResult<PathBuf> {
-        fs::create_dir_all(dir)?;
+        ensure_snapshot_directory(dir)?;
 
         let safe: String = self
             .target
@@ -92,7 +163,12 @@ impl ScanLog {
                 std::process::id()
             ));
 
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
                 Ok(file) => break (path, file),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
@@ -270,6 +346,7 @@ fn finish_scan_log<T>(
 
 fn write_snapshot_atomically(path: &Path, bytes: &[u8]) -> SnapshotResult<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_snapshot_directory(parent)?;
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
 
     let (temp_path, mut file) = loop {
@@ -283,6 +360,7 @@ fn write_snapshot_atomically(path: &Path, bytes: &[u8]) -> SnapshotResult<()> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temp_path)
         {
             Ok(file) => break (temp_path, file),
@@ -461,7 +539,6 @@ pub fn save_reflection(
     snapshot: &NamespaceSnapshot,
 ) -> SnapshotResult<()> {
     validate_reflection_snapshot(snapshot, master, root, subpaths)?;
-    fs::create_dir_all(base_dir)?;
 
     let path = reflection_snapshot_path(base_dir, reflection_id);
     let bytes = serde_json::to_vec_pretty(snapshot)?;
@@ -606,7 +683,6 @@ pub fn save_master(
     snapshot: &NamespaceSnapshot,
 ) -> SnapshotResult<()> {
     validate_master_snapshot(snapshot, master)?;
-    fs::create_dir_all(base_dir)?;
     let path = master_snapshot_path(base_dir, master);
     let bytes = serde_json::to_vec_pretty(snapshot)?;
 
@@ -2277,5 +2353,111 @@ mod tests {
         let result = finish_scan_log(result, &report, &report_dir, 42, &registry);
 
         assert_eq!(result.unwrap(), 42);
+    }
+
+    #[test]
+    fn new_namespace_snapshot_directory_and_file_have_restrictive_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("master");
+        fs::create_dir(&root).unwrap();
+        let master = test_master(&root);
+        let snapshot = scan(&master).unwrap();
+        let base_dir = temp.path().join("snapshots");
+
+        save_master(&base_dir, &master, &snapshot).unwrap();
+
+        let file = master_snapshot_path(&base_dir, &master);
+        assert_eq!(
+            fs::metadata(&base_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn namespace_snapshot_save_preserves_existing_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("master");
+        fs::create_dir(&root).unwrap();
+        let master = test_master(&root);
+        let snapshot = scan(&master).unwrap();
+        let base_dir = temp.path().join("snapshots");
+        fs::create_dir(&base_dir).unwrap();
+        fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o750)).unwrap();
+
+        save_master(&base_dir, &master, &snapshot).unwrap();
+
+        assert_eq!(
+            fs::metadata(&base_dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(master_snapshot_path(&base_dir, &master))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn namespace_snapshot_save_accepts_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("master");
+        fs::create_dir(&root).unwrap();
+        let master = test_master(&root);
+        let snapshot = scan(&master).unwrap();
+
+        let target = temp.path().join("actual-snapshots");
+        let alias = temp.path().join("snapshot-alias");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &alias).unwrap();
+
+        save_master(&alias, &master, &snapshot).unwrap();
+
+        assert!(master_snapshot_path(&target, &master).is_file());
+        assert!(
+            fs::symlink_metadata(&alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn scan_report_directory_and_file_have_restrictive_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let report_dir = temp.path().join("reports");
+        let report = ScanLog::new("test_master".to_string());
+
+        report.write(&report_dir, "SUCCESS", 0, None).unwrap();
+
+        let path = fs::read_dir(&report_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+
+        assert_eq!(
+            fs::metadata(&report_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
