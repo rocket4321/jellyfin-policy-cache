@@ -6,13 +6,16 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Tag must match Cargo.toml
         run: |
@@ -27,10 +30,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev pkg-config
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-about
         run: cargo install --locked --version 0.9.3 --features cli cargo-about
@@ -84,11 +86,12 @@ jobs:
           echo "===== Verify SHA-256 checksum ====="
           sha256sum --check "$checksum"
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: |
             jellyfin-policy-cache-*.tar.gz
             jellyfin-policy-cache-*.tar.gz.sha256
             THIRD-PARTY-LICENSES.html
           generate_release_notes: true
+
 
