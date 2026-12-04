@@ -1,12 +1,15 @@
+
 [Unit]
 Description=Jellyfin Policy Cache
 
-# Dependent Storage Locations for cache and snapshots 
-RequiresMountsFor=/media/ext2/jellyfin-policy-cache
-RequiresMountsFor=/media/ext2/jellyfin-policy-cache-snapshots
-After=media-ext2.mount
+# Replace these paths with the actual cache and snapshot locations.
+RequiresMountsFor=/var/lib/jellyfin-policy-cache/cache
+RequiresMountsFor=/var/lib/jellyfin-policy-cache/snapshots
 
-# Dependent Services on JPC
+# Add storage-specific mount dependencies where required.
+After=local-fs.target
+
+# Start before Jellyfin if Jellyfin depends on JPC mounts.
 Before=jellyfin.service
 
 [Service]
@@ -17,30 +20,55 @@ TimeoutStartSec=300
 User=jellyfin-policy-cache
 Group=jellyfin-policy-cache
 
-WorkingDirectory=/etc/jellyfin-policy-cache/config
+WorkingDirectory=/etc/jellyfin-policy-cache
 
-#Environment="RUST_LOG=debug"
+# Configuration should be readable by the service account but
+# writable only by administrators.
 
-ExecStartPre=-/bin/rm -f '/var/log/jellyfin-policy-cache/jellyfin-policy-cache.pid'
+ExecStartPre=-/bin/rm -f /var/log/jellyfin-policy-cache/jellyfin-policy-cache.pid
+
 ExecStart=/usr/local/bin/jellyfin-policy-cache \
   --pid-file /var/log/jellyfin-policy-cache/jellyfin-policy-cache.pid \
   --auto-unmount-stale \
   --no-startup-refresh \
   --status-socket /run/jellyfin-policy-cache/jellyfin-policy-cache.sock \
   --log-file /var/log/jellyfin-policy-cache/jellyfin-policy-cache.log \
-  --http-listen 0.0.0.0:9876 \
-  --http-allowed-subnet 192.168.1.0/24
+  --http-listen 192.0.2.10:9876 \
+  --http-allowed-subnet 192.0.2.0/24
 
 RuntimeDirectory=jellyfin-policy-cache
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0700
+
 LogsDirectory=jellyfin-policy-cache
 LogsDirectoryMode=0750
 
 Restart=on-failure
 RestartSec=5s
 
-PrivateTmp=false
+# Preserve the normal device namespace: JPC requires /dev/fuse.
+PrivateDevices=false
+
+# Conservative systemd hardening.
+# ProtectSystem=full leaves /var and configured storage writable,
+# while protecting system binaries and configuration from writes.
+ProtectSystem=full
+
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectHostname=true
+RestrictRealtime=true
+LockPersonality=true
+
+# Do not enable NoNewPrivileges without validating FUSE and
+# configured lifecycle helpers. See SECURITY.md.
+#
+# Do not enable ProtectHome blindly; deployments may use home paths.
+#
+# ProtectSystem=strict requires explicit ReadWritePaths for every
+# cache, snapshot, mount, log, PID, and other writable location.
 
 [Install]
 WantedBy=multi-user.target
+
 

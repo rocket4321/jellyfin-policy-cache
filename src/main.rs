@@ -9541,3 +9541,356 @@ mod duration_helper_tests {
         assert!(deadline.duration_since(after).unwrap() <= interval);
     }
 }
+
+#[cfg(test)]
+mod auto_refresh_deactivation_integration_tests {
+    use super::*;
+    use crate::config::{
+        ActivationTrigger, AvailabilityConfig, CommandSpec, DeactivationTrigger, JellyfinConfig,
+        LibraryRetryConfig, LibrarySnapshotConfig, LifecycleCommandConfig,
+        MasterAvailabilityConfig, MasterConfig, MasterType, PathMapping, ReadinessConfig,
+    };
+    use crate::master_availability::MasterAvailabilityManager;
+    use crate::status::{MasterStatus, SnapshotDatasetStatus};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum DeactivationMode {
+        AfterOperation,
+        Idle,
+        Both,
+    }
+
+    async fn run_lifecycle_case(
+        version: &str,
+        credentials: &serde_json::Value,
+        refresh_should_fail: bool,
+        mode: DeactivationMode,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let temporary = tempfile::tempdir()?;
+        let ready_path = temporary.path().join("master-ready");
+        let snapshot_path = temporary.path().join("snapshots");
+        let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
+        let mut api_key = credentials["api_key"]
+            .as_str()
+            .ok_or("API key missing")?
+            .to_owned();
+        if refresh_should_fail {
+            api_key.push_str("-invalid");
+        }
+
+        let mut deactivation = Vec::new();
+        if matches!(
+            mode,
+            DeactivationMode::AfterOperation | DeactivationMode::Both
+        ) {
+            deactivation.push(DeactivationTrigger::AfterOperation);
+        }
+        if matches!(mode, DeactivationMode::Idle | DeactivationMode::Both) {
+            deactivation.push(DeactivationTrigger::Idle);
+        }
+        let idle_delay = matches!(mode, DeactivationMode::Idle).then(|| "10ms".to_owned());
+        let command = |program: &str, args: Vec<String>| CommandSpec {
+            program: program.to_owned(),
+            args,
+        };
+        let lifecycle =
+            |program: &str, args: Vec<String>, idle_delay: Option<String>| LifecycleCommandConfig {
+                command: command(program, args),
+                timeout: "2s".into(),
+                automatic: crate::config::AutomaticCommandPolicy::Always,
+                manual: crate::config::ManualCommandPolicy::Disabled,
+                idle_delay,
+                ..Default::default()
+            };
+        let availability = MasterAvailabilityConfig {
+            enabled: true,
+            activation: vec![ActivationTrigger::BeforeOperation],
+            deactivation,
+            wake: Some(lifecycle(
+                "/bin/mkdir",
+                vec![ready_path.display().to_string()],
+                None,
+            )),
+            shutdown: Some(lifecycle(
+                "/bin/rmdir",
+                vec![ready_path.display().to_string()],
+                idle_delay,
+            )),
+        };
+        let master = MasterConfig {
+            id: "auto-refresh-live".into(),
+            master_type: MasterType::Jellyfin,
+            jellyfin: JellyfinConfig {
+                url: credentials["url"].as_str().ok_or("URL missing")?.to_owned(),
+                api_key,
+                user_id: credentials["user_id"]
+                    .as_str()
+                    .ok_or("user ID missing")?
+                    .to_owned(),
+                request_timeout: Some("15s".into()),
+            },
+            path_mappings: vec![PathMapping {
+                jellyfin: "/media".into(),
+                local: data_dir.join("media").display().to_string(),
+            }],
+            exclude: Vec::new(),
+            availability: availability.clone(),
+        };
+        let manager = Arc::new(MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled: true,
+            readiness: ReadinessConfig {
+                timeout: "2s".into(),
+                poll_interval: "5ms".into(),
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                command: Some(command(
+                    "/usr/bin/test",
+                    vec!["-e".into(), ready_path.display().to_string()],
+                )),
+            },
+            deactivation: crate::config::DeactivationConfig {
+                timeout: "2s".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        manager.register_master("auto-refresh-live", availability, vec![ready_path.clone()]);
+        manager
+            .ensure_online_and_acquire_lease("auto-refresh-live", false)
+            .await?;
+
+        let status = Arc::new(Mutex::new(status::RuntimeStatus::new(Arc::new(
+            std::sync::Mutex::new(io_stats::IoStats::default()),
+        ))));
+        status.lock().await.masters.push(MasterStatus {
+            id: "auto-refresh-live".into(),
+            library_source: "live".into(),
+            library_snapshot_saved_at: None,
+            availability_state: "available".into(),
+            manual_offline: false,
+            orchestrator_started: true,
+            last_transition_at: None,
+            last_detected_online: Some(true),
+            last_detected_at: None,
+            idle_seconds: None,
+            idle_deactivations: 0,
+            jellyfin_library_snapshot: SnapshotDatasetStatus::new(None),
+            master_metadata_snapshot: SnapshotDatasetStatus::new(None),
+        });
+
+        let snapshot_config = LibrarySnapshotConfig {
+            enabled: true,
+            path: snapshot_path.display().to_string(),
+            refresh_interval: "5m".into(),
+        };
+        let retry_config = LibraryRetryConfig {
+            initial_delay: "10ms".into(),
+            max_delay: "10ms".into(),
+            multiplier: 2.0,
+            max_attempts: 1,
+            timeout: "15s".into(),
+        };
+        let retry_interval = snapshot_config
+            .refresh_interval_duration()
+            .map_err(std::io::Error::other)?;
+        let retry_state = Arc::new(std::sync::Mutex::new(AutoRefreshRetryState::default()));
+        // This feature is failure recovery, not an initial refresh. Model a
+        // previously confirmed offline master whose retry interval has elapsed.
+        record_master_unavailable_if_unset(
+            &mut retry_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &master.id,
+            std::time::Instant::now() - retry_interval,
+        );
+        assert!(auto_refresh_retry_eligible(
+            retry_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .records
+                .get(&master.id),
+            std::time::Instant::now(),
+            retry_interval,
+        ));
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(2);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let callback = make_auto_refresh_callback(
+            &master,
+            &snapshot_config,
+            &retry_config,
+            true,
+            request_tx,
+            Arc::clone(&retry_state),
+        )
+        .ok_or("automatic refresh callback was not configured")?;
+        callback(Some(staging::MasterLeaseGuard::new(
+            Arc::clone(&manager),
+            tokio::runtime::Handle::current(),
+            master.id.clone(),
+        )));
+
+        let worker = tokio::spawn(run_auto_refresh_task(
+            request_rx,
+            refresh_tx,
+            Arc::clone(&manager),
+            true,
+            Arc::clone(&status),
+            Arc::clone(&retry_state),
+            shutdown_rx,
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let outcome = loop {
+            let state = status.lock().await;
+            let outcome = state
+                .masters
+                .iter()
+                .find(|item| item.id == master.id)
+                .and_then(|item| item.jellyfin_library_snapshot.last_attempt_outcome.clone());
+            drop(state);
+            if outcome.as_deref().is_some_and(|value| value != "running") {
+                break outcome.unwrap();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "automatic refresh did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        if refresh_should_fail {
+            assert_eq!(outcome, "failed", "invalid API key should fail refresh");
+            let state = status.lock().await;
+            let master_status = state
+                .masters
+                .iter()
+                .find(|item| item.id == master.id)
+                .unwrap();
+            assert_eq!(
+                master_status
+                    .master_metadata_snapshot
+                    .last_attempt_outcome
+                    .as_deref(),
+                Some("skipped")
+            );
+            assert!(
+                refresh_rx.try_recv().is_err(),
+                "failed refresh must not queue a snapshot"
+            );
+        } else {
+            assert_eq!(
+                outcome, "success",
+                "valid Jellyfin refresh should save snapshots"
+            );
+            let state = status.lock().await;
+            let master_status = state
+                .masters
+                .iter()
+                .find(|item| item.id == master.id)
+                .unwrap();
+            assert_eq!(
+                master_status
+                    .master_metadata_snapshot
+                    .last_attempt_outcome
+                    .as_deref(),
+                Some("success"),
+                "the local fixture inventory must also be snapshotted"
+            );
+            drop(state);
+            let refresh = tokio::time::timeout(Duration::from_secs(2), refresh_rx.recv())
+                .await?
+                .ok_or("successful refresh did not enqueue its snapshot")?;
+            assert_eq!(refresh.master_id, master.id);
+        }
+        let lease_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while manager.active_leases(&master.id).await? != 0 {
+            assert!(
+                tokio::time::Instant::now() < lease_deadline,
+                "automatic refresh did not release its master lease"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (deactivation_result, deactivation_worker) = match mode {
+            DeactivationMode::AfterOperation | DeactivationMode::Both => {
+                let worker_manager = Arc::clone(&manager);
+                let task = tokio::spawn(async move {
+                    worker_manager.wait_for_after_operation_notification().await;
+                    worker_manager.deactivate_after_operation_masters().await
+                });
+                (None, Some(task))
+            }
+            DeactivationMode::Idle => {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                (Some(manager.deactivate_idle_masters().await), None)
+            }
+        };
+
+        if let Some(task) = deactivation_worker {
+            let results = tokio::time::timeout(Duration::from_secs(3), task).await??;
+            assert_eq!(
+                results.len(),
+                1,
+                "final lease release should request one shutdown"
+            );
+            assert!(results[0].1.is_ok(), "shutdown failed: {:?}", results[0].1);
+        }
+        if let Some(results) = deactivation_result {
+            assert_eq!(results.len(), 1, "idle delay should permit one shutdown");
+            assert!(results[0].1.is_ok(), "shutdown failed: {:?}", results[0].1);
+        }
+        assert!(!ready_path.exists(), "master shutdown command did not run");
+        let statuses = manager.statuses().await;
+        assert_eq!(statuses[0].idle_deactivations, 1);
+
+        shutdown_tx.send(true)?;
+        tokio::time::timeout(Duration::from_secs(2), worker).await??;
+        eprintln!(
+            "  auto-refresh {} / {:?} / deactivation: PASS ({version})",
+            if refresh_should_fail {
+                "failure"
+            } else {
+                "success"
+            },
+            match mode {
+                DeactivationMode::AfterOperation => "after-operation",
+                DeactivationMode::Idle => "idle",
+                DeactivationMode::Both => "both",
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a provisioned live Jellyfin integration-test server"]
+    async fn live_jellyfin_auto_refresh_deactivation_lifecycle()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
+        let selected_version = std::env::var("JPC_JELLYFIN_VERSION").ok();
+        let versions =
+            crate::jellyfin_test_support::selected_versions(selected_version.as_deref())?;
+
+        for version in versions {
+            let credentials: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                data_dir.join(format!("credentials-{version}.json")),
+            )?)?;
+            for (fail, mode) in [
+                (false, DeactivationMode::AfterOperation),
+                (true, DeactivationMode::AfterOperation),
+                (false, DeactivationMode::Idle),
+                (false, DeactivationMode::Both),
+            ] {
+                run_lifecycle_case(&version, &credentials, fail, mode).await?;
+            }
+        }
+        Ok(())
+    }
+}

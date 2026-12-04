@@ -2813,7 +2813,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
                 "live-mounted-master",
                 crate::config::MasterAvailabilityConfig {
                     enabled: true,
-                    activation: vec![crate::config::ActivationTrigger::OnReadMiss],
+                    activation: vec![crate::config::ActivationTrigger::PlaybackMatch],
                     wake: Some(crate::config::LifecycleCommandConfig {
                         command: crate::config::CommandSpec {
                             program: wake_script.to_string_lossy().into_owned(),
@@ -3184,7 +3184,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
                 "live-master",
                 crate::config::MasterAvailabilityConfig {
                     enabled: true,
-                    activation: vec![crate::config::ActivationTrigger::OnReadMiss],
+                    activation: vec![crate::config::ActivationTrigger::PlaybackMatch],
                     ..Default::default()
                 },
                 Vec::new(),
