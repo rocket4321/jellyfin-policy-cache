@@ -143,20 +143,46 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
 
-  cross-aarch64:
-    name: aarch64 build (informational)
-    runs-on: ubuntu-latest
-    # Linking libfuse for another architecture needs a cross sysroot. Until that
-    # is set up (or fuser is built without libfuse) this job only reports.
-    continue-on-error: true
+  build-aarch64:
+    name: native ARM64 build (Debian 12)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    container:
+      image: debian:12
     steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            fuse3 libfuse3-dev binutils file
+          rm -rf /var/lib/apt/lists/*
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           toolchain: 1.98.1
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
-        with:
-          tool: cross
-      - run: cross build --release --locked --target aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and smoke-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          rustc --version
+          cargo build --release --locked
 
+          binary=target/release/jellyfin-policy-cache
+          "$binary" --version
+          "$binary" --help >/dev/null
+          file "$binary"
+          readelf -h "$binary" | grep -q AArch64
 
+          max_glibc="$(readelf --version-info "$binary" |
+            grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
+            sort -Vu | tail -n 1)"
+          test -n "$max_glibc"
+          echo "Maximum required GLIBC: $max_glibc"
+          if dpkg --compare-versions "${max_glibc#GLIBC_}" gt 2.36; then
+            echo "::error::ARM64 binary requires $max_glibc; Debian 12 provides GLIBC 2.36"
+            exit 1
+          fi

@@ -1,4 +1,3 @@
-
 name: Release
 
 on:
@@ -9,11 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  build-x86_64:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -45,13 +41,15 @@ jobs:
           echo user_allow_other | sudo tee -a /etc/fuse.conf
           cargo test --locked
 
-      - name: Build, smoke-test, and package
+      - name: Build, smoke-test, and package x86-64
         run: |
+          set -euo pipefail
           cargo build --release --locked
 
           binary="target/release/jellyfin-policy-cache"
           "$binary" --version
           "$binary" --help > /dev/null
+          file "$binary"
 
           name="jellyfin-policy-cache-${GITHUB_REF_NAME}-x86_64-linux"
           archive="$name.tar.gz"
@@ -86,12 +84,153 @@ jobs:
           echo "===== Verify SHA-256 checksum ====="
           sha256sum --check "$checksum"
 
-      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+      - name: Upload x86-64 release assets and license report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          files: |
+          name: x86_64-release
+          path: |
             jellyfin-policy-cache-*.tar.gz
             jellyfin-policy-cache-*.tar.gz.sha256
             THIRD-PARTY-LICENSES.html
+          if-no-files-found: error
+
+  build-aarch64:
+    runs-on: ubuntu-24.04-arm
+    needs: build-x86_64
+    timeout-minutes: 45
+    container:
+      image: debian:12
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            fuse3 libfuse3-dev binutils file
+          rm -rf /var/lib/apt/lists/*
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: x86_64-release
+          path: release-assets
+
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build and smoke-test in Debian 12 ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          rustc --version
+          cargo build --release --locked
+
+          binary="target/release/jellyfin-policy-cache"
+          "$binary" --version
+          "$binary" --help >/dev/null
+          file "$binary"
+          readelf -h "$binary" | grep -q AArch64
+
+          max_glibc="$(readelf --version-info "$binary" |
+            grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
+            sort -Vu | tail -n 1)"
+          test -n "$max_glibc"
+          echo "Maximum required GLIBC: $max_glibc"
+          if dpkg --compare-versions "${max_glibc#GLIBC_}" gt 2.36; then
+            echo "::error::ARM64 binary requires $max_glibc; Debian 12 provides GLIBC 2.36"
+            exit 1
+          fi
+
+      - name: Package and verify ARM64 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/release/jellyfin-policy-cache"
+          name="jellyfin-policy-cache-${GITHUB_REF_NAME}-aarch64-linux"
+          archive="$name.tar.gz"
+          checksum="$archive.sha256"
+
+          test -s release-assets/THIRD-PARTY-LICENSES.html
+          mkdir -p "dist/$name"
+          cp "$binary" README.md config.sample.yaml "dist/$name/"
+          cp LICENSE CHANGELOG.md release-assets/THIRD-PARTY-LICENSES.html "dist/$name/"
+
+          tar -C dist -czf "$archive" "$name"
+          sha256sum "$archive" > "$checksum"
+
+          echo "===== Verify archive contents ====="
+          tar -tzf "$archive" | sort > actual.contents
+          printf '%s\n' \
+            "$name/" \
+            "$name/CHANGELOG.md" \
+            "$name/LICENSE" \
+            "$name/README.md" \
+            "$name/THIRD-PARTY-LICENSES.html" \
+            "$name/config.sample.yaml" \
+            "$name/jellyfin-policy-cache" \
+            | sort > expected.contents
+          diff -u expected.contents actual.contents
+
+          echo "===== Verify extracted ARM64 binary ====="
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf "$verify_dir" actual.contents expected.contents' EXIT
+          tar -xzf "$archive" -C "$verify_dir"
+          test -x "$verify_dir/$name/jellyfin-policy-cache"
+          file "$verify_dir/$name/jellyfin-policy-cache" | grep -q 'ARM aarch64'
+
+          echo "===== Verify SHA-256 checksum ====="
+          sha256sum --check "$checksum"
+
+      - name: Upload ARM64 release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aarch64-release
+          path: |
+            jellyfin-policy-cache-*.tar.gz
+            jellyfin-policy-cache-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-x86_64, build-aarch64]
+    permissions:
+      contents: write
+    steps:
+      - name: Download x86-64 release assets
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: x86_64-release
+          path: dist
+
+      - name: Download ARM64 release assets
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: aarch64-release
+          path: dist
+
+      - name: Verify release asset set
+        run: |
+          set -euo pipefail
+          # Require exactly one archive and checksum for each supported architecture.
+          test "$(find dist -maxdepth 1 -type f -name '*-x86_64-linux.tar.gz' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*-aarch64-linux.tar.gz' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*-x86_64-linux.tar.gz.sha256' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*-aarch64-linux.tar.gz.sha256' | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 2
+          test "$(find dist -maxdepth 1 -type f -name '*.tar.gz.sha256' | wc -l)" -eq 2
+          test -s dist/THIRD-PARTY-LICENSES.html
+          (cd dist && sha256sum --check ./*.tar.gz.sha256)
+
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/THIRD-PARTY-LICENSES.html
           generate_release_notes: true
-
-
