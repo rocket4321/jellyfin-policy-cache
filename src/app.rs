@@ -201,6 +201,17 @@ enum TierPlacementError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
+
+#[derive(Debug, Clone, Copy)]
+enum CacheItemOutcome {
+    PreExisting {
+        size: u64,
+    },
+    Copied {
+        size: u64,
+        elapsed: std::time::Duration,
+    },
+}
 pub struct Application {
     pub masters: HashMap<String, MasterConfig>,
     pub view: ViewConfig,
@@ -1062,6 +1073,8 @@ impl CacheOperations<'_> {
 
         let cache_ranks = self.build_cache_rank_map(&selections);
         let population_start = std::time::Instant::now();
+        let mut pre_existing_files = 0usize;
+        let mut failed_files = 0usize;
         let mut copied_files = 0usize;
         let mut copied_bytes = 0u64;
         let mut copied_time = std::time::Duration::ZERO;
@@ -1087,6 +1100,7 @@ impl CacheOperations<'_> {
             let item = &selection.selected;
 
             let Some(master) = self.masters.get(&selection.master_id) else {
+                failed_files += 1;
                 warn!(
                     "Skipped: {} (unknown master {})",
                     item.path, selection.master_id
@@ -1096,6 +1110,7 @@ impl CacheOperations<'_> {
 
             let Some(relative) = master.cache_relative_path(std::path::Path::new(&item.path))
             else {
+                failed_files += 1;
                 warn!("Skipped: {} (no relative cache path)", item.path);
                 continue;
             };
@@ -1148,6 +1163,7 @@ impl CacheOperations<'_> {
             );
 
             let Some(master) = self.masters.get(&selection.master_id) else {
+                failed_files += 1;
                 warn!(
                     "Skipped: {} (unknown master {})",
                     item.path, selection.master_id
@@ -1156,6 +1172,7 @@ impl CacheOperations<'_> {
             };
 
             let Some(source) = master.resolve_local_path(std::path::Path::new(&item.path)) else {
+                failed_files += 1;
                 warn!(
                     "Skipped: {} (no path mapping; master={})",
                     item.path, selection.master_id
@@ -1166,6 +1183,7 @@ impl CacheOperations<'_> {
             let metadata = match std::fs::metadata(&source) {
                 Ok(metadata) => metadata,
                 Err(error) => {
+                    failed_files += 1;
                     warn!(
                         "Skipped: {} (resolved path: {}; metadata error: {})",
                         item.path,
@@ -1177,6 +1195,7 @@ impl CacheOperations<'_> {
             };
 
             if !metadata.is_file() {
+                failed_files += 1;
                 warn!(
                     "Skipped: {} (resolved path: {}; not a regular file)",
                     item.path,
@@ -1199,17 +1218,25 @@ impl CacheOperations<'_> {
             });
 
             match result {
-                Ok((size, elapsed)) => {
+                Ok(CacheItemOutcome::PreExisting { size }) => {
+                    pre_existing_files += 1;
+                    debug!(
+                        "Already cached: {} ({} bytes, cache={})",
+                        item.path, size, tier.config.id
+                    );
+                }
+                Ok(CacheItemOutcome::Copied { size, elapsed }) => {
                     copied_files += 1;
                     copied_bytes += size;
                     copied_time += elapsed;
 
-                    info!(
-                        "Cached: {} ({} bytes, cache={})",
+                    debug!(
+                        "Added to cache: {} ({} bytes, cache={})",
                         item.path, size, tier.config.id
                     );
                 }
                 Err(TierPlacementError::Rejected(error)) => {
+                    failed_files += 1;
                     debug!(
                         "Cache '{}' rejected '{}': {}",
                         tier.config.id, item.path, error
@@ -1219,6 +1246,7 @@ impl CacheOperations<'_> {
                     if error.kind() == std::io::ErrorKind::Interrupted {
                         return Err(error);
                     }
+                    failed_files += 1;
                     warn!(
                         "Cache '{}' failed for '{}': {}",
                         tier.config.id, item.path, error
@@ -1235,8 +1263,10 @@ impl CacheOperations<'_> {
         }
 
         info!(
-            "Cache population I/O: cache='{}', {} files, {} bytes copied in {:?} ({:.2} MiB/s); total population time: {:?}",
+            "Cache population summary: cache='{}', pre_existing={}, failed={}, copied={} files ({} bytes in {:?}, {:.2} MiB/s); total population time: {:?}",
             tier.config.id,
+            pre_existing_files,
+            failed_files,
             copied_files,
             copied_bytes,
             copied_time,
@@ -1254,7 +1284,7 @@ impl CacheOperations<'_> {
     fn cache_item_with_count(
         &self,
         context: CacheItemContext<'_>,
-    ) -> Result<(u64, std::time::Duration), TierPlacementError> {
+    ) -> Result<CacheItemOutcome, TierPlacementError> {
         let CacheItemContext {
             tier,
             master,
@@ -1313,7 +1343,7 @@ impl CacheOperations<'_> {
             if cached_size == size
                 && crate::cache::modified_times_match(cached_modified, source_modified)
             {
-                return Ok((cached_size, std::time::Duration::ZERO));
+                return Ok(CacheItemOutcome::PreExisting { size: cached_size });
             }
 
             debug!("Cached file is stale: {}; planning replacement", item.path);
@@ -1491,7 +1521,10 @@ impl CacheOperations<'_> {
 
         *current_cache_size += copied_size;
 
-        Ok((copied_size, elapsed))
+        Ok(CacheItemOutcome::Copied {
+            size: copied_size,
+            elapsed,
+        })
     }
 }
 
@@ -2641,6 +2674,10 @@ impl Application {
             io_stats,
             shutdown_requested: None,
         })
+        .map(|outcome| match outcome {
+            CacheItemOutcome::PreExisting { size } => (size, std::time::Duration::ZERO),
+            CacheItemOutcome::Copied { size, elapsed } => (size, elapsed),
+        })
         .map_err(|error| match error {
             TierPlacementError::Rejected(message) => std::io::Error::other(message),
             TierPlacementError::Io(error) => error,
@@ -3407,6 +3444,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -3615,6 +3653,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4156,6 +4195,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4386,6 +4426,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4580,6 +4621,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4762,6 +4804,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4955,6 +4998,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5153,6 +5197,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5391,6 +5436,7 @@ mod tests {
                 reflections: Vec::new(),
                 refresh: RefreshConfig {
                     read_trigger: crate::config::ReadTrigger::Disabled,
+                    playback_episode_refresh_threshold: 0,
                     interval: "1h".to_string(),
                     lockout: "1m".to_string(),
                     read_delay: "0s".to_string(),
@@ -5611,6 +5657,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5816,6 +5863,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5973,6 +6021,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6235,6 +6284,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6441,6 +6491,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6623,6 +6674,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6791,6 +6843,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6951,6 +7004,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -7155,6 +7209,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -7376,6 +7431,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),

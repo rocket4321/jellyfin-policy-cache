@@ -3961,11 +3961,7 @@ async fn handle_manual_refresh(
 
         info!("Refreshing view '{}'.", runtime_view.application.view.id);
 
-        match runtime_view
-            .application
-            .update_library_async(library.clone())
-            .await
-        {
+        match runtime_view.update_library_async(library.clone()).await {
             app::RefreshSelectionResult::Changed => {
                 info!(
                     "View '{}' selection changed; reloading FUSE namespace.",
@@ -5032,7 +5028,14 @@ async fn handle_reload_full(
     runtime_reflections: &mut Vec<RuntimeReflection>,
     sessions: &mut Vec<(String, fuser::BackgroundSession)>,
     context: FullReloadContext<'_>,
-) -> Result<Option<(config::Config, Vec<(String, crate::jellyfin::JellyfinApi)>)>, String> {
+) -> Result<
+    Option<(
+        config::Config,
+        Vec<(String, crate::jellyfin::JellyfinApi)>,
+        Vec<(String, crate::jellyfin::JellyfinApi)>,
+    )>,
+    String,
+> {
     let FullReloadContext {
         status,
         read_refresh_tx,
@@ -5439,10 +5442,7 @@ async fn handle_reload_full(
                         }
                     };
 
-                    runtime_views.push(runtime::RuntimeView {
-                        application,
-                        filesystem: filesystem_handle,
-                    });
+                    runtime_views.push(runtime::RuntimeView::new(application, filesystem_handle));
 
                     sessions.push((view_id, session));
                 }
@@ -5738,7 +5738,17 @@ async fn handle_reload_full(
             }
 
             if apply {
-                Ok(Some((result.config, result.session_poll_apis)))
+                let mounted_master_ids: std::collections::HashSet<String> = runtime_views
+                    .iter()
+                    .map(|view| view.application.master.id.clone())
+                    .collect();
+                let episode_refresh_poll_apis =
+                    build_playback_episode_refresh_poll_apis(&result.config, &mounted_master_ids)?;
+                Ok(Some((
+                    result.config,
+                    result.session_poll_apis,
+                    episode_refresh_poll_apis,
+                )))
             } else {
                 Ok(None)
             }
@@ -5835,6 +5845,31 @@ fn build_session_poll_apis(
         .collect()
 }
 
+fn build_playback_episode_refresh_poll_apis(
+    config: &Config,
+    mounted_master_ids: &std::collections::HashSet<String>,
+) -> Result<Vec<(String, crate::jellyfin::JellyfinApi)>, String> {
+    if config.refresh.playback_episode_refresh_threshold == 0 {
+        return Ok(Vec::new());
+    }
+
+    config
+        .masters
+        .iter()
+        .filter(|master| mounted_master_ids.contains(&master.id))
+        .map(|master| {
+            crate::jellyfin::JellyfinApi::new(&master.jellyfin)
+                .map(|api| (master.id.clone(), api))
+                .map_err(|error| {
+                    format!(
+                        "Cannot initialize Jellyfin playback episode refresh observer for master '{}': {error}",
+                        master.id
+                    )
+                })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod session_poll_api_tests {
     use super::*;
@@ -5922,6 +5957,47 @@ reflections:
         config.availability.enabled = false;
         assert!(build_session_poll_apis(&config).unwrap().is_empty());
     }
+
+    #[test]
+    fn playback_episode_refresh_poll_apis_are_disabled_at_zero_threshold() {
+        let config = test_config();
+
+        assert!(
+            build_playback_episode_refresh_poll_apis(&config, &std::collections::HashSet::new(),)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn playback_episode_refresh_poll_apis_are_empty_when_no_masters_are_mounted() {
+        let mut config = test_config();
+        config.refresh.playback_episode_refresh_threshold = 1;
+        let mounted_master_ids = std::collections::HashSet::new();
+
+        assert!(
+            build_playback_episode_refresh_poll_apis(&config, &mounted_master_ids)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn playback_episode_refresh_poll_apis_include_only_mounted_masters() {
+        let mut config = test_config();
+        config.refresh.playback_episode_refresh_threshold = 1;
+        let mounted_master_ids =
+            std::collections::HashSet::from(["playback".to_owned(), "on-read-miss".to_owned()]);
+
+        let poll_apis =
+            build_playback_episode_refresh_poll_apis(&config, &mounted_master_ids).unwrap();
+        let master_ids: Vec<_> = poll_apis
+            .iter()
+            .map(|(master_id, _)| master_id.as_str())
+            .collect();
+
+        assert_eq!(master_ids, ["playback", "on-read-miss"]);
+    }
 }
 
 struct ReloadAdoptionContext<'a> {
@@ -5944,6 +6020,7 @@ struct ReloadAdoptionContext<'a> {
 async fn adopt_reloaded_configuration(
     new_config: Config,
     session_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+    episode_refresh_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
     context: ReloadAdoptionContext<'_>,
 ) -> Result<(), String> {
     let ReloadAdoptionContext {
@@ -5998,7 +6075,7 @@ async fn adopt_reloaded_configuration(
         .replace_configuration(new_config.availability.clone(), availability_masters);
 
     // Publish the replacement API snapshot to the existing poller.
-    playback_gate::replace_session_poll_apis(session_poll_apis);
+    playback_gate::replace_session_poll_apis(session_poll_apis, episode_refresh_poll_apis);
 
     // Adopt the new configuration for subsequent event-loop work.
     *config = new_config;
@@ -6064,6 +6141,55 @@ async fn adopt_reloaded_configuration(
 
     info!("Full reload configuration adopted.");
     Ok(())
+}
+
+async fn try_queue_playback_episode_refresh(
+    pending: &mut bool,
+    retry_deadline: &mut Option<tokio::time::Instant>,
+    refresh_state: &Arc<Mutex<RefreshState>>,
+    refresh_tx: &mpsc::Sender<RefreshRequest>,
+) {
+    if !*pending {
+        *retry_deadline = None;
+        return;
+    }
+
+    let retry_after = {
+        let state = refresh_state.lock().await;
+
+        if state.active_since.is_some() {
+            Some(std::time::Duration::from_secs(1))
+        } else {
+            state.lockout_remaining()
+        }
+    };
+
+    if let Some(delay) = retry_after {
+        *retry_deadline = Some(tokio::time::Instant::now() + delay);
+        return;
+    }
+
+    match refresh_tx.try_send(RefreshRequest::Manual { force: false }) {
+        Ok(()) => {
+            refresh_state.lock().await.active_since = Some(std::time::Instant::now());
+            *pending = false;
+            *retry_deadline = None;
+            info!("Queued whole-application refresh after playback episode threshold was reached.");
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            *retry_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+            debug!(
+                "Playback-triggered refresh remains pending because the refresh request queue is full."
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            *pending = false;
+            *retry_deadline = None;
+            warn!(
+                "Playback-triggered refresh could not be queued because the refresh channel is closed."
+            );
+        }
+    }
 }
 
 async fn handle_periodic_refresh_deadline(
@@ -6247,7 +6373,6 @@ async fn handle_snapshot_refresh(
         }
 
         match runtime_view
-            .application
             .update_library_async(snapshot_refresh.library.clone())
             .await
         {
@@ -6783,10 +6908,14 @@ async fn main() -> Result<(), String> {
     }
 
     let session_poll_apis = build_session_poll_apis(&config)?;
+    let (playback_item_tx, mut playback_item_rx) = mpsc::unbounded_channel();
+
     playback_gate::configure(
         args.playback_read_delay,
         args.playback_poll_interval,
         session_poll_apis,
+        Vec::new(),
+        playback_item_tx,
         Arc::clone(&availability_manager),
         tokio::runtime::Handle::current(),
     )?;
@@ -7392,10 +7521,7 @@ async fn main() -> Result<(), String> {
         }
 
         info!("View '{}' mounted at {}.", view.id, application.view.mount);
-        runtime_views.push(runtime::RuntimeView {
-            application,
-            filesystem: filesystem_handle,
-        });
+        runtime_views.push(runtime::RuntimeView::new(application, filesystem_handle));
 
         {
             let runtime_view = runtime_views.last().expect("runtime view was just added");
@@ -7409,6 +7535,14 @@ async fn main() -> Result<(), String> {
 
         sessions.push((view.id.clone(), session));
     }
+
+    let mounted_master_ids: std::collections::HashSet<String> = runtime_views
+        .iter()
+        .map(|view| view.application.master.id.clone())
+        .collect();
+    let episode_refresh_poll_apis =
+        build_playback_episode_refresh_poll_apis(&config, &mounted_master_ids)?;
+    playback_gate::replace_episode_refresh_poll_apis(episode_refresh_poll_apis);
 
     // Mount full-namespace reflections independently of policy views.
     for reflection in &config.reflections {
@@ -7566,6 +7700,8 @@ async fn main() -> Result<(), String> {
         .expect("refresh read delay was validated");
 
     let mut read_refresh_deadline: Option<tokio::time::Instant> = None;
+    let mut playback_refresh_pending = false;
+    let mut playback_refresh_deadline: Option<tokio::time::Instant> = None;
 
     let mut fatal_error: Option<String> = None;
 
@@ -7692,6 +7828,27 @@ async fn main() -> Result<(), String> {
                      .await;
                  }
 
+                 _ = async {
+                     match playback_refresh_deadline {
+                         Some(deadline) => tokio::time::sleep_until(deadline).await,
+                         None => std::future::pending::<()>().await,
+                     }
+                 } => {
+                     playback_refresh_deadline = None;
+
+                     if config.refresh.playback_episode_refresh_threshold == 0 {
+                         playback_refresh_pending = false;
+                     } else {
+                         try_queue_playback_episode_refresh(
+                             &mut playback_refresh_pending,
+                             &mut playback_refresh_deadline,
+                             &refresh_state,
+                             &refresh_tx,
+                         )
+                         .await;
+                     }
+                 }
+
                  Ok(()) = read_refresh_rx.changed() => {
                      handle_read_refresh_notification(
                          &mut read_refresh_rx,
@@ -7704,7 +7861,129 @@ async fn main() -> Result<(), String> {
                      .await;
                  }
 
+                 Some(observation) = playback_item_rx.recv() => {
+                     let threshold =
+                         config.refresh.playback_episode_refresh_threshold as usize;
+
+                     if threshold == 0 {
+                         playback_refresh_pending = false;
+                         playback_refresh_deadline = None;
+                     } else {
+                         for item_id in &observation.item_ids {
+                             let mut best_match: Option<(
+                                 usize,
+                                 Option<String>,
+                                 Option<String>,
+                             )> = None;
+                             let mut series_metadata: Option<(
+                                 Option<String>,
+                                 Option<String>,
+                             )> = None;
+
+                             // A master can be exposed through more than one
+                             // runtime view. Emit one observation per file and
+                             // retain the lowest valid remaining count.
+                             for view in runtime_views.iter().filter(|view| {
+                                 view.application.master.id == observation.master_id
+                             }) {
+                                 let Some(item) = view
+                                    .library_index
+                                    .get(&view.application.library, item_id)
+                                else {
+                                    continue;
+                                };
+
+                                 if series_metadata.is_none() {
+                                     series_metadata = Some((
+                                         item.series_name.clone(),
+                                         item.series_id.clone(),
+                                     ));
+                                 }
+
+                                 if let Some(remaining) =
+                                     selection::selected_series_episodes_remaining_indexed(
+                                        &view.application.library,
+                                        &view.library_index,
+                                        &view.application.selected,
+                                        item_id,
+                                    )
+                                 {
+                                     let replace = best_match
+                                         .as_ref()
+                                         .is_none_or(|(current, _, _)| remaining < *current);
+                                     if replace {
+                                         best_match = Some((
+                                             remaining,
+                                             item.series_name.clone(),
+                                             item.series_id.clone(),
+                                         ));
+                                     }
+                                 }
+                             }
+
+                             let remaining = best_match
+                                 .as_ref()
+                                 .map(|(remaining, _, _)| *remaining);
+                             let (series_name, series_id) = best_match
+                                 .as_ref()
+                                 .map(|(_, name, id)| (name.clone(), id.clone()))
+                                 .or(series_metadata)
+                                 .unwrap_or((None, None));
+                             let threshold_reached =
+                                 remaining.is_some_and(|count| count <= threshold);
+
+                             info!(
+                                 master_id = %observation.master_id,
+                                 item_id = %item_id,
+                                 selected_series_match = remaining.is_some(),
+                                 series_name = ?series_name,
+                                 series_id = ?series_id,
+                                 selected_episodes_remaining = ?remaining,
+                                 threshold,
+                                 threshold_reached,
+                                 "Playback episode refresh observation."
+                             );
+
+                             if threshold_reached {
+                                 playback_refresh_pending = true;
+                             }
+                         }
+
+                         try_queue_playback_episode_refresh(
+                             &mut playback_refresh_pending,
+                             &mut playback_refresh_deadline,
+                             &refresh_state,
+                             &refresh_tx,
+                         )
+                         .await;
+                     }
+                 }
+
                  Some(request) = refresh_rx.recv() => {
+                     if matches!(&request, RefreshRequest::Manual { .. }) {
+                         // A dequeued manual refresh satisfies any pending playback trigger.
+                         playback_refresh_pending = false;
+                         playback_refresh_deadline = None;
+                         while playback_item_rx.try_recv().is_ok() {}
+                     } else if matches!(
+                         &request,
+                         RefreshRequest::ReloadFull { apply: true, .. }
+                     ) {
+                         // Preserve pending playback work until configuration adoption succeeds.
+                     } else if config.refresh.playback_episode_refresh_threshold > 0 {
+                         // The received request freed the capacity-one queue slot.
+                         try_queue_playback_episode_refresh(
+                             &mut playback_refresh_pending,
+                             &mut playback_refresh_deadline,
+                             &refresh_state,
+                             &refresh_tx,
+                         )
+                         .await;
+                     } else {
+                         playback_refresh_pending = false;
+                         playback_refresh_deadline = None;
+                     }
+
                      match request {
                           RefreshRequest::CacheReconcile { force } => {
                               handle_cache_reconcile(
@@ -7788,10 +8067,11 @@ async fn main() -> Result<(), String> {
                      )
                      .await
                      {
-                                                  Ok(Some((new_config, session_poll_apis))) => {
+                                                  Ok(Some((new_config, session_poll_apis, episode_refresh_poll_apis))) => {
                              if let Err(error) = adopt_reloaded_configuration(
                                  new_config,
                                  session_poll_apis,
+                                 episode_refresh_poll_apis,
                                  ReloadAdoptionContext {
                                      config: &mut config,
                                      snapshot_provider: &snapshot_provider,
@@ -7815,6 +8095,12 @@ async fn main() -> Result<(), String> {
                                  fatal_error = Some(error);
                                  break;
                              }
+
+                             // The new runtime configuration is active. Discard
+                             // pending work and observations from the old one.
+                             playback_refresh_pending = false;
+                             playback_refresh_deadline = None;
+                             while playback_item_rx.try_recv().is_ok() {}
                          }
                          Ok(None) => {}
                          Err(error) => {
@@ -8327,6 +8613,7 @@ mod maintenance_dispatcher_tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".into(),
                 lockout: "1m".into(),
                 read_delay: "0s".into(),
@@ -8432,14 +8719,8 @@ mod maintenance_dispatcher_tests {
         );
 
         let runtime_views = vec![
-            runtime::RuntimeView {
-                application: low_app,
-                filesystem: low_fs,
-            },
-            runtime::RuntimeView {
-                application: high_app,
-                filesystem: high_fs,
-            },
+            runtime::RuntimeView::new(low_app, low_fs),
+            runtime::RuntimeView::new(high_app, high_fs),
         ];
 
         handle_maintain_cache(&config, &runtime_views);
@@ -8555,6 +8836,7 @@ mod maintenance_dispatcher_tests {
                 reflections: Vec::new(),
                 refresh: RefreshConfig {
                     read_trigger: crate::config::ReadTrigger::Disabled,
+                    playback_episode_refresh_threshold: 0,
                     interval: "1h".into(),
                     lockout: "1m".into(),
                     read_delay: "0s".into(),
@@ -8646,15 +8928,9 @@ mod maintenance_dispatcher_tests {
                 },
             );
 
-            let view_a = runtime::RuntimeView {
-                application: app_a,
-                filesystem: fs_a,
-            };
+            let view_a = runtime::RuntimeView::new(app_a, fs_a);
 
-            let view_b = runtime::RuntimeView {
-                application: app_b,
-                filesystem: fs_b,
-            };
+            let view_b = runtime::RuntimeView::new(app_b, fs_b);
 
             let runtime_views = if reverse_views {
                 vec![view_b, view_a]
@@ -9087,6 +9363,147 @@ mod status_socket_regression_tests {
         drop(listener);
         drop(guard);
         assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn playback_episode_refresh_success_clears_pending_and_marks_active() {
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
+        let refresh_state = Arc::new(Mutex::new(RefreshState {
+            active_since: None,
+            last_completed: None,
+            lockout: Duration::ZERO,
+            next_scheduled_refresh: None,
+        }));
+        let mut pending = true;
+        let mut retry_deadline = None;
+
+        try_queue_playback_episode_refresh(
+            &mut pending,
+            &mut retry_deadline,
+            &refresh_state,
+            &refresh_tx,
+        )
+        .await;
+
+        assert!(!pending);
+        assert!(retry_deadline.is_none());
+        assert!(refresh_state.lock().await.active_since.is_some());
+        assert!(matches!(
+            refresh_rx.recv().await,
+            Some(RefreshRequest::Manual { force: false })
+        ));
+    }
+
+    #[tokio::test]
+    async fn playback_episode_refresh_full_queue_retains_pending_and_retries() {
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
+        refresh_tx.try_send(RefreshRequest::MaintainCache).unwrap();
+
+        let refresh_state = Arc::new(Mutex::new(RefreshState {
+            active_since: None,
+            last_completed: None,
+            lockout: Duration::ZERO,
+            next_scheduled_refresh: None,
+        }));
+        let mut pending = true;
+        let mut retry_deadline = None;
+
+        try_queue_playback_episode_refresh(
+            &mut pending,
+            &mut retry_deadline,
+            &refresh_state,
+            &refresh_tx,
+        )
+        .await;
+
+        assert!(pending);
+        let deadline = retry_deadline.expect("full queue should schedule a retry");
+        assert!(deadline > tokio::time::Instant::now());
+        assert!(refresh_state.lock().await.active_since.is_none());
+        assert!(matches!(
+            refresh_rx.recv().await,
+            Some(RefreshRequest::MaintainCache)
+        ));
+    }
+
+    #[tokio::test]
+    async fn playback_episode_refresh_active_refresh_retains_pending_and_retries() {
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
+        let refresh_state = Arc::new(Mutex::new(RefreshState {
+            active_since: Some(std::time::Instant::now()),
+            last_completed: None,
+            lockout: Duration::ZERO,
+            next_scheduled_refresh: None,
+        }));
+        let mut pending = true;
+        let mut retry_deadline = None;
+
+        try_queue_playback_episode_refresh(
+            &mut pending,
+            &mut retry_deadline,
+            &refresh_state,
+            &refresh_tx,
+        )
+        .await;
+
+        assert!(pending);
+        let deadline = retry_deadline.expect("active refresh should schedule a retry");
+        assert!(deadline > tokio::time::Instant::now());
+        assert!(refresh_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn playback_episode_refresh_lockout_retains_pending_until_retry() {
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
+        let refresh_state = Arc::new(Mutex::new(RefreshState {
+            active_since: None,
+            last_completed: Some(std::time::Instant::now()),
+            lockout: Duration::from_secs(30),
+            next_scheduled_refresh: None,
+        }));
+        let mut pending = true;
+        let mut retry_deadline = None;
+
+        try_queue_playback_episode_refresh(
+            &mut pending,
+            &mut retry_deadline,
+            &refresh_state,
+            &refresh_tx,
+        )
+        .await;
+
+        assert!(pending);
+        let deadline = retry_deadline.expect("active lockout should schedule a retry");
+        assert!(deadline > tokio::time::Instant::now());
+        assert!(refresh_state.lock().await.active_since.is_none());
+        assert!(refresh_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn playback_episode_refresh_closed_queue_clears_pending() {
+        let (refresh_tx, refresh_rx) = mpsc::channel(1);
+        drop(refresh_rx);
+
+        let refresh_state = Arc::new(Mutex::new(RefreshState {
+            active_since: None,
+            last_completed: None,
+            lockout: Duration::ZERO,
+            next_scheduled_refresh: None,
+        }));
+        let mut pending = true;
+        let mut retry_deadline = None;
+
+        try_queue_playback_episode_refresh(
+            &mut pending,
+            &mut retry_deadline,
+            &refresh_state,
+            &refresh_tx,
+        )
+        .await;
+
+        assert!(!pending);
+        assert!(retry_deadline.is_none());
+        assert!(refresh_state.lock().await.active_since.is_none());
     }
 
     #[tokio::test]

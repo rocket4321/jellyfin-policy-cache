@@ -1099,7 +1099,6 @@ impl ViewFilesystem {
         };
 
         if let Some(jellyfin_path) = jellyfin_path {
-            crate::playback_gate::mark_relevant_request(&master_id);
             if !crate::playback_gate::has_active_session(&master_id, &jellyfin_path) {
                 tracing::debug!(
                     master_id,
@@ -1501,6 +1500,17 @@ impl ViewFilesystem {
         // finishes, even if the handle is switched to a staged copy meanwhile.
         let view = backing.current();
 
+        // Record playback activity for every master-eligible handle read,
+        // including cache-backed reads after the backing has been switched.
+        if !open_file
+            .released
+            .load(std::sync::atomic::Ordering::Acquire)
+            && backing.try_begin_relevant_request()
+        {
+            let master_id = read_lock(&self.master, "ViewFilesystem.master").id.clone();
+            crate::playback_gate::mark_relevant_request(&master_id);
+        }
+
         if view.source == "master"
             && !open_file
                 .released
@@ -1901,6 +1911,19 @@ impl Filesystem for ViewFilesystem {
                     source_path,
                     first_error
                 );
+                tracing::debug!(
+                    master_id = %master_id,
+                    ino = ?ino,
+                    relative_path = ?node.relative_path,
+                    cache_relative_path = ?node.cache_relative_path,
+                    mapping_index = node.mapping_index,
+                    source = source_label,
+                    path = ?source_path,
+                    error_kind = ?first_error.kind(),
+                    error = %first_error,
+                    activation_triggers = ?activation_triggers,
+                    "Master/cache backing-file open failed"
+                );
 
                 self.release_master_lease(master_lease.as_deref());
 
@@ -1917,6 +1940,30 @@ impl Filesystem for ViewFilesystem {
                     );
 
                 if !should_activate {
+                    let reason = if source_label != "master" {
+                        "not_master_source"
+                    } else if source_error != fuser::Errno::ENOENT {
+                        "not_enoent"
+                    } else if self.availability.is_none() {
+                        "availability_manager_unavailable"
+                    } else if activation_triggers.is_none() {
+                        "activation_triggers_unavailable"
+                    } else {
+                        "on_read_miss_not_configured"
+                    };
+
+                    tracing::debug!(
+                        master_id = %master_id,
+                        ino = ?ino,
+                        relative_path = ?node.relative_path,
+                        path = ?source_path,
+                        source = source_label,
+                        error = %first_error,
+                        reason,
+                        activation_triggers = ?activation_triggers,
+                        "Automatic master activation not attempted"
+                    );
+
                     reply.error(
                         if source_label == "master"
                             || first_error.kind() != std::io::ErrorKind::NotFound
@@ -1948,13 +1995,35 @@ impl Filesystem for ViewFilesystem {
                         }
                     }
                 } else {
+                    tracing::info!(
+                        master_id = %master_id,
+                        ino = ?ino,
+                        relative_path = ?node.relative_path,
+                        reason = "availability_manager_unavailable",
+                        "Automatic master activation could not be attempted"
+                    );
                     reply.error(fuser::Errno::EIO);
                     return;
                 };
 
+                tracing::info!(
+                    master_id = %master_id,
+                    ino = ?ino,
+                    relative_path = ?node.relative_path,
+                    was_woken,
+                    "Automatic master activation completed; retrying source resolution"
+                );
+
                 let retry_source = match self.content_source_for_open(&node) {
                     Ok(source) => source,
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(
+                            master_id = %master_id,
+                            ino = ?ino,
+                            relative_path = ?node.relative_path,
+                            error = ?error,
+                            "Source resolution failed after master activation"
+                        );
                         self.release_master_lease(master_lease.take().as_deref());
                         reply.error(fuser::Errno::EIO);
                         return;

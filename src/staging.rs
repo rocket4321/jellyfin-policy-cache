@@ -144,6 +144,7 @@ pub struct HandleBacking {
     authorized: AtomicBool,
     last_authorization_check: Mutex<Option<Instant>>,
     last_staging_attempt: Mutex<Option<Instant>>,
+    last_relevant_request: Mutex<Option<Instant>>,
 }
 
 impl HandleBacking {
@@ -164,6 +165,7 @@ impl HandleBacking {
             authorized: AtomicBool::new(false),
             last_authorization_check: Mutex::new(None),
             last_staging_attempt: Mutex::new(None),
+            last_relevant_request: Mutex::new(None),
         })
     }
 
@@ -188,6 +190,7 @@ impl HandleBacking {
             authorized: AtomicBool::new(false),
             last_authorization_check: Mutex::new(None),
             last_staging_attempt: Mutex::new(None),
+            last_relevant_request: Mutex::new(None),
         })
     }
 
@@ -267,6 +270,27 @@ impl HandleBacking {
         );
 
         if last.is_some_and(|previous| now.duration_since(previous) < RETRY_INTERVAL) {
+            return false;
+        }
+
+        *last = Some(now);
+        true
+    }
+
+    /// Begin recording relevant read activity, throttled independently
+    /// from authorization and staging attempts.
+    pub fn try_begin_relevant_request(&self) -> bool {
+        self.try_begin_relevant_request_at(Instant::now())
+    }
+
+    fn try_begin_relevant_request_at(&self, now: Instant) -> bool {
+        const RELEVANT_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+        let mut last = lock(
+            &self.last_relevant_request,
+            "HandleBacking.last_relevant_request",
+        );
+
+        if last.is_some_and(|previous| now.duration_since(previous) < RELEVANT_REQUEST_INTERVAL) {
             return false;
         }
 
@@ -2951,5 +2975,25 @@ mod staging_attempt_throttle_tests {
         assert!(backing.try_begin_staging_attempt_at(start + Duration::from_secs(1)));
         assert!(!backing.try_begin_staging_attempt_at(start + Duration::from_millis(1999)));
         assert!(backing.try_begin_staging_attempt_at(start + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn relevant_request_throttle_is_independent_and_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relevant-request-throttle-test");
+        std::fs::write(&path, b"test").unwrap();
+        let file = Arc::new(File::open(path).unwrap());
+        let backing = HandleBacking::new(file, "master", None, None);
+        let start = Instant::now();
+
+        assert!(backing.try_begin_relevant_request_at(start));
+        assert!(
+            !backing.try_begin_relevant_request_at(start + Duration::from_millis(999)),
+            "relevant activity should be throttled per handle"
+        );
+        assert!(backing.try_begin_relevant_request_at(start + Duration::from_secs(1)));
+
+        // Activity recording must not consume the staging-attempt throttle.
+        assert!(backing.try_begin_staging_attempt_at(start));
     }
 }

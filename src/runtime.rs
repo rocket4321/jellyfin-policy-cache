@@ -1,4 +1,4 @@
-use crate::selection::InventoryPathIndex;
+use crate::selection::{InventoryPathIndex, MediaLibraryIndex};
 use crate::{app, config, filesystem, jellyfin};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,34 @@ pub struct ReloadCacheFileDiff {
 pub struct RuntimeView {
     pub application: app::Application,
     pub filesystem: filesystem::ViewFilesystem,
+    pub(crate) library_index: MediaLibraryIndex,
+}
+
+impl RuntimeView {
+    pub fn new(application: app::Application, filesystem: filesystem::ViewFilesystem) -> Self {
+        let library_index = MediaLibraryIndex::new(&application.library);
+        Self {
+            application,
+            filesystem,
+            library_index,
+        }
+    }
+
+    pub fn replace_application(&mut self, application: app::Application) {
+        self.library_index = MediaLibraryIndex::new(&application.library);
+        self.application = application;
+    }
+
+    pub async fn update_library_async(
+        &mut self,
+        library: jellyfin::MediaLibrary,
+    ) -> app::RefreshSelectionResult {
+        let result = self.application.update_library_async(library).await;
+        if !matches!(&result, app::RefreshSelectionResult::MasterUnavailable) {
+            self.library_index = MediaLibraryIndex::new(&self.application.library);
+        }
+        result
+    }
 }
 
 #[derive(Debug)]
@@ -1168,7 +1196,7 @@ pub async fn apply_reload_config(
             continue;
         }
 
-        runtime_view.application = application;
+        runtime_view.replace_application(application);
 
         runtime_view
             .filesystem
@@ -1601,6 +1629,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -1761,14 +1790,8 @@ mod tests {
         );
 
         let mut runtime_views = vec![
-            RuntimeView {
-                application: application1,
-                filesystem: filesystem1,
-            },
-            RuntimeView {
-                application: application2,
-                filesystem: filesystem2,
-            },
+            RuntimeView::new(application1, filesystem1),
+            RuntimeView::new(application2, filesystem2),
         ];
 
         // First verify that a full reload follows the new configuration when
@@ -1946,6 +1969,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -2065,10 +2089,7 @@ mod tests {
             io_stats,
         );
 
-        let runtime_views = vec![RuntimeView {
-            application,
-            filesystem,
-        }];
+        let runtime_views = vec![RuntimeView::new(application, filesystem)];
 
         let evaluation = evaluate_reload(
             ReloadOperation::WhatIf,
@@ -2179,10 +2200,10 @@ mod tests {
             higher_priority_io_stats,
         );
 
-        let higher_priority_runtime_views = vec![RuntimeView {
-            application: higher_priority_application,
-            filesystem: higher_priority_filesystem,
-        }];
+        let higher_priority_runtime_views = vec![RuntimeView::new(
+            higher_priority_application,
+            higher_priority_filesystem,
+        )];
 
         let higher_priority_evaluation = evaluate_reload(
             ReloadOperation::WhatIf,
@@ -2305,14 +2326,8 @@ mod tests {
         );
 
         let membership_runtime_views = vec![
-            RuntimeView {
-                application: application_a,
-                filesystem: filesystem_a,
-            },
-            RuntimeView {
-                application: application_b,
-                filesystem: filesystem_b,
-            },
+            RuntimeView::new(application_a, filesystem_a),
+            RuntimeView::new(application_b, filesystem_b),
         ];
 
         let membership_evaluation = evaluate_reload(
@@ -2859,6 +2874,7 @@ mod tests {
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
+                playback_episode_refresh_threshold: 0,
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -3004,10 +3020,7 @@ mod tests {
             io_stats,
         );
 
-        let runtime_views = vec![RuntimeView {
-            application,
-            filesystem,
-        }];
+        let runtime_views = vec![RuntimeView::new(application, filesystem)];
 
         let evaluation = evaluate_reload(
             ReloadOperation::WhatIf,

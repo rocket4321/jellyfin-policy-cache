@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -7,10 +7,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
 const MAX_PENDING_KEYS_PER_MOUNT: usize = 4;
+
+// Remember recently observed playback items across read-activity windows.
+const MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER: usize = 32;
+const EPISODE_REFRESH_ITEM_HISTORY_TTL: std::time::Duration =
+    std::time::Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeferredReadError {
@@ -53,6 +58,12 @@ struct RequestKey {
     jellyfin_path: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaybackItemObservation {
+    pub master_id: String,
+    pub item_ids: Vec<String>,
+}
+
 struct PendingEntry {
     generation: u64,
     activating: bool,
@@ -81,6 +92,10 @@ struct PlaybackReadGate {
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     next_waiter: AtomicU64,
     session_poll_apis: Mutex<Arc<Vec<(String, crate::jellyfin::JellyfinApi)>>>,
+    episode_refresh_poll_apis: Mutex<Arc<Vec<(String, crate::jellyfin::JellyfinApi)>>>,
+    episode_refresh_active_items: Mutex<HashMap<String, HashSet<String>>>,
+    episode_refresh_item_history: Mutex<HashMap<String, VecDeque<(String, std::time::Instant)>>>,
+    episode_refresh_tx: Mutex<Option<mpsc::UnboundedSender<PlaybackItemObservation>>>,
     session_poll_state: Mutex<SessionPollState>,
     poll_wake: Notify,
     matches_total: AtomicU64,
@@ -99,6 +114,7 @@ struct SessionSnapshot {
 struct SessionPollState {
     activity: HashMap<String, Instant>,
     snapshots: HashMap<String, SessionSnapshot>,
+    polling_masters: HashSet<String>,
     idle_timeout: Duration,
     poll_interval: Duration,
 }
@@ -108,6 +124,7 @@ impl Default for SessionPollState {
         Self {
             activity: HashMap::new(),
             snapshots: HashMap::new(),
+            polling_masters: HashSet::new(),
             idle_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_secs(5),
         }
@@ -146,10 +163,13 @@ pub fn mark_relevant_request(master_id: &str) {
         return;
     }
 
-    let eligible = lock(&global.session_poll_apis)
+    let deferred_eligible = lock(&global.session_poll_apis)
         .iter()
         .any(|(id, _)| id == master_id);
-    if eligible {
+    let episode_refresh_eligible = lock(&global.episode_refresh_poll_apis)
+        .iter()
+        .any(|(id, _)| id == master_id);
+    if deferred_eligible || episode_refresh_eligible {
         mark_relevant_request_on(global, master_id);
     }
 }
@@ -205,6 +225,29 @@ fn active_session_paths(sessions: &[serde_json::Value]) -> HashSet<String> {
         .collect()
 }
 
+fn active_session_item_ids(sessions: &[serde_json::Value]) -> HashSet<String> {
+    sessions
+        .iter()
+        .filter_map(|session| {
+            let is_playing = session
+                .get("PlayState")
+                .and_then(|state| state.get("IsPaused"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false);
+            if !is_playing {
+                return None;
+            }
+
+            session
+                .get("NowPlayingItem")
+                .and_then(|item| item.get("Id"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) fn set_test_active_session(master_id: &str, jellyfin_path: &Path) {
     let global = gate();
@@ -229,6 +272,10 @@ fn gate() -> &'static Arc<PlaybackReadGate> {
             next_waiter: AtomicU64::new(1),
             session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
@@ -443,6 +490,8 @@ pub fn configure(
     timeout: Duration,
     poll_interval: Duration,
     session_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+    episode_refresh_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+    episode_refresh_tx: mpsc::UnboundedSender<PlaybackItemObservation>,
     availability_manager: Arc<crate::master_availability::MasterAvailabilityManager>,
     runtime: tokio::runtime::Handle,
 ) -> Result<(), String> {
@@ -472,13 +521,19 @@ pub fn configure(
     }
     *lock(&global.runtime) = Some(runtime.clone());
     *lock(&global.session_poll_apis) = Arc::new(session_poll_apis);
+    *lock(&global.episode_refresh_poll_apis) = Arc::new(episode_refresh_poll_apis);
+    lock(&global.episode_refresh_active_items).clear();
+    lock(&global.episode_refresh_item_history).clear();
+    *lock(&global.episode_refresh_tx) = Some(episode_refresh_tx);
 
     let masters = lock(&global.session_poll_apis).len();
+    let episode_refresh_masters = lock(&global.episode_refresh_poll_apis).len();
     info!(
         timeout = ?timeout,
         poll_interval = ?poll_interval,
         masters,
-        "Jellyfin /Sessions deferred playback-read coordinator configured."
+        episode_refresh_masters,
+        "Jellyfin /Sessions playback coordinator configured."
     );
 
     runtime.spawn(run_sessions_poller_with_interval(
@@ -495,18 +550,49 @@ pub fn configure(
 fn reload_session_poll_apis_on(
     global: &PlaybackReadGate,
     session_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+    episode_refresh_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
 ) -> Result<(), String> {
     if !global.configured.load(Ordering::Acquire) {
         return Err("Playback read gate has not been configured".into());
     }
 
     let masters = session_poll_apis.len();
+    let episode_refresh_masters = episode_refresh_poll_apis.len();
     *lock(&global.session_poll_apis) = Arc::new(session_poll_apis);
+    *lock(&global.episode_refresh_poll_apis) = Arc::new(episode_refresh_poll_apis);
+    lock(&global.episode_refresh_active_items).clear();
+    lock(&global.episode_refresh_item_history).clear();
+
+    {
+        let mut state = lock(&global.session_poll_state);
+        state.activity.clear();
+        state.snapshots.clear();
+    }
+
+    global.poll_wake.notify_one();
     info!(
         masters,
-        "Jellyfin /Sessions poller master configuration reloaded."
+        episode_refresh_masters, "Jellyfin /Sessions poller master configuration reloaded."
     );
     Ok(())
+}
+
+/// Replace only the episode-refresh clients after startup mounts are available.
+/// Unlike a full reload, this does not reset session polling state.
+pub fn replace_episode_refresh_poll_apis(
+    episode_refresh_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+) {
+    let global = gate();
+    debug_assert!(global.configured.load(Ordering::Acquire));
+    let episode_refresh_masters = episode_refresh_poll_apis.len();
+    *lock(&global.episode_refresh_poll_apis) = Arc::new(episode_refresh_poll_apis);
+    lock(&global.episode_refresh_active_items).clear();
+    lock(&global.episode_refresh_item_history).clear();
+    global.poll_wake.notify_one();
+    info!(
+        episode_refresh_masters,
+        "Playback episode-refresh poller master configuration updated."
+    );
 }
 
 /// Verify the startup-configured poller exists before a reload applies changes.
@@ -519,20 +605,30 @@ pub fn ensure_configured() -> Result<(), String> {
 }
 
 /// Commit a prepared API snapshot after ensure_configured() succeeded pre-apply.
-pub fn replace_session_poll_apis(session_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>) {
+pub fn replace_session_poll_apis(
+    session_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+    episode_refresh_poll_apis: Vec<(String, crate::jellyfin::JellyfinApi)>,
+) {
     let global = gate();
     debug_assert!(global.configured.load(Ordering::Acquire));
     let masters = session_poll_apis.len();
+    let episode_refresh_masters = episode_refresh_poll_apis.len();
+
     *lock(&global.session_poll_apis) = Arc::new(session_poll_apis);
+    *lock(&global.episode_refresh_poll_apis) = Arc::new(episode_refresh_poll_apis);
+    lock(&global.episode_refresh_active_items).clear();
+    lock(&global.episode_refresh_item_history).clear();
+
     {
         let mut state = lock(&global.session_poll_state);
         state.activity.clear();
         state.snapshots.clear();
     }
+
     global.poll_wake.notify_one();
     info!(
         masters,
-        "Jellyfin /Sessions poller master configuration reloaded."
+        episode_refresh_masters, "Jellyfin /Sessions poller master configuration reloaded."
     );
 }
 
@@ -723,6 +819,51 @@ async fn run_sessions_poller_with_interval(
 }
 
 /// Poll each master once per cycle, sharing its session response across mounts.
+fn update_episode_refresh_items(
+    master_id: &str,
+    current_items: HashSet<String>,
+    active_items: &mut HashMap<String, HashSet<String>>,
+    item_history: &mut HashMap<String, VecDeque<(String, std::time::Instant)>>,
+    now: std::time::Instant,
+) -> Vec<String> {
+    if current_items.is_empty() {
+        active_items.remove(master_id);
+        item_history.remove(master_id);
+        return Vec::new();
+    }
+
+    let previous = active_items
+        .insert(master_id.to_owned(), current_items.clone())
+        .unwrap_or_default();
+
+    let history = item_history.entry(master_id.to_owned()).or_default();
+    history.retain(|(_, last_seen)| {
+        now.saturating_duration_since(*last_seen) < EPISODE_REFRESH_ITEM_HISTORY_TTL
+    });
+
+    let mut newly_active = Vec::new();
+    let mut ordered_items: Vec<_> = current_items.into_iter().collect();
+    ordered_items.sort();
+
+    for item_id in ordered_items {
+        if let Some(index) = history.iter().position(|(known, _)| known == &item_id) {
+            history[index].1 = now;
+            continue;
+        }
+
+        history.push_back((item_id.clone(), now));
+        if history.len() > MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER {
+            history.pop_front();
+        }
+
+        if !previous.contains(&item_id) {
+            newly_active.push(item_id);
+        }
+    }
+
+    newly_active
+}
+
 async fn poll_sessions_once(
     global: &Arc<PlaybackReadGate>,
     availability_manager: &Arc<crate::master_availability::MasterAvailabilityManager>,
@@ -733,6 +874,24 @@ async fn poll_sessions_once(
 
     // Snapshot APIs and mounts; never hold coordinator or mount locks across HTTP awaits.
     let session_poll_apis = Arc::clone(&lock(&global.session_poll_apis));
+    let episode_refresh_poll_apis = Arc::clone(&lock(&global.episode_refresh_poll_apis));
+    let deferred_master_ids: HashSet<&str> = session_poll_apis
+        .iter()
+        .map(|(master_id, _)| master_id.as_str())
+        .collect();
+    let episode_refresh_master_ids: HashSet<&str> = episode_refresh_poll_apis
+        .iter()
+        .map(|(master_id, _)| master_id.as_str())
+        .collect();
+
+    let mut poll_apis: HashMap<&str, &crate::jellyfin::JellyfinApi> = HashMap::new();
+    for (master_id, api) in session_poll_apis.iter() {
+        poll_apis.insert(master_id.as_str(), api);
+    }
+    for (master_id, api) in episode_refresh_poll_apis.iter() {
+        poll_apis.entry(master_id.as_str()).or_insert(api);
+    }
+
     let mounts = mount_snapshot(global);
 
     // Each master maps to the mounts that currently have eligible requests for it.
@@ -771,33 +930,72 @@ async fn poll_sessions_once(
         }
     }
 
-    for (master_id, api) in session_poll_apis.iter() {
-        let recently_active = {
+    for (master_id, api) in poll_apis {
+        let deferred_enabled = deferred_master_ids.contains(master_id);
+        let episode_refresh_enabled = episode_refresh_master_ids.contains(master_id);
+
+        // Both deferred matching and episode observation require recent
+        // relevant reflection-read activity. Keep deferred snapshots scoped
+        // to deferred polling; observer-only masters must not create them.
+        let (recently_active, polling_started, polling_stopped) = {
             let mut state = lock(&global.session_poll_state);
             match state.activity.get(master_id).copied() {
-                Some(last_activity) if last_activity.elapsed() <= state.idle_timeout => true,
+                Some(last_activity) if last_activity.elapsed() <= state.idle_timeout => {
+                    let started = state.polling_masters.insert(master_id.to_owned());
+                    (true, started, false)
+                }
                 Some(_) => {
                     state.activity.remove(master_id);
-                    state.snapshots.remove(master_id);
-                    false
+                    if deferred_enabled {
+                        state.snapshots.remove(master_id);
+                    }
+                    let stopped = state.polling_masters.remove(master_id);
+                    (false, false, stopped)
                 }
                 None => {
-                    state.snapshots.remove(master_id);
-                    false
+                    if deferred_enabled {
+                        state.snapshots.remove(master_id);
+                    }
+                    let stopped = state.polling_masters.remove(master_id);
+                    (false, false, stopped)
                 }
             }
         };
+
+        if polling_started {
+            info!(
+                master_id,
+                "Jellyfin /Sessions polling started after relevant read activity."
+            );
+        }
+        if polling_stopped {
+            info!(
+                master_id,
+                reason = "read_activity_idle_timeout",
+                "Jellyfin /Sessions polling stopped."
+            );
+        }
+
         if !recently_active {
+            if episode_refresh_enabled {
+                lock(&global.episode_refresh_active_items).remove(master_id);
+            }
             continue;
         }
 
-        let master_mount_requests = requests_by_master.remove(master_id).unwrap_or_default();
+        let master_mount_requests = if deferred_enabled {
+            requests_by_master.remove(master_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let payload = match api.load_sessions().await {
             Ok(payload) => payload,
             Err(error) => {
                 global.poll_errors_total.fetch_add(1, Ordering::Relaxed);
-                lock(&global.session_poll_state).snapshots.remove(master_id);
+                if deferred_enabled {
+                    lock(&global.session_poll_state).snapshots.remove(master_id);
+                }
                 warn!(
                     master_id,
                     mounts = master_mount_requests.len(),
@@ -809,8 +1007,39 @@ async fn poll_sessions_once(
         };
 
         let sessions = payload.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let active_paths = active_session_paths(sessions);
-        {
+
+        // Feed the same successful response to the independent episode
+        // observer. Recent-item history survives idle windows, preventing
+        // continuous playback from looking new when polling resumes. An empty
+        // successful response clears history because playback has stopped.
+        if episode_refresh_enabled {
+            let current_items = active_session_item_ids(sessions);
+            let mut active = lock(&global.episode_refresh_active_items);
+            let mut history = lock(&global.episode_refresh_item_history);
+            let newly_active = update_episode_refresh_items(
+                master_id,
+                current_items,
+                &mut active,
+                &mut history,
+                std::time::Instant::now(),
+            );
+            drop(history);
+            drop(active);
+
+            if !newly_active.is_empty() {
+                let sender = lock(&global.episode_refresh_tx).clone();
+                if let Some(sender) = sender {
+                    let _ = sender.send(PlaybackItemObservation {
+                        master_id: master_id.to_owned(),
+                        item_ids: newly_active,
+                    });
+                }
+            }
+        }
+
+        // The original deferred-read snapshot path remains independent.
+        if deferred_enabled {
+            let active_paths = active_session_paths(sessions);
             let mut state = lock(&global.session_poll_state);
             let still_active = state
                 .activity
@@ -818,7 +1047,7 @@ async fn poll_sessions_once(
                 .is_some_and(|last| last.elapsed() <= state.idle_timeout);
             if still_active {
                 state.snapshots.insert(
-                    master_id.clone(),
+                    master_id.to_owned(),
                     SessionSnapshot {
                         polled_at: Instant::now(),
                         active_paths,
@@ -915,6 +1144,7 @@ mod tests {
         SessionPollState {
             activity: HashMap::new(),
             snapshots: HashMap::new(),
+            polling_masters: HashSet::new(),
             idle_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_secs(5),
         }
@@ -933,6 +1163,10 @@ mod tests {
             next_waiter: AtomicU64::new(1),
             session_poll_state: Mutex::new(test_poll_state()),
             session_poll_apis: Mutex::new(Arc::new(apis)),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
@@ -1444,6 +1678,10 @@ mod tests {
             next_waiter: AtomicU64::new(1),
             session_poll_state: Mutex::new(test_poll_state()),
             session_poll_apis: Mutex::new(Arc::new(vec![("master".into(), api)])),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
@@ -1497,6 +1735,197 @@ mod tests {
                 Path::new(path)
             ),
             "a successful retry with a matching unpaused session must restore authorization"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn episode_observer_emits_only_new_active_item_edges_and_polls_master_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_request_count = Arc::clone(&request_count);
+        let (sessions_tx, sessions_rx) =
+            tokio::sync::watch::channel(Vec::<serde_json::Value>::new());
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+
+                let mut sessions = sessions_rx.clone();
+                let request_count = Arc::clone(&server_request_count);
+
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+
+                    loop {
+                        let Ok(count) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if count == 0 {
+                            return;
+                        }
+
+                        request.extend_from_slice(&buffer[..count]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+
+                    request_count.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_vec(&sessions.borrow_and_update().clone())
+                        .expect("sessions should serialize");
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+
+                    if stream.write_all(headers.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let make_api = || {
+            crate::jellyfin::JellyfinApi::new(&crate::config::JellyfinConfig {
+                url: format!("http://{address}"),
+                api_key: "episode-observer-test".into(),
+                user_id: "episode-observer-test".into(),
+                request_timeout: Some("2s".into()),
+            })
+            .unwrap()
+        };
+
+        // Put the same master in both lists. The poller must issue only one
+        // request, and the observer must be gated by relevant read activity.
+        let global = test_gate(
+            tokio::runtime::Handle::current(),
+            Duration::from_secs(2),
+            vec![("master".into(), make_api())],
+        );
+        *lock(&global.episode_refresh_poll_apis) = Arc::new(vec![("master".into(), make_api())]);
+        let (observation_tx, mut observation_rx) = tokio::sync::mpsc::unbounded_channel();
+        *lock(&global.episode_refresh_tx) = Some(observation_tx);
+
+        let manager = Arc::new(crate::master_availability::MasterAvailabilityManager::new(
+            crate::config::AvailabilityConfig::default(),
+        ));
+
+        let playing_episode = vec![serde_json::json!({
+            "PlayState": { "IsPaused": false },
+            "NowPlayingItem": { "Id": "episode-1" }
+        })];
+
+        // No relevant reflection read: do not issue a Jellyfin request.
+        sessions_tx.send(playing_episode.clone()).unwrap();
+        poll_sessions_once(&global, &manager).await;
+        assert_eq!(request_count.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            observation_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        // A relevant reflection read wakes observation for this master.
+        mark_relevant_request_on(&global, "master");
+        poll_sessions_once(&global, &manager).await;
+
+        let first = observation_rx
+            .try_recv()
+            .expect("first active item edge should emit an observation");
+        assert_eq!(first.master_id, "master");
+        assert_eq!(first.item_ids, vec!["episode-1"]);
+
+        // Still playing: no duplicate observation.
+        poll_sessions_once(&global, &manager).await;
+        assert!(
+            matches!(
+                observation_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "repeated active item polls must not emit duplicate observations"
+        );
+
+        // A successful empty response resets the edge state.
+        sessions_tx.send(Vec::new()).unwrap();
+        poll_sessions_once(&global, &manager).await;
+        assert!(
+            matches!(
+                observation_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "an empty session response must not emit an item observation"
+        );
+
+        // A later playback of the same item is a new edge.
+        sessions_tx.send(playing_episode).unwrap();
+        poll_sessions_once(&global, &manager).await;
+
+        let restarted = observation_rx
+            .try_recv()
+            .expect("restarted playback should emit a fresh observation");
+        assert_eq!(restarted.master_id, "master");
+        assert_eq!(restarted.item_ids, vec!["episode-1"]);
+
+        // Once read activity expires, the active edge is discarded but
+        // recent-item history survives. Resuming the same item is suppressed.
+        {
+            let mut state = lock(&global.session_poll_state);
+            let expired_at = state.idle_timeout + Duration::from_secs(1);
+            state
+                .activity
+                .insert("master".into(), std::time::Instant::now() - expired_at);
+        }
+        poll_sessions_once(&global, &manager).await;
+        assert_eq!(
+            request_count.load(Ordering::Relaxed),
+            4,
+            "an inactive master must not receive another Jellyfin request"
+        );
+        assert!(
+            !lock(&global.episode_refresh_active_items).contains_key("master"),
+            "inactivity must clear the remembered observer item edge"
+        );
+
+        mark_relevant_request_on(&global, "master");
+        poll_sessions_once(&global, &manager).await;
+        assert!(
+            matches!(
+                observation_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "resuming the same item after idle must not emit another observation"
+        );
+
+        sessions_tx
+            .send(vec![serde_json::json!({
+                "PlayState": { "IsPaused": false },
+                "NowPlayingItem": { "Id": "episode-2" }
+            })])
+            .unwrap();
+        poll_sessions_once(&global, &manager).await;
+        let new_item = observation_rx
+            .try_recv()
+            .expect("a genuinely new item after idle should emit an observation");
+        assert_eq!(new_item.master_id, "master");
+        assert_eq!(new_item.item_ids, vec!["episode-2"]);
+
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "relevant reflection reads should record activity"
+        );
+        assert_eq!(
+            request_count.load(Ordering::Relaxed),
+            6,
+            "each active poll cycle should make exactly one request for the shared master"
         );
 
         server.abort();
@@ -1628,6 +2057,10 @@ mod tests {
             next_waiter: AtomicU64::new(1),
             session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
@@ -1823,6 +2256,10 @@ mod tests {
             next_waiter: AtomicU64::new(1),
             session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(vec![("master".into(), api)])),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
@@ -2013,6 +2450,10 @@ mod tests {
             next_waiter: AtomicU64::new(1),
             session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
@@ -2160,6 +2601,7 @@ mod tests {
         reload_session_poll_apis_on(
             &global,
             vec![("master-added-after-startup".into(), added_api)],
+            Vec::new(),
         )
         .expect("poller API snapshot reload failed");
 
@@ -2406,6 +2848,10 @@ printf '%s' 'mounted deferred playback read' > '{}'
             next_waiter: AtomicU64::new(1),
             session_poll_state: Mutex::new(SessionPollState::default()),
             session_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
             poll_wake: Notify::new(),
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
@@ -3161,6 +3607,20 @@ printf '%s' 'mounted deferred playback read' > '{}'
                 Duration::from_secs(45),
                 vec![("live-master".into(), api)],
             );
+
+            let episode_refresh_api =
+                crate::jellyfin::JellyfinApi::new(&crate::config::JellyfinConfig {
+                    url: base.to_owned(),
+                    api_key: api_key.to_owned(),
+                    user_id: user_id.to_owned(),
+                    request_timeout: Some("15s".into()),
+                })?;
+            let (playback_item_tx, mut playback_item_rx) = tokio::sync::mpsc::unbounded_channel();
+
+            *lock(&global.episode_refresh_poll_apis) =
+                Arc::new(vec![("live-master".into(), episode_refresh_api)]);
+            *lock(&global.episode_refresh_tx) = Some(playback_item_tx);
+
             {
                 let mut state = lock(&global.session_poll_state);
                 state.idle_timeout = Duration::from_secs(60);
@@ -3257,6 +3717,10 @@ printf '%s' 'mounted deferred playback read' > '{}'
                 "live-master",
                 Path::new(path)
             ));
+            assert!(
+                playback_item_rx.try_recv().is_err(),
+                "paused playback must not emit an episode observation"
+            );
 
             let (wrong_callback, mut wrong_receiver) = make_waiter();
             let wrong_path = format!("{path}.wrong-path");
@@ -3298,6 +3762,18 @@ printf '%s' 'mounted deferred playback read' > '{}'
             );
             assert!(wrong_receiver.try_recv().is_err());
 
+            let observation = playback_item_rx
+                .try_recv()
+                .expect("resumed playback must emit an episode observation");
+            assert_eq!(observation.master_id, "live-master");
+            assert_eq!(observation.item_ids, vec![item_id.to_owned()]);
+
+            poll_sessions_once(&global, &manager).await;
+            assert!(
+                playback_item_rx.try_recv().is_err(),
+                "continued playback must not emit a duplicate observation"
+            );
+
             report("/Sessions/Playing/Stopped", false).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
@@ -3326,6 +3802,12 @@ printf '%s' 'mounted deferred playback read' > '{}'
                 );
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
+            poll_sessions_once(&global, &manager).await;
+            assert!(
+                playback_item_rx.try_recv().is_err(),
+                "stopped playback must not emit an episode observation"
+            );
+
             let (stopped_callback, mut stopped_receiver) = make_waiter();
             assert!(matches!(
                 defer_read_on(
@@ -3345,11 +3827,193 @@ printf '%s' 'mounted deferred playback read' > '{}'
             );
             assert!(stopped_receiver.try_recv().is_err());
 
+            report("/Sessions/Playing", false).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                poll_sessions_once(&global, &manager).await;
+
+                if let Ok(observation) = playback_item_rx.try_recv() {
+                    assert_eq!(observation.master_id, "live-master");
+                    assert_eq!(observation.item_ids, vec![item_id.to_owned()]);
+                    break;
+                }
+
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "restarted playback did not emit a new episode observation"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            report("/Sessions/Playing/Stopped", false).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                poll_sessions_once(&global, &manager).await;
+                let active = lock(&global.episode_refresh_active_items)
+                    .get("live-master")
+                    .is_some_and(|items| !items.is_empty());
+
+                if !active {
+                    break;
+                }
+
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "final stopped session did not clear observer state"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
             shutdown_mount_on(&global, &mount.mount_id);
             drop(wrong_receiver);
             drop(stopped_receiver);
-            eprintln!("  no-session / paused / wrong-path / playing / stopped: PASS");
+            eprintln!(
+                "  deferred reads and episode observer: paused / playing / duplicate suppression / stop / restart: PASS"
+            );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod episode_refresh_item_history_tests {
+    use super::*;
+
+    #[test]
+    fn item_history_survives_idle_but_empty_sessions_reset_it() {
+        let mut active = HashMap::new();
+        let mut history = HashMap::new();
+        let now = std::time::Instant::now();
+
+        let first = update_episode_refresh_items(
+            "master",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            now,
+        );
+        assert_eq!(first, ["episode-1"]);
+
+        active.remove("master");
+        let resumed = update_episode_refresh_items(
+            "master",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            now,
+        );
+        assert!(resumed.is_empty());
+
+        update_episode_refresh_items("master", HashSet::new(), &mut active, &mut history, now);
+        let restarted = update_episode_refresh_items(
+            "master",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            now,
+        );
+        assert_eq!(restarted, ["episode-1"]);
+    }
+
+    #[test]
+    fn item_history_expires_after_ttl_without_empty_session_response() {
+        let mut active = HashMap::new();
+        let mut history = HashMap::new();
+        let first_seen = std::time::Instant::now();
+
+        let first = update_episode_refresh_items(
+            "master",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            first_seen,
+        );
+        assert_eq!(first, ["episode-1"]);
+
+        // A successful observation just before expiry refreshes the TTL.
+        active.remove("master");
+        let observed_again =
+            first_seen + EPISODE_REFRESH_ITEM_HISTORY_TTL - std::time::Duration::from_secs(1);
+        let suppressed = update_episode_refresh_items(
+            "master",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            observed_again,
+        );
+        assert!(suppressed.is_empty());
+
+        // The item becomes eligible after six hours without another observation.
+        active.remove("master");
+        let after_expiry = observed_again + EPISODE_REFRESH_ITEM_HISTORY_TTL;
+        let replay = update_episode_refresh_items(
+            "master",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            after_expiry,
+        );
+        assert_eq!(replay, ["episode-1"]);
+    }
+
+    #[test]
+    fn item_history_is_bounded_and_evicts_oldest_items() {
+        let mut active = HashMap::new();
+        let mut history = HashMap::new();
+        let now = std::time::Instant::now();
+
+        for index in 0..=MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER {
+            let item_id = format!("episode-{index}");
+            let emitted = update_episode_refresh_items(
+                "master",
+                HashSet::from([item_id.clone()]),
+                &mut active,
+                &mut history,
+                now,
+            );
+            assert_eq!(emitted, [item_id]);
+        }
+
+        let remembered = history.get("master").unwrap();
+        assert_eq!(
+            remembered.len(),
+            MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER
+        );
+        assert_eq!(
+            remembered.front().map(|(id, _)| id.as_str()),
+            Some("episode-1")
+        );
+
+        let evicted = update_episode_refresh_items(
+            "master",
+            HashSet::from(["episode-0".to_owned()]),
+            &mut active,
+            &mut history,
+            now,
+        );
+        assert_eq!(evicted, ["episode-0"]);
+    }
+
+    #[test]
+    fn item_history_is_isolated_per_master() {
+        let mut active = HashMap::new();
+        let mut history = HashMap::new();
+        let now = std::time::Instant::now();
+
+        update_episode_refresh_items(
+            "master-a",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            now,
+        );
+        let other_master = update_episode_refresh_items(
+            "master-b",
+            HashSet::from(["episode-1".to_owned()]),
+            &mut active,
+            &mut history,
+            now,
+        );
+        assert_eq!(other_master, ["episode-1"]);
     }
 }

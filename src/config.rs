@@ -1438,6 +1438,11 @@ pub struct RefreshConfig {
 
     #[serde(default = "default_refresh_completion_threshold")]
     pub read_completion_threshold: String,
+
+    /// Refresh when a playback-matched episode has this many or fewer
+    /// episodes remaining in its cached policy window. Zero disables it.
+    #[serde(default = "default_playback_episode_refresh_threshold")]
+    pub playback_episode_refresh_threshold: u32,
 }
 
 impl RefreshConfig {
@@ -1470,6 +1475,9 @@ fn default_refresh_read_delay() -> String {
 }
 fn default_refresh_completion_threshold() -> String {
     "1MiB".to_string()
+}
+fn default_playback_episode_refresh_threshold() -> u32 {
+    0
 }
 fn default_view_uid() -> u32 {
     1000
@@ -4244,6 +4252,35 @@ refresh:
         let refresh: super::RefreshConfig =
             serde_yaml::from_str("read_trigger: enabled\ninterval: 0\nlockout: 10m\n").unwrap();
         assert!(refresh.read_trigger_enabled());
+    }
+
+    #[test]
+    fn playback_episode_refresh_threshold_defaults_to_disabled() {
+        let refresh: super::RefreshConfig =
+            serde_yaml::from_str("interval: 0\nlockout: 10m\n").unwrap();
+        assert_eq!(refresh.playback_episode_refresh_threshold, 0);
+    }
+
+    #[test]
+    fn playback_episode_refresh_threshold_accepts_yaml_integer() {
+        let refresh: super::RefreshConfig = serde_yaml::from_str(
+            "interval: 0\nlockout: 10m\nplayback_episode_refresh_threshold: 3\n",
+        )
+        .unwrap();
+        assert_eq!(refresh.playback_episode_refresh_threshold, 3);
+    }
+
+    #[test]
+    fn playback_episode_refresh_threshold_rejects_string_and_negative_values() {
+        for yaml in [
+            "interval: 0\nlockout: 10m\nplayback_episode_refresh_threshold: \"3\"\n",
+            "interval: 0\nlockout: 10m\nplayback_episode_refresh_threshold: -1\n",
+        ] {
+            assert!(
+                serde_yaml::from_str::<super::RefreshConfig>(yaml).is_err(),
+                "unexpectedly accepted YAML: {yaml}"
+            );
+        }
     }
 
     fn master_with_mappings(mappings: &[(&str, &str)]) -> MasterConfig {

@@ -415,16 +415,34 @@ impl MasterAvailabilityManager {
         paths: &[PathBuf],
     ) -> Result<bool, String> {
         if !global.enabled {
+            tracing::info!(
+                master_id = %id,
+                manual,
+                reason = "global_availability_disabled",
+                "Master activation not permitted"
+            );
             return Err("master availability orchestration is disabled".into());
         }
 
         if !config.enabled {
+            tracing::info!(
+                master_id = %id,
+                manual,
+                reason = "master_availability_disabled",
+                "Master activation not permitted"
+            );
             return Err(format!("availability is disabled for master '{id}'"));
         }
 
         {
             let state = entry.state.lock().await;
             if state.manual_offline && !manual {
+                tracing::info!(
+                    master_id = %id,
+                    manual,
+                    reason = "manual_offline",
+                    "Automatic master activation blocked"
+                );
                 return Err(format!("master '{id}' is manually offline"));
             }
         }
@@ -443,14 +461,31 @@ impl MasterAvailabilityManager {
 
                 state.state = "available".into();
                 state.last_transition_at = Some(Timestamp::now());
+
+                tracing::debug!(
+                    master_id = %id,
+                    manual,
+                    reason = "already_ready",
+                    "Master is already ready; activation command not required"
+                );
                 return Ok(false);
             }
         }
 
-        let wake = config
-            .wake
-            .clone()
-            .ok_or_else(|| format!("master '{id}' is unavailable and has no wake command"))?;
+        let wake = match config.wake.clone() {
+            Some(wake) => wake,
+            None => {
+                tracing::info!(
+                    master_id = %id,
+                    manual,
+                    reason = "wake_command_not_configured",
+                    "Master is unavailable but no wake command is configured"
+                );
+                return Err(format!(
+                    "master '{id}' is unavailable and has no wake command"
+                ));
+            }
+        };
 
         let permitted = if manual {
             wake.manual == ManualCommandPolicy::Enabled
@@ -459,6 +494,15 @@ impl MasterAvailabilityManager {
         };
 
         if !permitted {
+            tracing::info!(
+                master_id = %id,
+                manual,
+                automatic_policy = ?wake.automatic,
+                manual_policy = ?wake.manual,
+                reason = "wake_policy_denied",
+                "Master wake command is not permitted by policy"
+            );
+
             let mut state = entry.state.lock().await;
             state.state = if state.manual_offline {
                 "manual_offline"
@@ -472,6 +516,12 @@ impl MasterAvailabilityManager {
                 "wake command policy does not permit activation of '{id}'"
             ));
         }
+
+        tracing::info!(
+            master_id = %id,
+            manual,
+            "Master activation proceeding; wake policy permits command execution"
+        );
 
         {
             let mut state = entry.state.lock().await;
@@ -526,6 +576,12 @@ impl MasterAvailabilityManager {
                 }
 
                 if tokio::time::Instant::now() >= deadline {
+                    tracing::info!(
+                        master_id = %id,
+                        manual,
+                        reason = "readiness_timeout",
+                        "Master activation did not reach readiness before timeout"
+                    );
                     return Err(format!("master '{id}' did not become ready before timeout"));
                 }
 
@@ -544,9 +600,25 @@ impl MasterAvailabilityManager {
                 state.manual_offline = false;
                 state.state = "available".into();
                 state.last_transition_at = Some(Timestamp::now());
+
+                tracing::info!(
+                    master_id = %id,
+                    manual,
+                    was_woken,
+                    state = "available",
+                    "Master activation/readiness completed successfully"
+                );
                 Ok(was_woken)
             }
             Err(error) => {
+                tracing::info!(
+                    master_id = %id,
+                    manual,
+                    state = "unavailable",
+                    error = %error,
+                    "Master activation/readiness failed"
+                );
+
                 state.state = if state.manual_offline {
                     "manual_offline"
                 } else {
