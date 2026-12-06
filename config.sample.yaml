@@ -11,6 +11,7 @@ refresh:
   lockout: 20s
   read_delay: 10s
   read_completion_threshold: 1MiB
+  playback_episode_refresh_threshold: 0
 
 library_snapshots:
   enabled: true

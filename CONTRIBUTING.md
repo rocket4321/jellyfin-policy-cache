@@ -129,6 +129,10 @@ When you add or change an option, behavior, command, or metric:
 - **Jellyfin contract tests** use saved API responses under the test fixtures.
   If you rely on a new Jellyfin API field, add a fixture (sanitized of real
   names, paths, and tokens) and record which Jellyfin versions you tested.
+- The `scripts/update-jellyfin-versions.py` utility is maintainer-only.
+  It is an interactive script that queries `ghcr.io` to update the supported
+  Jellyfin version manifest. Contributors should not run it as part of normal
+  development or testing.
 - Tests must never contain real API keys, tokens, hostnames, or personal paths.
 
 ## Pull request process

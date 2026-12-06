@@ -1021,6 +1021,7 @@ refresh:
   lockout: "20m"
   read_delay: "20m"
   read_completion_threshold: "1MiB"
+  playback_episode_refresh_threshold: 0
 ```
 
 | Field | Default | Description |
@@ -1030,8 +1031,30 @@ refresh:
 | `lockout` | `"20m"` | Lockout interval between refresh operations |
 | `read_delay` | `"20m"` | Delay before a read-triggered refresh is scheduled |
 | `read_completion_threshold` | `"1MiB"` | How close a read must get to the end of a file to qualify as complete |
+| `playback_episode_refresh_threshold` | `0` | Refresh when a playing episode has this many or fewer selected episodes remaining in its series within a view's cached policy-selection window; `0` disables this behavior |
 
 Read-triggered refresh is disabled by default. Set `read_trigger: enabled` to activate it. The completion threshold is an end-of-file tolerance: with the default `1MiB`, a read can qualify when it reaches to within 1 MiB of the file's end. A zero periodic interval means no periodic refresh is scheduled.
+
+**Playback episode refresh.** Set `playback_episode_refresh_threshold` to a
+positive integer to request a refresh when playback reaches the configured
+number of selected episodes remaining. An observation qualifies only when the
+currently playing item resolves as an episode and is present in a runtime
+view's cached policy-selection window. JPC counts actual selected episode
+entries in the same series, starting with and including the currently playing
+episode. It does not infer missing episodes from episode numbers, so gaps and
+season boundaries are handled using the selected entries themselves. A
+refresh is requested when the remaining count is less than or equal to the
+threshold. The default `0` disables the feature.
+
+The observer uses the shared, per-master Jellyfin `/Sessions` poller and
+detects newly active, unpaused item IDs. Repeated polls during the same
+continuous playback do not repeatedly request refreshes; stopping and
+restarting playback can create a new trigger. This feature does not require a
+staging cache or a deferred reflection read. The resulting request is a normal
+non-forced whole-app refresh. It is subject to the configured refresh lockout
+and refresh-queue capacity; if a refresh is already active, the lockout has not
+expired, or the queue is temporarily full, the request remains pending for a
+later retry.
 
 ## 2.8 Library snapshots
 
