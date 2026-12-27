@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: debian:12
-      options: --device=/dev/fuse --cap-add=SYS_ADMIN
+      options: --device=/dev/fuse --cap-add=SYS_ADMIN --security-opt apparmor:unconfined
     defaults:
       run:
         shell: bash
@@ -47,16 +47,23 @@ jobs:
 
       - name: Test
         run: |
+          echo "===== USER AND CAPABILITIES ====="
+          id
+          grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status
+
           echo "===== FUSE DEVICE CHECK ====="
-          if test -c /dev/fuse; then
-            ls -l /dev/fuse
-            echo "FUSE device is available."
-          else
+          ls -l /dev/fuse
+          if ! test -c /dev/fuse; then
             echo "::error::/dev/fuse is missing or is not a character device."
-            ls -ld /dev/fuse 2>&1 || true
             exit 1
           fi
+          echo "FUSE device is available."
           echo user_allow_other | tee -a /etc/fuse.conf
+
+          echo "===== FUSE MOUNT TEST ====="
+          cargo test --locked filesystem::tests::fuse_mount_reads_cached_content_after_master_disappears -- --nocapture
+
+          echo "===== FULL TEST SUITE ====="
           cargo test --locked
 
       - name: Build, smoke-test, and package x86-64
@@ -143,7 +150,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: x86_64-release
           path: release-assets
@@ -234,13 +241,13 @@ jobs:
       contents: write
     steps:
       - name: Download x86-64 release assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: x86_64-release
           path: dist
 
       - name: Download ARM64 release assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: aarch64-release
           path: dist
@@ -258,7 +265,7 @@ jobs:
           test -s dist/THIRD-PARTY-LICENSES.html
           (cd dist && sha256sum --check ./*.tar.gz.sha256)
 
-      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: |
             dist/*.tar.gz
