@@ -1730,6 +1730,11 @@ mod tests {
     fn namespace_scans_fail_on_unreadable_subdirectory() {
         use std::os::unix::fs::PermissionsExt;
 
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("Skipping permission test when running as root");
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("master");
         let inaccessible = root.join("inaccessible");
