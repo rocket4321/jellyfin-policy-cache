@@ -563,6 +563,7 @@ mod tests {
                 },
             ],
             next_up: vec![],
+            currently_watching: Vec::new(),
         };
 
         let mut master_files = std::collections::HashMap::new();
@@ -697,6 +698,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let inventory = build_master_file_inventory(&master, &library).unwrap();
@@ -727,6 +729,7 @@ mod tests {
         let original_library = MediaLibrary {
             items: Vec::new(),
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_files = std::collections::HashMap::new();
@@ -780,6 +783,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         save_library_preserving_master_files(base_dir.path(), "test_master", &updated_library)
@@ -819,6 +823,7 @@ mod tests {
         let library = MediaLibrary {
             items: Vec::new(),
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         save(&base_dir, "test_master", &library, &Default::default()).unwrap();
@@ -846,6 +851,7 @@ mod tests {
         let library = MediaLibrary {
             items: Vec::new(),
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
         save(&base_dir, "test_master", &library, &Default::default()).unwrap();
 
@@ -876,6 +882,7 @@ mod tests {
         let library = MediaLibrary {
             items: Vec::new(),
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
         save(&alias, "test_master", &library, &Default::default()).unwrap();
 

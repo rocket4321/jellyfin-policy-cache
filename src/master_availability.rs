@@ -1,7 +1,9 @@
+use crate::config::MasterTrigger;
 use crate::config::{
     AutomaticCommandPolicy, AvailabilityConfig, CommandSpec, DeactivationTrigger,
     ManualCommandPolicy, MasterAvailabilityConfig, parse_duration,
 };
+use crate::history::{self, Event as HistoryEvent};
 use jiff::Timestamp;
 use std::{
     collections::HashMap,
@@ -9,7 +11,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
@@ -42,6 +44,7 @@ struct MasterState {
     orchestrator_started: bool,
     active_leases: usize,
     last_transition_at: Option<Timestamp>,
+    active_since: Option<Instant>,
     last_detected_online: Option<bool>,
     last_detected_at: Option<Timestamp>,
     idle_since: Option<std::time::Instant>,
@@ -57,6 +60,12 @@ struct MasterAvailabilitySettings {
 struct AvailabilitySettings {
     global: Arc<AvailabilityConfig>,
     masters: HashMap<String, Arc<MasterAvailabilitySettings>>,
+}
+
+#[derive(Clone, Copy)]
+struct ActivationRequest {
+    manual: bool,
+    trigger: MasterTrigger,
 }
 
 struct MasterEntry {
@@ -173,9 +182,7 @@ impl MasterAvailabilityManager {
     }
 
     fn entry(&self, id: &str) -> Result<Arc<MasterEntry>, String> {
-        self.entries
-            .lock()
-            .unwrap()
+        entries_lock(&self.entries)
             .get(id)
             .cloned()
             .ok_or_else(|| format!("unknown master '{id}'"))
@@ -204,6 +211,17 @@ impl MasterAvailabilityManager {
                 .config
                 .activation
                 .contains(&crate::config::ActivationTrigger::PlaybackMatch))
+    }
+
+    /// Whether an episode-refresh threshold may trigger automatic activation.
+    pub fn episode_refresh_threshold_activation_enabled(&self, id: &str) -> Result<bool, String> {
+        let (global, master) = self.settings_for(id)?;
+        Ok(global.enabled
+            && master.config.enabled
+            && master
+                .config
+                .activation
+                .contains(&crate::config::ActivationTrigger::EpisodeRefreshThreshold))
     }
 
     /// Return the manual-offline flag without probing or changing master state.
@@ -291,6 +309,13 @@ impl MasterAvailabilityManager {
         if !config.enabled {
             return Err(format!("availability is disabled for master '{id}'"));
         }
+        if !config.activation.contains(&MasterTrigger::ManualActivation) {
+            tracing::info!(master_id = %id, trigger = MasterTrigger::ManualActivation.as_str(), reason = "activation_trigger_denied", "Master activation not permitted");
+            return Err(format!(
+                "master '{id}' activation trigger '{}' is not enabled",
+                MasterTrigger::ManualActivation.as_str()
+            ));
+        }
 
         let ready = readiness_ready(id, "status-readiness", &global.readiness, paths).await;
 
@@ -301,6 +326,7 @@ impl MasterAvailabilityManager {
         if !ready {
             state.manual_offline = true;
             state.state = "manual_offline".into();
+            state.active_since = None;
             state.last_transition_at = Some(Timestamp::now());
 
             return Err(format!(
@@ -308,9 +334,23 @@ impl MasterAvailabilityManager {
             ));
         }
 
+        let transitioned = state.state != "available" || state.manual_offline;
         state.manual_offline = false;
         state.state = "available".into();
         state.last_transition_at = Some(Timestamp::now());
+        if transitioned || state.active_since.is_none() {
+            state.active_since = Some(Instant::now());
+        }
+        drop(state);
+
+        if transitioned {
+            history::global().record_lifecycle(
+                HistoryEvent::MasterActivate,
+                MasterTrigger::ManualActivation,
+                id,
+                Some(Duration::ZERO),
+            );
+        }
 
         Ok(())
     }
@@ -322,25 +362,65 @@ impl MasterAvailabilityManager {
         let config = &master.config;
         let paths = master.paths.as_slice();
 
-        self.ensure_online_serialized(id, manual, &entry, &global, config, paths)
-            .await
-            .map(|_| ())
+        let trigger = if manual {
+            MasterTrigger::ManualActivation
+        } else {
+            MasterTrigger::BeforeOperation
+        };
+        self.ensure_online_serialized(
+            id,
+            ActivationRequest { manual, trigger },
+            &entry,
+            &global,
+            config,
+            paths,
+        )
+        .await
+        .map(|_| ())
     }
 
+    #[cfg(test)]
     pub async fn ensure_online_and_acquire_lease(
         &self,
         id: &str,
         manual: bool,
     ) -> Result<(), String> {
-        self.ensure_online_and_acquire_lease_with_activation(id, manual)
-            .await
-            .map(|_| ())
+        self.ensure_online_and_acquire_lease_with_trigger(
+            id,
+            manual,
+            if manual {
+                MasterTrigger::ManualActivation
+            } else {
+                MasterTrigger::BeforeOperation
+            },
+        )
+        .await
+        .map(|_| ())
     }
 
+    #[cfg(test)]
     pub async fn ensure_online_and_acquire_lease_with_activation(
         &self,
         id: &str,
         manual: bool,
+    ) -> Result<bool, String> {
+        self.ensure_online_and_acquire_lease_with_trigger(
+            id,
+            manual,
+            if manual {
+                MasterTrigger::ManualActivation
+            } else {
+                MasterTrigger::ReadActivity
+            },
+        )
+        .await
+    }
+
+    pub async fn ensure_online_and_acquire_lease_with_trigger(
+        &self,
+        id: &str,
+        manual: bool,
+        trigger: MasterTrigger,
     ) -> Result<bool, String> {
         let entry = self.entry(id)?;
         let _operation = entry.operation.lock().await;
@@ -349,7 +429,14 @@ impl MasterAvailabilityManager {
         let paths = master.paths.as_slice();
 
         let was_woken = self
-            .ensure_online_serialized(id, manual, &entry, &global, config, paths)
+            .ensure_online_serialized(
+                id,
+                ActivationRequest { manual, trigger },
+                &entry,
+                &global,
+                config,
+                paths,
+            )
             .await?;
 
         let mut state = entry.state.lock().await;
@@ -359,11 +446,11 @@ impl MasterAvailabilityManager {
         Ok(was_woken)
     }
 
-    /// Acquire a file lease only if the master is already ready.
-    ///
-    /// This method never runs lifecycle commands. It is intended for
-    /// cache fallback decisions where an offline master must remain offline.
-    pub async fn try_acquire_lease_if_online(&self, id: &str) -> Result<bool, String> {
+    pub async fn is_online_without_waking_with_trigger(
+        &self,
+        id: &str,
+        trigger: MasterTrigger,
+    ) -> Result<bool, String> {
         let entry = self.entry(id)?;
         let _operation = entry.operation.lock().await;
         let (global, master) = self.settings_for(id)?;
@@ -390,30 +477,114 @@ impl MasterAvailabilityManager {
         let mut state = entry.state.lock().await;
         state.last_detected_online = Some(ready);
         state.last_detected_at = Some(Timestamp::now());
+        let transitioned = ready && state.state != "available";
 
+        if ready {
+            state.state = "available".into();
+            if transitioned || state.active_since.is_none() {
+                state.active_since = Some(Instant::now());
+            }
+        } else {
+            state.state = "unavailable".into();
+            state.active_since = None;
+        }
+        state.last_transition_at = Some(Timestamp::now());
+        drop(state);
+
+        if transitioned {
+            history::global().record_lifecycle(
+                HistoryEvent::MasterActivate,
+                trigger,
+                id,
+                Some(Duration::ZERO),
+            );
+        }
+        Ok(ready)
+    }
+
+    /// Acquire a file lease only if the master is already ready.
+    ///
+    /// This method never runs lifecycle commands. It is intended for
+    /// cache fallback decisions where an offline master must remain offline.
+    pub async fn try_acquire_lease_if_online(&self, id: &str) -> Result<bool, String> {
+        self.try_acquire_lease_if_online_with_trigger(id, MasterTrigger::ReadActivity)
+            .await
+    }
+
+    pub async fn try_acquire_lease_if_online_with_trigger(
+        &self,
+        id: &str,
+        trigger: MasterTrigger,
+    ) -> Result<bool, String> {
+        let entry = self.entry(id)?;
+        let _operation = entry.operation.lock().await;
+        let (global, master) = self.settings_for(id)?;
+        let config = &master.config;
+        let paths = master.paths.as_slice();
+
+        if !global.enabled {
+            return Err("master availability orchestration is disabled".into());
+        }
+
+        if !config.enabled {
+            return Err(format!("availability is disabled for master '{id}'"));
+        }
+
+        {
+            let state = entry.state.lock().await;
+            if state.manual_offline {
+                return Ok(false);
+            }
+        }
+
+        let ready = readiness_ready(id, "availability-readiness", &global.readiness, paths).await;
+
+        let mut state = entry.state.lock().await;
+        state.last_detected_online = Some(ready);
+        state.last_detected_at = Some(Timestamp::now());
         if !ready {
             state.state = "unavailable".into();
+            state.active_since = None;
             state.last_transition_at = Some(Timestamp::now());
             return Ok(false);
         }
 
+        let transitioned = state.state != "available";
         state.state = "available".into();
+        if transitioned || state.active_since.is_none() {
+            state.active_since = Some(Instant::now());
+        }
         state.last_transition_at = Some(Timestamp::now());
         state.active_leases = state.active_leases.saturating_add(1);
         state.idle_since = None;
+        drop(state);
 
+        if transitioned {
+            history::global().record_lifecycle(
+                HistoryEvent::MasterActivate,
+                trigger,
+                id,
+                Some(Duration::ZERO),
+            );
+        }
         Ok(true)
     }
 
     async fn ensure_online_serialized(
         &self,
         id: &str,
-        manual: bool,
+        request: ActivationRequest,
         entry: &MasterEntry,
         global: &AvailabilityConfig,
         config: &MasterAvailabilityConfig,
         paths: &[PathBuf],
     ) -> Result<bool, String> {
+        let ActivationRequest { manual, trigger } = request;
+        let manual = manual
+            || matches!(
+                trigger,
+                MasterTrigger::ManualActivation | MasterTrigger::ManualRefresh
+            );
         if !global.enabled {
             tracing::info!(
                 master_id = %id,
@@ -447,29 +618,62 @@ impl MasterAvailabilityManager {
             }
         }
 
+        let activation_started = Instant::now();
         let ready = readiness_ready(id, "activation-readiness", &global.readiness, paths).await;
 
-        {
+        let already_ready_transition = {
             let mut state = entry.state.lock().await;
             state.last_detected_online = Some(ready);
             state.last_detected_at = Some(Timestamp::now());
-
             if ready {
+                let transitioned = state.state != "available" || state.manual_offline;
                 if manual {
                     state.manual_offline = false;
                 }
-
                 state.state = "available".into();
                 state.last_transition_at = Some(Timestamp::now());
-
-                tracing::debug!(
-                    master_id = %id,
-                    manual,
-                    reason = "already_ready",
-                    "Master is already ready; activation command not required"
-                );
-                return Ok(false);
+                if transitioned || state.active_since.is_none() {
+                    state.active_since = Some(Instant::now());
+                }
+                Some(transitioned)
+            } else {
+                state.state = if state.manual_offline {
+                    "manual_offline"
+                } else {
+                    "unavailable"
+                }
+                .into();
+                state.active_since = None;
+                state.last_transition_at = Some(Timestamp::now());
+                None
             }
+        };
+
+        if let Some(transitioned) = already_ready_transition {
+            if transitioned {
+                history::global().record_lifecycle(
+                    HistoryEvent::MasterActivate,
+                    trigger,
+                    id,
+                    Some(activation_started.elapsed()),
+                );
+            }
+            tracing::debug!(
+                master_id = %id,
+                manual,
+                transitioned,
+                reason = "already_ready",
+                "Master is already ready; activation command not required"
+            );
+            return Ok(false);
+        }
+
+        if !config.activation.contains(&trigger) {
+            tracing::info!(master_id = %id, trigger = trigger.as_str(), reason = "activation_trigger_denied", "Master activation not permitted");
+            return Err(format!(
+                "master '{id}' activation trigger '{}' is not enabled",
+                trigger.as_str()
+            ));
         }
 
         let wake = match config.wake.clone() {
@@ -490,7 +694,7 @@ impl MasterAvailabilityManager {
         let permitted = if manual {
             wake.manual == ManualCommandPolicy::Enabled
         } else {
-            wake.automatic == AutomaticCommandPolicy::Always
+            wake.automatic == AutomaticCommandPolicy::WhenTriggered
         };
 
         if !permitted {
@@ -595,11 +799,12 @@ impl MasterAvailabilityManager {
 
         let mut state = entry.state.lock().await;
 
-        match activation_result {
+        let result = match activation_result {
             Ok(was_woken) => {
                 state.manual_offline = false;
                 state.state = "available".into();
                 state.last_transition_at = Some(Timestamp::now());
+                state.active_since = Some(Instant::now());
 
                 tracing::info!(
                     master_id = %id,
@@ -628,10 +833,39 @@ impl MasterAvailabilityManager {
                 state.last_transition_at = Some(Timestamp::now());
                 Err(error)
             }
+        };
+        drop(state);
+
+        if result.is_ok() {
+            history::global().record_lifecycle(
+                HistoryEvent::MasterActivate,
+                trigger,
+                id,
+                Some(activation_started.elapsed()),
+            );
         }
+        result
     }
 
     pub async fn shutdown_master(&self, id: &str, manual: bool) -> Result<(), String> {
+        self.shutdown_master_with_trigger(
+            id,
+            manual,
+            if manual {
+                MasterTrigger::ManualDeactivation
+            } else {
+                MasterTrigger::Idle
+            },
+        )
+        .await
+    }
+
+    pub async fn shutdown_master_with_trigger(
+        &self,
+        id: &str,
+        manual: bool,
+        trigger: MasterTrigger,
+    ) -> Result<(), String> {
         let entry = self.entry(id)?;
         let _operation = entry.operation.lock().await;
         let (global, master) = self.settings_for(id)?;
@@ -646,6 +880,15 @@ impl MasterAvailabilityManager {
             return Err(format!("availability is disabled for master '{id}'"));
         }
 
+        if !config.deactivation.contains(&trigger) {
+            tracing::info!(master_id = %id, trigger = trigger.as_str(), reason = "deactivation_trigger_denied", "Master deactivation not permitted");
+            return Err(format!(
+                "master '{id}' deactivation trigger '{}' is not enabled",
+                trigger.as_str()
+            ));
+        }
+
+        let manual = manual || trigger == MasterTrigger::ManualDeactivation;
         let shutdown = config
             .shutdown
             .clone()
@@ -665,7 +908,7 @@ impl MasterAvailabilityManager {
                 shutdown.manual == ManualCommandPolicy::Enabled
             } else {
                 match shutdown.automatic {
-                    AutomaticCommandPolicy::Always => true,
+                    AutomaticCommandPolicy::WhenTriggered => true,
                     AutomaticCommandPolicy::Never => false,
                     AutomaticCommandPolicy::WhenStarted => state.orchestrator_started,
                 }
@@ -754,7 +997,14 @@ impl MasterAvailabilityManager {
                     state.orchestrator_started = false;
                     state.idle_since = None;
                     state.last_transition_at = Some(Timestamp::now());
-
+                    let active_duration = state.active_since.take().map(|since| since.elapsed());
+                    drop(state);
+                    history::global().record_lifecycle(
+                        HistoryEvent::MasterDeactivate,
+                        trigger,
+                        id,
+                        active_duration,
+                    );
                     return Ok(());
                 }
             }
@@ -898,7 +1148,11 @@ impl MasterAvailabilityManager {
                 id
             );
 
-            results.push((id.clone(), self.shutdown_master(&id, false).await));
+            results.push((
+                id.clone(),
+                self.shutdown_master_with_trigger(&id, false, MasterTrigger::AfterOperation)
+                    .await,
+            ));
         }
 
         results
@@ -971,7 +1225,9 @@ impl MasterAvailabilityManager {
                 delay
             );
 
-            let result = self.shutdown_master(&id, false).await;
+            let result = self
+                .shutdown_master_with_trigger(&id, false, MasterTrigger::Idle)
+                .await;
 
             if result.is_err() {
                 entry.state.lock().await.idle_since = Some(std::time::Instant::now());
@@ -1320,6 +1576,44 @@ mod tests {
     }
 
     #[test]
+    fn episode_refresh_threshold_activation_requires_its_own_enabled_trigger() {
+        let check = |global_enabled,
+                     master_enabled,
+                     activation: Vec<crate::config::ActivationTrigger>,
+                     expected| {
+            let manager = MasterAvailabilityManager::new(AvailabilityConfig {
+                enabled: global_enabled,
+                ..AvailabilityConfig::default()
+            });
+            manager.register_master(
+                "master",
+                MasterAvailabilityConfig {
+                    enabled: master_enabled,
+                    activation,
+                    ..MasterAvailabilityConfig::default()
+                },
+                Vec::new(),
+            );
+
+            assert_eq!(
+                manager
+                    .episode_refresh_threshold_activation_enabled("master")
+                    .unwrap(),
+                expected
+            );
+        };
+
+        use crate::config::ActivationTrigger as Trigger;
+
+        check(false, true, vec![Trigger::EpisodeRefreshThreshold], false);
+        check(true, false, vec![Trigger::EpisodeRefreshThreshold], false);
+        check(true, true, Vec::new(), false);
+        check(true, true, vec![Trigger::PlaybackMatch], false);
+        check(true, true, vec![Trigger::BeforeOperation], false);
+        check(true, true, vec![Trigger::EpisodeRefreshThreshold], true);
+    }
+
+    #[test]
     fn entries_lock_recovers_poisoned_entries_mutex() {
         let manager = MasterAvailabilityManager::new(AvailabilityConfig::default());
 
@@ -1483,7 +1777,8 @@ mod tests {
             args: vec![path.to_string_lossy().into_owned()],
         });
         config.deactivation = vec![crate::config::DeactivationTrigger::AfterOperation];
-        config.shutdown.as_mut().unwrap().automatic = crate::config::AutomaticCommandPolicy::Always;
+        config.shutdown.as_mut().unwrap().automatic =
+            crate::config::AutomaticCommandPolicy::WhenTriggered;
 
         let manager = MasterAvailabilityManager::new(AvailabilityConfig {
             enabled: true,
@@ -1552,7 +1847,7 @@ mod tests {
             crate::config::DeactivationTrigger::AfterOperation,
         ];
         let shutdown = config.shutdown.as_mut().unwrap();
-        shutdown.automatic = crate::config::AutomaticCommandPolicy::Always;
+        shutdown.automatic = crate::config::AutomaticCommandPolicy::WhenTriggered;
         shutdown.idle_delay = Some("60s".into());
 
         let manager = MasterAvailabilityManager::new(AvailabilityConfig {
@@ -1657,7 +1952,8 @@ mod tests {
             args: vec![],
         });
         config.deactivation = vec![crate::config::DeactivationTrigger::AfterOperation];
-        config.shutdown.as_mut().unwrap().automatic = crate::config::AutomaticCommandPolicy::Always;
+        config.shutdown.as_mut().unwrap().automatic =
+            crate::config::AutomaticCommandPolicy::WhenTriggered;
 
         let manager = MasterAvailabilityManager::new(AvailabilityConfig {
             enabled: true,
@@ -1918,11 +2214,21 @@ mod tests {
     fn activation_config(command: crate::config::CommandSpec) -> MasterAvailabilityConfig {
         MasterAvailabilityConfig {
             enabled: true,
-            activation: vec![crate::config::ActivationTrigger::OnReadMiss],
+            activation: vec![
+                crate::config::ActivationTrigger::ManualActivation,
+                crate::config::ActivationTrigger::ManualRefresh,
+                crate::config::ActivationTrigger::PeriodicSnapshot,
+                crate::config::ActivationTrigger::EpisodeRefreshThreshold,
+                crate::config::ActivationTrigger::BeforeOperation,
+                crate::config::ActivationTrigger::OnReadMiss,
+                crate::config::ActivationTrigger::PlaybackMatch,
+                crate::config::ActivationTrigger::ReadActivity,
+                crate::config::ActivationTrigger::StagingCopy,
+            ],
             wake: Some(crate::config::LifecycleCommandConfig {
                 command,
                 timeout: "2s".into(),
-                automatic: AutomaticCommandPolicy::Always,
+                automatic: AutomaticCommandPolicy::WhenTriggered,
                 manual: ManualCommandPolicy::Enabled,
                 verify_command: None,
                 idle_delay: None,
@@ -2389,7 +2695,7 @@ mod tests {
                         args: vec![wake_marker.to_string_lossy().into_owned()],
                     },
                     timeout: "1s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2494,7 +2800,7 @@ mod tests {
         });
         config.deactivation = vec![DeactivationTrigger::Idle];
         let shutdown = config.shutdown.as_mut().unwrap();
-        shutdown.automatic = AutomaticCommandPolicy::Always;
+        shutdown.automatic = AutomaticCommandPolicy::WhenTriggered;
         shutdown.idle_delay = idle_delay.map(str::to_string);
 
         let manager = MasterAvailabilityManager::new(AvailabilityConfig {
@@ -2654,7 +2960,7 @@ mod tests {
             "test",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: vec![crate::config::ActivationTrigger::OnReadMiss],
+                activation: vec![crate::config::ActivationTrigger::ReadActivity],
                 deactivation: vec![DeactivationTrigger::Idle],
                 wake: Some(crate::config::LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
@@ -2662,7 +2968,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     ..Default::default()
                 }),
@@ -2672,7 +2978,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "5s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     idle_delay: Some("1ms".into()),
                     ..Default::default()

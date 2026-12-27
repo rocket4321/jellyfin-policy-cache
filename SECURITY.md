@@ -66,7 +66,7 @@ ownership or device permissions.
 The global `access` policy defaults to `all`. This means every local user who
 can traverse the FUSE mount and pass ordinary Unix permission checks may read
 the files exposed by that mount; it does not restrict access to the Jellyfin
-service account. Prefer `owner`, `root-and-owner`, or an explicit UID allowlist
+service account. Prefer `owner`, `root_and_owner`, or an explicit UID allowlist
 when broader local access is not intended. Object-level overrides may further
 restrict access. Root remains permitted by the access-policy implementation.
 The `all` preset and explicit user lists may require `user_allow_other` in

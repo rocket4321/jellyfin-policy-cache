@@ -17,6 +17,8 @@ fn media_browser_authorization(api_key: &str) -> String {
 pub struct MediaLibrary {
     pub items: Vec<MediaItem>,
     pub next_up: Vec<MediaItem>,
+    #[serde(skip)]
+    pub currently_watching: Vec<MediaItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +158,75 @@ impl JellyfinItem {
         })
     }
 }
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduledTask {
+    #[serde(rename = "Id")]
+    pub id: String,
+
+    #[serde(rename = "Key")]
+    pub key: String,
+
+    #[serde(rename = "State")]
+    pub state: String,
+
+    #[serde(rename = "LastExecutionResult")]
+    pub last_execution_result: Option<ScheduledTaskExecutionResult>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduledTaskExecutionResult {
+    #[serde(rename = "Id")]
+    pub id: Option<String>,
+
+    #[serde(rename = "StartTimeUtc")]
+    pub start_time_utc: Option<Timestamp>,
+
+    #[serde(rename = "EndTimeUtc")]
+    pub end_time_utc: Option<Timestamp>,
+
+    #[serde(rename = "Status")]
+    pub status: Option<String>,
+
+    #[serde(rename = "ErrorMessage")]
+    pub error_message: Option<String>,
+
+    #[serde(rename = "LongErrorMessage")]
+    pub long_error_message: Option<String>,
+}
+
+/// How a Jellyfin scheduled task is identified. The `Key` is a stable,
+/// untranslated identifier chosen by the task's author; the `Id` is the
+/// GUID Jellyfin assigns. A task's display name is deliberately not accepted
+/// because it is translated and can change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskSelector {
+    Key(String),
+    Id(String),
+}
+
+fn normalize_task_id(id: &str) -> String {
+    id.chars()
+        .filter(|character| *character != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+impl TaskSelector {
+    pub fn matches(&self, task: &ScheduledTask) -> bool {
+        match self {
+            TaskSelector::Key(key) => task.key == *key,
+            TaskSelector::Id(id) => normalize_task_id(&task.id) == normalize_task_id(id),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            TaskSelector::Key(key) => format!("key {key}"),
+            TaskSelector::Id(id) => format!("id {id}"),
+        }
+    }
+}
+
 pub struct JellyfinApi {
     client: reqwest::Client,
     base_url: String,
@@ -180,6 +251,262 @@ impl JellyfinApi {
             api_key: config.api_key.clone(),
             user_id: config.user_id.clone(),
         })
+    }
+
+    async fn scheduled_task_response(
+        &self,
+        request: reqwest::RequestBuilder,
+        operation: &str,
+    ) -> Result<reqwest::Response, String> {
+        let response = request
+            .header("Authorization", media_browser_authorization(&self.api_key))
+            .send()
+            .await
+            .map_err(|error| format!("{operation} request failed: {error}"))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            let detail = detail.trim();
+            let detail = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            };
+
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(format!(
+                    "{operation} was denied by Jellyfin (HTTP {status});                      the API key may lack administrator permissions{detail}"
+                ));
+            }
+
+            return Err(format!(
+                "{operation} failed with Jellyfin HTTP {status}{detail}"
+            ));
+        }
+
+        Ok(response)
+    }
+
+    pub async fn scheduled_tasks(&self) -> Result<Vec<ScheduledTask>, String> {
+        let url = format!("{}/ScheduledTasks", self.base_url);
+        let response = self
+            .scheduled_task_response(self.client.get(url), "Listing scheduled tasks")
+            .await?;
+
+        response
+            .json::<Vec<ScheduledTask>>()
+            .await
+            .map_err(|error| format!("Could not decode Jellyfin scheduled tasks: {error}"))
+    }
+
+    pub async fn scheduled_task(&self, task_id: &str) -> Result<ScheduledTask, String> {
+        let url = format!("{}/ScheduledTasks/{task_id}", self.base_url);
+        let response = self
+            .scheduled_task_response(self.client.get(url), "Reading scheduled task")
+            .await?;
+
+        response
+            .json::<ScheduledTask>()
+            .await
+            .map_err(|error| format!("Could not decode Jellyfin scheduled task: {error}"))
+    }
+
+    pub async fn start_scheduled_task(&self, task_id: &str) -> Result<(), String> {
+        let url = format!("{}/ScheduledTasks/Running/{task_id}", self.base_url);
+        self.scheduled_task_response(self.client.post(url), "Starting Jellyfin scheduled task")
+            .await?;
+        Ok(())
+    }
+
+    pub async fn wait_for_library_scan(
+        &self,
+        poll_interval: std::time::Duration,
+    ) -> Result<(), String> {
+        self.wait_for_scheduled_task(
+            &TaskSelector::Key("RefreshLibrary".to_string()),
+            "Jellyfin library scan task (RefreshLibrary)",
+            poll_interval,
+        )
+        .await
+    }
+
+    /// Starts the scheduled task chosen by `selector` (or waits for it when it
+    /// is already running) and returns when that run has finished. `label`
+    /// names the task in messages.
+    pub async fn wait_for_scheduled_task(
+        &self,
+        selector: &TaskSelector,
+        label: &str,
+        poll_interval: std::time::Duration,
+    ) -> Result<(), String> {
+        self.wait_for_scheduled_task_result(selector, label, poll_interval)
+            .await
+            .map(|_| ())
+    }
+
+    /// Like `wait_for_scheduled_task`, but returns Jellyfin's published
+    /// execution result so callers can retain its reported duration/outcome.
+    pub async fn wait_for_scheduled_task_result(
+        &self,
+        selector: &TaskSelector,
+        label: &str,
+        poll_interval: std::time::Duration,
+    ) -> Result<ScheduledTaskExecutionResult, String> {
+        let tasks = self.scheduled_tasks().await?;
+        let initial = tasks
+            .into_iter()
+            .find(|task| selector.matches(task))
+            .ok_or_else(|| {
+                format!(
+                    "Jellyfin scheduled task with {} was not found. \
+                     List the available tasks with GET /ScheduledTasks.",
+                    selector.describe()
+                )
+            })?;
+
+        let already_running = matches!(initial.state.as_str(), "Running" | "Cancelling");
+        let previous_result = initial.last_execution_result.clone();
+
+        if already_running {
+            tracing::info!(
+                task_id = %initial.id,
+                state = %initial.state,
+                task = %label,
+                "Waiting for an existing Jellyfin scheduled task run."
+            );
+        } else {
+            match self.start_scheduled_task(&initial.id).await {
+                Ok(()) => {
+                    tracing::info!(
+                        task_id = %initial.id,
+                        task = %label,
+                        "Started Jellyfin scheduled task."
+                    );
+                }
+                Err(start_error) => {
+                    // Another client may have started the task between our
+                    // initial lookup and the start request. Re-query before
+                    // treating the start failure as final.
+                    let current = self.scheduled_task(&initial.id).await;
+                    match current {
+                        Ok(task) if matches!(task.state.as_str(), "Running" | "Cancelling") => {
+                            tracing::info!(
+                                task_id = %task.id,
+                                state = %task.state,
+                                task = %label,
+                                "Jellyfin scheduled task was started concurrently; waiting for it."
+                            );
+                        }
+                        Ok(task)
+                            if scheduled_task_result_changed(
+                                previous_result.as_ref(),
+                                task.last_execution_result.as_ref(),
+                            ) =>
+                        {
+                            return scheduled_task_execution_result_for(
+                                label,
+                                task.last_execution_result.as_ref(),
+                            );
+                        }
+                        Ok(_) => {
+                            return Err(start_error);
+                        }
+                        Err(check_error) => {
+                            return Err(format!(
+                                "{start_error}; additionally could not verify whether                                  another client started the task: {check_error}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut observed_running = already_running;
+        loop {
+            tokio::time::sleep(poll_interval).await;
+
+            let task = self.scheduled_task(&initial.id).await?;
+            match task.state.as_str() {
+                "Running" | "Cancelling" => {
+                    observed_running = true;
+                }
+                "Idle" => {
+                    let result = task.last_execution_result.as_ref();
+                    let changed = scheduled_task_result_changed(previous_result.as_ref(), result);
+
+                    if changed {
+                        return scheduled_task_execution_result_for(label, result);
+                    }
+
+                    if observed_running {
+                        return Err(format!(
+                            "{label} became idle without publishing a new execution result."
+                        ));
+                    }
+                }
+                state => {
+                    return Err(format!("{label} returned unknown state '{state}'."));
+                }
+            }
+        }
+    }
+
+    /// Asks Jellyfin to re-probe one item's media information. Returns when
+    /// Jellyfin has accepted the request; the refresh itself runs
+    /// asynchronously. Existing metadata and images are not replaced.
+    pub async fn refresh_item_media_info(
+        &self,
+        item_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.client
+            .post(format!("{}/Items/{item_id}/Refresh", self.base_url))
+            .header("Authorization", media_browser_authorization(&self.api_key))
+            .header("Content-Length", "0")
+            .query(&[
+                ("MetadataRefreshMode", "FullRefresh"),
+                ("ImageRefreshMode", "None"),
+                ("ReplaceAllMetadata", "false"),
+                ("ReplaceAllImages", "false"),
+            ])
+            .body("")
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// The runtime Jellyfin currently reports for each of `ids`.
+    pub async fn load_item_runtimes(
+        &self,
+        ids: &[String],
+    ) -> Result<
+        std::collections::HashMap<String, Option<i64>>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let mut runtimes = std::collections::HashMap::new();
+        for chunk in ids.chunks(100) {
+            let response: ItemsResponse = self
+                .client
+                .get(format!("{}/Items", self.base_url))
+                .header("Authorization", media_browser_authorization(&self.api_key))
+                .query(&[
+                    ("UserId", self.user_id.as_str()),
+                    ("Ids", chunk.join(",").as_str()),
+                    ("Fields", "RunTimeTicks"),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            for item in response.items {
+                runtimes.insert(item.id, item.runtime_ticks);
+            }
+        }
+        Ok(runtimes)
     }
 
     pub async fn load_library(
@@ -266,6 +593,7 @@ impl JellyfinApi {
         Ok(MediaLibrary {
             items,
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         })
     }
 
@@ -342,6 +670,41 @@ impl JellyfinApi {
 
         Ok(items)
     }
+    pub async fn load_currently_watching(
+        &self,
+    ) -> Result<Vec<MediaItem>, Box<dyn std::error::Error + Send + Sync>> {
+        let sessions = self.load_sessions().await?;
+        let Some(sessions) = sessions.as_array() else {
+            return Ok(Vec::new());
+        };
+
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        for session in sessions {
+            let actively_playing = session
+                .get("PlayState")
+                .and_then(|state| state.get("IsPaused"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false);
+            if !actively_playing {
+                continue;
+            }
+            let Some(raw_item) = session.get("NowPlayingItem") else {
+                continue;
+            };
+            let Ok(item) = serde_json::from_value::<JellyfinItem>(raw_item.clone()) else {
+                continue;
+            };
+            if item.item_type != "Episode" || !seen.insert(item.id.clone()) {
+                continue;
+            }
+            if let Some(item) = item.into_media_item() {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
     pub async fn load_sessions(
         &self,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -359,6 +722,81 @@ impl JellyfinApi {
     }
 }
 
+fn scheduled_task_result_changed(
+    previous: Option<&ScheduledTaskExecutionResult>,
+    current: Option<&ScheduledTaskExecutionResult>,
+) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    let Some(previous) = previous else {
+        return current.id.is_some()
+            || current.start_time_utc.is_some()
+            || current.end_time_utc.is_some();
+    };
+
+    match (&previous.id, &current.id) {
+        (Some(previous), Some(current)) if previous != current => return true,
+        _ => {}
+    }
+
+    match (previous.start_time_utc, current.start_time_utc) {
+        (Some(previous), Some(current)) if current > previous => return true,
+        (None, Some(_)) => return true,
+        _ => {}
+    }
+
+    match (previous.end_time_utc, current.end_time_utc) {
+        (Some(previous), Some(current)) if current > previous => return true,
+        (None, Some(_)) => return true,
+        _ => {}
+    }
+
+    false
+}
+
+#[cfg(test)]
+fn scheduled_task_execution_outcome(
+    result: Option<&ScheduledTaskExecutionResult>,
+) -> Result<(), String> {
+    scheduled_task_execution_result_for("Jellyfin library scan task (RefreshLibrary)", result)
+        .map(|_| ())
+}
+
+fn scheduled_task_execution_result_for(
+    label: &str,
+    result: Option<&ScheduledTaskExecutionResult>,
+) -> Result<ScheduledTaskExecutionResult, String> {
+    let result = result.ok_or_else(|| format!("{label} finished without an execution result."))?;
+
+    let status = result.status.as_deref().unwrap_or("Unknown");
+    if status.eq_ignore_ascii_case("Completed") {
+        return Ok(result.clone());
+    }
+
+    let detail = result
+        .long_error_message
+        .as_deref()
+        .filter(|message| !message.trim().is_empty())
+        .or(result.error_message.as_deref())
+        .unwrap_or("No error details were provided by Jellyfin.");
+
+    Err(format!("{label} ended with status '{status}': {detail}"))
+}
+
+impl ScheduledTaskExecutionResult {
+    /// Returns the duration Jellyfin reports for this execution, in ms.
+    pub fn duration_ms(&self) -> Option<u64> {
+        let start = self.start_time_utc?;
+        let end = self.end_time_utc?;
+        let elapsed_ns = end.as_nanosecond().checked_sub(start.as_nanosecond())?;
+        if elapsed_ns < 0 {
+            return None;
+        }
+        u64::try_from(elapsed_ns / 1_000_000).ok()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct NextUpResponse {
     #[serde(rename = "Items")]
@@ -370,11 +808,114 @@ struct NextUpResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{JellyfinApi, MediaType, media_browser_authorization};
+    use super::{
+        JellyfinApi, MediaType, ScheduledTask, ScheduledTaskExecutionResult, TaskSelector,
+        media_browser_authorization, scheduled_task_execution_outcome,
+        scheduled_task_result_changed,
+    };
     use crate::config::JellyfinConfig;
+    use jiff::Timestamp;
     use std::collections::HashSet;
     use std::error::Error;
     use std::path::PathBuf;
+
+    fn mock_task_result(
+        id: Option<&str>,
+        start: Option<&str>,
+        end: Option<&str>,
+        status: Option<&str>,
+    ) -> ScheduledTaskExecutionResult {
+        ScheduledTaskExecutionResult {
+            id: id.map(str::to_string),
+            start_time_utc: start.map(|value| value.parse::<Timestamp>().unwrap()),
+            end_time_utc: end.map(|value| value.parse::<Timestamp>().unwrap()),
+            status: status.map(str::to_string),
+            error_message: None,
+            long_error_message: None,
+        }
+    }
+
+    #[test]
+    fn scheduled_task_result_change_detects_new_execution_id() {
+        let previous = mock_task_result(Some("old"), None, None, None);
+        let current = mock_task_result(Some("new"), None, None, None);
+
+        assert!(scheduled_task_result_changed(
+            Some(&previous),
+            Some(&current)
+        ));
+    }
+
+    #[test]
+    fn scheduled_task_result_change_detects_new_start_time() {
+        let previous = mock_task_result(None, Some("2026-01-01T00:00:00Z"), None, None);
+        let current = mock_task_result(None, Some("2026-01-01T00:01:00Z"), None, None);
+
+        assert!(scheduled_task_result_changed(
+            Some(&previous),
+            Some(&current)
+        ));
+    }
+
+    #[test]
+    fn scheduled_task_result_change_detects_new_end_time() {
+        let previous = mock_task_result(None, None, Some("2026-01-01T00:00:00Z"), None);
+        let current = mock_task_result(None, None, Some("2026-01-01T00:01:00Z"), None);
+
+        assert!(scheduled_task_result_changed(
+            Some(&previous),
+            Some(&current)
+        ));
+    }
+
+    #[test]
+    fn scheduled_task_result_change_rejects_unchanged_result() {
+        let previous = mock_task_result(
+            Some("same"),
+            Some("2026-01-01T00:00:00Z"),
+            Some("2026-01-01T00:01:00Z"),
+            Some("Completed"),
+        );
+        let current = previous.clone();
+
+        assert!(!scheduled_task_result_changed(
+            Some(&previous),
+            Some(&current)
+        ));
+        assert!(!scheduled_task_result_changed(None, None));
+    }
+
+    #[test]
+    fn scheduled_task_result_change_accepts_first_result_with_timestamp() {
+        let current = mock_task_result(None, None, Some("2026-01-01T00:01:00Z"), None);
+
+        assert!(scheduled_task_result_changed(None, Some(&current)));
+    }
+
+    #[test]
+    fn scheduled_task_execution_outcome_accepts_completed() {
+        let result = mock_task_result(None, None, None, Some("Completed"));
+
+        assert!(scheduled_task_execution_outcome(Some(&result)).is_ok());
+    }
+
+    #[test]
+    fn scheduled_task_execution_outcome_reports_failure_details() {
+        let mut result = mock_task_result(None, None, None, Some("Failed"));
+        result.long_error_message = Some("Library scan failed".to_string());
+
+        let error = scheduled_task_execution_outcome(Some(&result)).unwrap_err();
+
+        assert!(error.contains("Failed"));
+        assert!(error.contains("Library scan failed"));
+    }
+
+    #[test]
+    fn scheduled_task_execution_outcome_rejects_missing_result() {
+        let error = scheduled_task_execution_outcome(None).unwrap_err();
+
+        assert!(error.contains("without an execution result"));
+    }
 
     #[test]
     fn media_browser_authorization_formats_token_header() {
@@ -667,5 +1208,19 @@ mod tests {
         assert_eq!(next_up[0].id, "episode-1");
         assert_eq!(targets.len(), 1);
         assert!(targets[0].contains("StartIndex=0"));
+    }
+
+    #[test]
+    fn task_selector_matches_key_or_normalized_id() {
+        let task = ScheduledTask {
+            id: "A1B2C3D4E5F60718293A4B5C6D7E8F90".to_string(),
+            key: "DownloadSubtitles".to_string(),
+            state: "Idle".to_string(),
+            last_execution_result: None,
+        };
+        assert!(TaskSelector::Key("DownloadSubtitles".into()).matches(&task));
+        assert!(!TaskSelector::Key("downloadsubtitles".into()).matches(&task));
+        assert!(TaskSelector::Id("a1b2c3d4-e5f6-0718-293a-4b5c6d7e8f90".into()).matches(&task));
+        assert!(!TaskSelector::Id("00000000000000000000000000000000".into()).matches(&task));
     }
 }

@@ -166,6 +166,131 @@ impl SnapshotDatasetStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct JellyfinLibraryScanStatus {
+    pub enabled: bool,
+    pub activation: Vec<String>,
+    pub poll_interval: String,
+    pub timeout: String,
+    pub min_interval: String,
+    pub continue_on_failure: bool,
+    pub last_duration_ms: Option<u64>,
+    pub last_timed_out: Option<bool>,
+    /// Duration of Jellyfin's latest published execution result.
+    pub jellyfin_last_duration_ms: Option<u64>,
+    pub jellyfin_last_outcome: Option<String>,
+    pub jellyfin_last_error: Option<String>,
+    pub applicable: Option<bool>,
+    pub in_progress: bool,
+    pub started_at: Option<Timestamp>,
+    pub last_attempt_at: Option<Timestamp>,
+    pub last_outcome: Option<String>,
+    pub last_error: Option<String>,
+    pub last_completed_at: Option<Timestamp>,
+    pub last_success_at: Option<Timestamp>,
+}
+
+impl Default for JellyfinLibraryScanStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            activation: Vec::new(),
+            poll_interval: "5s".to_string(),
+            timeout: "10m".to_string(),
+            min_interval: "0".to_string(),
+            continue_on_failure: false,
+            last_duration_ms: None,
+            last_timed_out: None,
+            jellyfin_last_duration_ms: None,
+            jellyfin_last_outcome: None,
+            jellyfin_last_error: None,
+            applicable: None,
+            in_progress: false,
+            started_at: None,
+            last_attempt_at: None,
+            last_outcome: None,
+            last_error: None,
+            last_completed_at: None,
+            last_success_at: None,
+        }
+    }
+}
+
+impl JellyfinLibraryScanStatus {
+    pub fn update_config(&mut self, config: &crate::config::JellyfinLibraryScanConfig) {
+        self.enabled = config.enabled;
+        self.activation = config
+            .activation
+            .iter()
+            .map(|activation| {
+                match activation {
+                    crate::config::JellyfinLibraryScanActivation::Manual => "manual",
+                    crate::config::JellyfinLibraryScanActivation::Automatic => "automatic",
+                    crate::config::JellyfinLibraryScanActivation::Snapshot => "snapshot",
+                    crate::config::JellyfinLibraryScanActivation::StagingCopy => "staging_copy",
+                    crate::config::JellyfinLibraryScanActivation::MasterAlreadyOnline => {
+                        "master_already_online"
+                    }
+                    crate::config::JellyfinLibraryScanActivation::Always => "always",
+                }
+                .to_string()
+            })
+            .collect();
+        self.poll_interval = config.poll_interval.clone();
+        self.timeout = config.timeout.clone();
+        self.min_interval = config.min_interval.clone();
+        self.continue_on_failure = config.continue_on_failure;
+    }
+
+    pub fn set_applicable(&mut self, applicable: bool) {
+        self.applicable = Some(applicable);
+    }
+
+    pub fn begin_attempt(&mut self) {
+        crate::history::step_started("jellyfin library scan");
+        let now = Timestamp::now();
+        self.in_progress = true;
+        self.started_at = Some(now);
+        self.last_attempt_at = Some(now);
+        self.last_outcome = Some("running".to_string());
+        self.last_error = None;
+    }
+
+    pub fn finish_success(&mut self) {
+        crate::history::step_finished("jellyfin library scan", "succeeded", None);
+        let now = Timestamp::now();
+        self.in_progress = false;
+        self.last_outcome = Some("succeeded".to_string());
+        self.last_error = None;
+        self.last_completed_at = Some(now);
+        self.last_success_at = Some(now);
+    }
+
+    pub fn finish_failure(&mut self, error: String) {
+        crate::history::step_finished("jellyfin library scan", "failed", Some(&error));
+        self.in_progress = false;
+        self.last_outcome = Some("failed".to_string());
+        self.last_error = Some(error);
+        self.last_completed_at = Some(Timestamp::now());
+    }
+
+    pub fn finish_skipped(&mut self, reason: String) {
+        crate::history::step_finished("jellyfin library scan", "skipped", Some(&reason));
+        self.in_progress = false;
+        self.last_attempt_at = Some(Timestamp::now());
+        self.last_outcome = Some("skipped".to_string());
+        self.last_error = Some(reason);
+    }
+
+    pub fn finish_interrupted(&mut self, error: String) {
+        crate::history::step_finished("jellyfin library scan", "interrupted", Some(&error));
+        self.in_progress = false;
+        self.last_outcome = Some("interrupted".to_string());
+        self.last_error = Some(error);
+        self.last_completed_at = Some(Timestamp::now());
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MasterStatus {
     pub id: String,
     pub library_source: String,
@@ -183,15 +308,216 @@ pub struct MasterStatus {
     pub idle_deactivations: u64,
     pub jellyfin_library_snapshot: SnapshotDatasetStatus,
     pub master_metadata_snapshot: SnapshotDatasetStatus,
+    pub jellyfin_library_scan: JellyfinLibraryScanStatus,
+    pub media_info_repair: MediaInfoRepairStatus,
+    pub jellyfin_followup_tasks: Vec<FollowupTaskStatus>,
+}
+
+/// Status of one configured follow-up Jellyfin task.
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowupTaskStatus {
+    /// `key <Key>` or `id <Id>`.
+    pub task: String,
+    pub timeout: String,
+    pub min_interval: String,
+    pub continue_on_failure: bool,
+    pub require_master: bool,
+    pub last_duration_ms: Option<u64>,
+    pub last_timed_out: Option<bool>,
+    /// Duration of Jellyfin's latest published execution result.
+    pub jellyfin_last_duration_ms: Option<u64>,
+    pub jellyfin_last_outcome: Option<String>,
+    pub jellyfin_last_error: Option<String>,
+    pub wake_master: bool,
+    pub last_attempt_at: Option<Timestamp>,
+    pub last_completed_at: Option<Timestamp>,
+    /// `running`, `succeeded`, `failed`, `skipped` or `interrupted`.
+    pub last_outcome: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl FollowupTaskStatus {
+    fn new(config: &crate::config::JellyfinFollowupTaskConfig) -> Self {
+        Self {
+            task: config.describe(),
+            timeout: config.timeout.clone(),
+            min_interval: config.min_interval.clone(),
+            continue_on_failure: config.continue_on_failure,
+            require_master: config.require_master,
+            wake_master: config.wake_master,
+            last_duration_ms: None,
+            last_timed_out: None,
+            jellyfin_last_duration_ms: None,
+            jellyfin_last_outcome: None,
+            jellyfin_last_error: None,
+            last_attempt_at: None,
+            last_completed_at: None,
+            last_outcome: None,
+            last_error: None,
+        }
+    }
+
+    pub fn begin(&mut self) {
+        crate::history::step_started(&format!("jellyfin task {}", self.task));
+        self.last_attempt_at = Some(Timestamp::now());
+        self.last_completed_at = None;
+        self.last_outcome = Some("running".to_string());
+        self.last_error = None;
+    }
+
+    pub fn finish(&mut self, outcome: &str, error: Option<String>) {
+        crate::history::step_finished(
+            &format!("jellyfin task {}", self.task),
+            outcome,
+            error.as_deref(),
+        );
+        if outcome != "skipped" {
+            self.last_completed_at = Some(Timestamp::now());
+        } else {
+            self.last_attempt_at = Some(Timestamp::now());
+        }
+        self.last_outcome = Some(outcome.to_string());
+        self.last_error = error;
+    }
+}
+
+impl MasterStatus {
+    /// Aligns the follow-up task list with the configuration, keeping the
+    /// results of tasks that are still configured.
+    pub fn sync_followup_tasks(
+        &mut self,
+        configured: &[crate::config::JellyfinFollowupTaskConfig],
+    ) {
+        let mut synced = Vec::with_capacity(configured.len());
+        for config in configured {
+            let mut entry = FollowupTaskStatus::new(config);
+            if let Some(existing) = self
+                .jellyfin_followup_tasks
+                .iter()
+                .find(|existing| existing.task == entry.task)
+            {
+                entry.last_attempt_at = existing.last_attempt_at;
+                entry.last_completed_at = existing.last_completed_at;
+                entry.last_duration_ms = existing.last_duration_ms;
+                entry.last_timed_out = existing.last_timed_out;
+                entry.jellyfin_last_duration_ms = existing.jellyfin_last_duration_ms;
+                entry.jellyfin_last_outcome = existing.jellyfin_last_outcome.clone();
+                entry.jellyfin_last_error = existing.jellyfin_last_error.clone();
+                entry.last_outcome = existing.last_outcome.clone();
+                entry.last_error = existing.last_error.clone();
+            }
+            synced.push(entry);
+        }
+        self.jellyfin_followup_tasks = synced;
+    }
+
+    pub fn followup_task_mut(&mut self, task: &str) -> Option<&mut FollowupTaskStatus> {
+        self.jellyfin_followup_tasks
+            .iter_mut()
+            .find(|entry| entry.task == task)
+    }
+}
+
+/// Status of re-probing Jellyfin items that have no media information.
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaInfoRepairStatus {
+    pub enabled: bool,
+    pub max_items: usize,
+    pub require_master: bool,
+    pub wake_master: bool,
+    pub min_interval: String,
+    pub last_duration_ms: Option<u64>,
+    pub last_timed_out: Option<bool>,
+    /// Unprobed items left after the latest run; `None` until one has run.
+    pub unprobed_items: Option<usize>,
+    pub last_attempt_at: Option<Timestamp>,
+    /// `nothing_to_do`, `succeeded`, `partial`, `failed`, `skipped` or
+    /// `interrupted`. Timeout and request errors are reported separately.
+    pub last_outcome: Option<String>,
+    pub last_attempted: usize,
+    pub last_requested: usize,
+    pub last_repaired: usize,
+    /// Unprobed items skipped because earlier attempts did not fix them.
+    pub skipped_after_retries: usize,
+    pub last_error: Option<String>,
+}
+
+impl Default for MediaInfoRepairStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_items: 0,
+            require_master: false,
+            wake_master: false,
+            min_interval: "0".to_string(),
+            last_duration_ms: None,
+            last_timed_out: None,
+            unprobed_items: None,
+            last_attempt_at: None,
+            last_outcome: None,
+            last_attempted: 0,
+            last_requested: 0,
+            last_repaired: 0,
+            skipped_after_retries: 0,
+            last_error: None,
+        }
+    }
+}
+
+impl MediaInfoRepairStatus {
+    pub fn update_config(&mut self, config: &crate::config::MediaInfoRepairConfig) {
+        self.enabled = config.enabled;
+        self.max_items = config.max_items;
+        self.require_master = config.require_master;
+        self.wake_master = config.wake_master;
+        self.min_interval = config.min_interval.clone();
+    }
+
+    pub fn record(&mut self, report: &crate::media_info_repair::RepairReport) {
+        let outcome = match report.outcome() {
+            "nothing_to_do" => "succeeded",
+            outcome => outcome,
+        };
+        crate::history::step_finished(
+            "media-info repair",
+            outcome,
+            report.skipped_reason.as_deref().or(report.error.as_deref()),
+        );
+        self.last_attempt_at = Some(Timestamp::now());
+        self.last_duration_ms = report.duration_ms;
+        self.last_timed_out = Some(report.timed_out);
+        self.unprobed_items = Some(report.unprobed_after);
+        self.last_attempted = report.attempted;
+        self.last_requested = report.requested;
+        self.last_repaired = report.repaired;
+        self.skipped_after_retries = report.skipped_after_retries;
+        self.last_error = report
+            .skipped_reason
+            .clone()
+            .or_else(|| report.error.clone());
+        self.last_outcome = Some(report.outcome().to_string());
+    }
+
+    pub fn record_interrupted(&mut self, duration_ms: u64, reason: String) {
+        crate::history::step_finished("media-info repair", "interrupted", Some(&reason));
+        self.last_attempt_at = Some(Timestamp::now());
+        self.last_duration_ms = Some(duration_ms);
+        self.last_timed_out = Some(false);
+        self.last_outcome = Some("interrupted".to_string());
+        self.last_error = Some(reason);
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PlaybackGateMetrics {
     pub pending: usize,
+    pub max_pending: usize,
     pub oldest_wait_seconds: f64,
     pub matches_total: u64,
     pub timeouts_total: u64,
     pub poll_errors_total: u64,
+    pub capacity_evictions_total: u64,
+    pub capacity_bypasses_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,6 +602,15 @@ impl RuntimeStatus {
         outcome: &str,
         message: Option<String>,
     ) {
+        let reason = format!(
+            "cache {cache_id}: {}",
+            message.as_deref().unwrap_or(outcome)
+        );
+        if outcome == "skipped" {
+            crate::history::part_skipped(&reason);
+        } else {
+            crate::history::part_failed(&reason);
+        }
         let status = self
             .cache_validations
             .entry(cache_id.to_string())
@@ -303,6 +638,13 @@ impl RuntimeStatus {
         cache_id: &str,
         report: &crate::cache::CacheValidationReport,
     ) {
+        crate::history::succeeded();
+        if report.invalid_files > 0 {
+            crate::history::note(&format!(
+                "cache {cache_id}: {} invalid file(s)",
+                report.invalid_files
+            ));
+        }
         self.cache_validations.insert(
             cache_id.to_string(),
             CacheValidationStatus {
@@ -352,7 +694,23 @@ impl RuntimeStatus {
             idle_deactivations: 0,
             jellyfin_library_snapshot: SnapshotDatasetStatus::new(library_snapshot_saved_at),
             master_metadata_snapshot: SnapshotDatasetStatus::new(master_metadata_saved_at),
+            jellyfin_library_scan: JellyfinLibraryScanStatus::default(),
+            media_info_repair: MediaInfoRepairStatus::default(),
+            jellyfin_followup_tasks: Vec::new(),
         });
+    }
+
+    pub fn update_jellyfin_library_scan_config(
+        &mut self,
+        config: &crate::config::JellyfinLibraryScanConfig,
+    ) {
+        for master in &mut self.masters {
+            master.jellyfin_library_scan.update_config(config);
+            master
+                .media_info_repair
+                .update_config(&config.media_info_repair);
+            master.sync_followup_tasks(&config.followup_tasks);
+        }
     }
 
     pub fn snapshot(&self) -> StatusSnapshot {
@@ -368,11 +726,7 @@ impl RuntimeStatus {
             playback_gate: PlaybackGateMetrics::default(),
             cache_validations: self.cache_validations.clone(),
             masters: self.masters.clone(),
-            io_stats: self
-                .io_stats
-                .lock()
-                .expect("I/O stats mutex poisoned")
-                .snapshot(),
+            io_stats: crate::io_stats::lock_stats(&self.io_stats).snapshot(),
             refresh: self.refresh.clone(),
             namespace_scans: namespace_scan_statuses(&self.namespace_scans),
             cache_stats_errors: std::collections::HashMap::new(),
@@ -506,6 +860,15 @@ impl RuntimeStatus {
     }
 
     pub fn finish_refresh(&mut self, outcome: RefreshOutcome, message: Option<String>) {
+        match outcome {
+            RefreshOutcome::PartialFailure => {
+                crate::history::problem(message.as_deref().unwrap_or("partial failure"));
+            }
+            RefreshOutcome::Interrupted => {
+                crate::history::cancelled(message.as_deref().unwrap_or("interrupted"));
+            }
+            _ => {}
+        }
         let now = Timestamp::now();
         let refresh = self.refresh.get_or_insert(RefreshStatus {
             last_attempt_at: now,
@@ -714,5 +1077,76 @@ mod tests {
             serde_json::to_value(MountCheckState::Warning).unwrap(),
             "warning"
         );
+    }
+
+    #[test]
+    fn jellyfin_library_scan_status_tracks_config_and_lifecycle() {
+        let mut status = runtime_status();
+        status.add_master("master-a", "jellyfin", None, None);
+        let config = crate::config::JellyfinLibraryScanConfig {
+            enabled: true,
+            activation: vec![
+                crate::config::JellyfinLibraryScanActivation::Snapshot,
+                crate::config::JellyfinLibraryScanActivation::MasterAlreadyOnline,
+            ],
+            poll_interval: "7s".to_string(),
+            timeout: "12m".to_string(),
+            continue_on_failure: true,
+            media_info_repair: Default::default(),
+            followup_tasks: Vec::new(),
+            min_interval: "0".to_string(),
+        };
+        status.update_jellyfin_library_scan_config(&config);
+
+        let refresh = &status.masters[0].jellyfin_library_scan;
+        assert!(refresh.enabled);
+        assert_eq!(refresh.activation, ["snapshot", "master_already_online"]);
+        assert_eq!(refresh.poll_interval, "7s");
+        assert_eq!(refresh.timeout, "12m");
+        assert_eq!(refresh.min_interval, "0");
+        assert!(refresh.continue_on_failure);
+        assert_eq!(refresh.applicable, None);
+
+        status.masters[0].jellyfin_library_scan.set_applicable(true);
+        status.masters[0].jellyfin_library_scan.begin_attempt();
+        assert!(status.masters[0].jellyfin_library_scan.in_progress);
+        assert_eq!(
+            status.masters[0]
+                .jellyfin_library_scan
+                .last_outcome
+                .as_deref(),
+            Some("running")
+        );
+        status.masters[0]
+            .jellyfin_library_scan
+            .finish_failure("scan failed".into());
+        {
+            let refresh = &status.masters[0].jellyfin_library_scan;
+            assert!(!refresh.in_progress);
+            assert_eq!(refresh.last_outcome.as_deref(), Some("failed"));
+            assert_eq!(refresh.last_error.as_deref(), Some("scan failed"));
+            assert!(refresh.last_completed_at.is_some());
+            assert_eq!(refresh.last_success_at, None);
+        }
+
+        status.masters[0].jellyfin_library_scan.begin_attempt();
+        status.masters[0].jellyfin_library_scan.finish_success();
+        let successful_at = status.masters[0].jellyfin_library_scan.last_success_at;
+        let completed_at = status.masters[0].jellyfin_library_scan.last_completed_at;
+        assert!(successful_at.is_some());
+        assert!(completed_at.is_some());
+
+        status.masters[0].jellyfin_library_scan.begin_attempt();
+        status.masters[0]
+            .jellyfin_library_scan
+            .finish_interrupted("shutdown".into());
+        let refresh = &status.masters[0].jellyfin_library_scan;
+        assert_eq!(refresh.last_outcome.as_deref(), Some("interrupted"));
+        assert_eq!(refresh.last_success_at, successful_at);
+        assert!(
+            refresh.last_completed_at > completed_at,
+            "interrupted attempt should update completion time"
+        );
+        assert_eq!(refresh.last_error.as_deref(), Some("shutdown"));
     }
 }

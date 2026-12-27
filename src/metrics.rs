@@ -1015,6 +1015,19 @@ pub fn render_prometheus(snapshot: &status::StatusSnapshot) -> String {
 
     family(
         &mut output,
+        "jpc_playback_gate_max_pending",
+        "gauge",
+        "Configured aggregate maximum number of pending playback-gated requests across mounts.",
+    );
+    sample(
+        &mut output,
+        "jpc_playback_gate_max_pending",
+        &[],
+        snapshot.playback_gate.max_pending,
+    );
+
+    family(
+        &mut output,
         "jpc_playback_gate_oldest_wait_seconds",
         "gauge",
         "Age of the oldest currently pending playback-gated request.",
@@ -1041,6 +1054,16 @@ pub fn render_prometheus(snapshot: &status::StatusSnapshot) -> String {
             "jpc_playback_gate_poll_errors_total",
             "Failed Jellyfin session-poll calls made by the playback gate.",
             snapshot.playback_gate.poll_errors_total,
+        ),
+        (
+            "jpc_playback_gate_capacity_evictions_total",
+            "Pending playback-gated requests evicted to admit newer requests.",
+            snapshot.playback_gate.capacity_evictions_total,
+        ),
+        (
+            "jpc_playback_gate_capacity_bypasses_total",
+            "Playback-gated requests bypassed because all pending entries were activating.",
+            snapshot.playback_gate.capacity_bypasses_total,
         ),
     ] {
         family(&mut output, name, "counter", help);
@@ -1309,10 +1332,13 @@ mod tests {
             staging_caches: Vec::new(),
             playback_gate: status::PlaybackGateMetrics {
                 pending: 2,
+                max_pending: 8,
                 oldest_wait_seconds: 3.5,
                 matches_total: 7,
                 timeouts_total: 4,
                 poll_errors_total: 5,
+                capacity_evictions_total: 9,
+                capacity_bypasses_total: 10,
             },
             masters: vec![status::MasterStatus {
                 id: "master-a".to_string(),
@@ -1328,6 +1354,9 @@ mod tests {
                 idle_deactivations: 0,
                 jellyfin_library_snapshot: status::SnapshotDatasetStatus::new(None),
                 master_metadata_snapshot: status::SnapshotDatasetStatus::new(None),
+                jellyfin_library_scan: status::JellyfinLibraryScanStatus::default(),
+                media_info_repair: status::MediaInfoRepairStatus::default(),
+                jellyfin_followup_tasks: Vec::new(),
             }],
             io_stats: crate::io_stats::IoStatsSnapshot {
                 copy_time_ms: 1500,
@@ -1460,10 +1489,13 @@ mod tests {
             "jpc_namespace_scan_skipped_entries{target=\"master-a\"} 3".to_string(),
             "jpc_namespace_scan_directory_cycles{target=\"master-a\"} 1".to_string(),
             "jpc_playback_gate_pending 2".to_string(),
+            "jpc_playback_gate_max_pending 8".to_string(),
             "jpc_playback_gate_oldest_wait_seconds 3.5".to_string(),
             "jpc_playback_gate_matches_total 7".to_string(),
             "jpc_playback_gate_timeouts_total 4".to_string(),
             "jpc_playback_gate_poll_errors_total 5".to_string(),
+            "jpc_playback_gate_capacity_evictions_total 9".to_string(),
+            "jpc_playback_gate_capacity_bypasses_total 10".to_string(),
             "jpc_cache_stats_last_success_timestamp_seconds{cache=\"cache-a\",stat=\"size\"} 1700000000".to_string(),
             "jpc_cache_stats_last_success_timestamp_seconds{cache=\"cache-a\",stat=\"file_count\"} 1700000100".to_string(),
         ];

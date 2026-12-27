@@ -1,0 +1,243 @@
+# Complete configuration reference sample.
+# Every supported YAML setting is shown, including its effective default.
+# Replace the example Jellyfin credentials and paths before running JPC.
+
+# FUSE access policy: all | owner | root_and_owner | { users: [1000] }.
+access: all
+
+# Optional global cache ordering. If omitted, cache declaration order is used.
+cache_order: [cache_ssd, cache_hdd, staging_main]
+
+# Permit cached files to be shared between views (default: false).
+share_cached_files_across_views: false
+
+metrics:
+  # Cache statistics refresh interval (default: 5s).
+  cache_stats_ttl: "5s"
+  # Optional bearer-token file for the metrics HTTP endpoint (default: null).
+  token_file: null
+
+# Global master availability defaults. Per-master availability is configured below.
+availability:
+  enabled: false
+  # Automatically refresh after a staging copy completes (default: false).
+  auto_refresh_after_staging_copy: false
+  readiness:
+    timeout: "120s"
+    poll_interval: "2s"
+    filesystem:
+      enabled: true
+      verify_source: true
+      require_readable: true
+    # Optional command that can provide an additional readiness check.
+    command: null
+  deactivation:
+    timeout: "30s"
+    on_timeout: fail
+
+refresh:
+  # Whether reads may trigger a refresh: enabled | disabled (default: disabled).
+  read_trigger: disabled
+  interval: "0"                 # 0 disables periodic refresh.
+  lockout: "20m"
+  read_delay: "20m"
+  read_completion_threshold: "1MiB"
+  # 0 disables playback episode threshold refresh.
+  playback_episode_refresh_threshold: 0
+  jellyfin_library_scan:
+    enabled: false
+    # manual | automatic | snapshot | staging_copy | master_already_online | always
+    # 'always' must be the only activation value.
+    activation: []
+    poll_interval: "5s"
+    timeout: "10m"
+    min_interval: "0"
+    continue_on_failure: false
+    media_info_repair:
+      enabled: false
+      max_items: 50
+      timeout: "5m"
+      min_interval: "0"
+      poll_interval: "5s"
+      require_master: true
+      wake_master: false
+    # Run scheduled tasks in order after a JPC-requested library scan.
+    # Specify exactly one of key or id for each task; key is recommended.
+    followup_tasks:
+      - key: DownloadSubtitles
+        timeout: "30m"
+        min_interval: "0"
+        continue_on_failure: false
+        require_master: true
+        wake_master: false
+
+library_snapshots:
+  enabled: false
+  path: "./snapshots"
+  refresh_interval: "6h"
+
+library_retry:
+  initial_delay: "15s"
+  max_delay: "10m"
+  multiplier: 2.0
+  max_attempts: 0             # 0 means no attempt-count limit.
+  timeout: "0s"              # 0 means no overall timeout.
+
+masters:
+  - id: jellyfin_main
+    type: jellyfin
+    jellyfin:
+      url: "http://192.168.1.101:8096"
+      api_key: "replace-with-jellyfin-api-key"
+      user_id: "replace-with-jellyfin-user-id"
+      request_timeout: "60s"  # Default; maximum is 5m.
+    path_mappings:
+      - jellyfin: "/media"
+        local: "/srv/media"
+    # Mapping-root-relative paths to exclude, including descendants.
+    exclude: []
+    availability:
+      enabled: false
+      activation: [manual_refresh]        # omitted defaults to manual_refresh; [] disables all
+      deactivation: [manual_deactivation] # omitted defaults to manual_deactivation; [] disables all
+      wake:
+        command:
+          program: "/usr/local/bin/wake-master"
+          args: []
+        timeout: "30s"
+        automatic: never      # never | when_triggered | when_started
+        manual: enabled       # enabled | disabled
+        verify_command: null
+        idle_delay: null       # Wake does not support idle_delay.
+      shutdown:
+        command:
+          program: "/usr/local/bin/shutdown-master"
+          args: []
+        timeout: "30s"
+        automatic: never
+        manual: enabled
+        verify_command: null
+        idle_delay: null       # Requires idle deactivation and automatic shutdown.
+
+caches:
+  - id: cache_ssd
+    path: "/var/cache/jellyfin-policy-ssd"
+    limits:
+      maximum_size: "50GiB"
+      minimum_free_space: "10GiB"
+      maximum_file_size: "25GiB"
+      limit: null
+    placement: fallback       # fallback | independent
+    allow_duplicates: false
+    max_reconciliation_deletion_percentage: 50 # 0..100 or disabled
+    role: policy              # policy | staging
+    staging: null
+
+  - id: cache_hdd
+    path: "/srv/cache/jellyfin-policy-hdd"
+    limits:
+      maximum_size: "500GiB"
+      minimum_free_space: "50GiB"
+      maximum_file_size: "100GiB"
+      limit: null
+    placement: fallback
+    allow_duplicates: false
+    max_reconciliation_deletion_percentage: 50
+    role: policy
+    staging: null
+
+  # Staging tier: uncached master files can be copied here while being read.
+  - id: staging_main
+    path: "/srv/cache/jellyfin-staging"
+    limits:
+      maximum_size: "200GiB"
+      minimum_free_space: "20GiB"
+      maximum_file_size: null
+      limit: null
+    placement: fallback
+    allow_duplicates: false
+    max_reconciliation_deletion_percentage: 50
+    role: staging
+    staging:
+      copy_rate_limit: "80MiB"
+      max_concurrent_copies: 1
+      on_all_handles_closed: finish # finish | cancel
+      failure_backoff: "10m"
+
+views:
+  - id: view_main
+    mount: "/mnt/jellyfin"
+    master: jellyfin_main
+    cache: cache_ssd
+    playback_gate:
+      max_pending: 4          # Per-mount pending request capacity.
+    access: null              # Inherit global access policy.
+    namespace: policy         # policy | all_master
+    uid: 1000
+    gid: 1000
+    cache_tiers: [cache_ssd, cache_hdd, staging_main]
+    selection_from: null      # Optional source view ID.
+    limits:
+      maximum_size: null
+      maximum_file_size: null
+      limit: null
+    rules:
+      - name: recently-added
+        type: recently_added  # pinned | recently_added | episode_window | currently_watching | season_episodes
+        priority: 10
+        filter:
+          media_type: null
+          title: null
+          series: null
+          title_regex: null
+          series_regex: null
+        sort:
+          - by: date_created
+            direction: descending
+        episode_sort: null
+        series_sort: null
+        limit: 100
+        behind: null
+        ahead: null
+        ids: null
+        seasons: null
+        limit_series: null
+        limit_per_series: null
+
+  - id: view_all_master
+    mount: "/mnt/jellyfin-all"
+    master: jellyfin_main
+    cache: cache_hdd
+    playback_gate:
+      max_pending: 4          # Per-mount pending request capacity.
+    access: null
+    namespace: all_master
+    uid: 1000
+    gid: 1000
+    cache_tiers: [cache_hdd]
+    selection_from: null
+    limits: null
+    rules:
+      - name: pinned-items
+        type: pinned
+        priority: 20
+        filter: null
+        sort: null
+        episode_sort: null
+        series_sort: null
+        limit: null
+        behind: null
+        ahead: null
+        ids: []
+        seasons: null
+        limit_series: null
+        limit_per_series: null
+
+reflections:
+  - id: reflect_main
+    mount: "/mnt/jellyfin-reflection"
+    master: jellyfin_main
+    root: "/srv/media"
+    access: null
+    subpaths: []
+    staging_cache: null

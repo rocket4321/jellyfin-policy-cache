@@ -17,6 +17,11 @@ done
 
 docker compose version >/dev/null
 
+if [[ "$(id -u)" != "0" ]] && ! grep -Eq '^[[:space:]]*user_allow_other' /etc/fuse.conf 2>/dev/null; then
+    echo "ERROR: Checkpoint H mounts JPC with allow_other; add 'user_allow_other' to /etc/fuse.conf." >&2
+    exit 1
+fi
+
 export JPC_JELLYFIN_TEST_DATA="$SCRIPT_DIR/.data"
 
 if [[ -n "${JPC_JELLYFIN_VERSION:-}" ]]; then
@@ -90,6 +95,36 @@ run_version() (
 
     cargo test --locked \
         live_jellyfin_compatibility \
+        -- --ignored --nocapture
+
+    echo
+    echo "===== Checkpoint G: automatic staging-refresh deactivation ====="
+    cargo test --locked \
+        live_jellyfin_auto_refresh_deactivation_lifecycle \
+        -- --ignored --nocapture
+
+    echo
+    echo "===== Episode-threshold all-master refresh from live playback ====="
+    cargo test --locked \
+        live_playback_episode_threshold_triggers_all_master_refresh \
+        -- --ignored --nocapture
+
+    echo
+    echo "===== Checkpoint H: Jellyfin library on a JPC reflection mount ====="
+    cargo test --locked \
+        live_jellyfin_library_on_jpc_reflection_mount \
+        -- --ignored --nocapture
+
+    echo
+    echo "===== Checkpoint H (variant): on-read-miss only, a scan wakes the master ====="
+    cargo test --locked \
+        live_jellyfin_scan_with_on_read_miss_only_wakes_master \
+        -- --ignored --nocapture
+
+    echo
+    echo "===== Checkpoint I: policy loop (NextUp, selection, cache) ====="
+    cargo test --locked \
+        live_jellyfin_policy_loop_nextup_selection_and_cache \
         -- --ignored --nocapture
 
     echo

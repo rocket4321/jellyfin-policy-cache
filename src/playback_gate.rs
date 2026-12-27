@@ -8,9 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-const MAX_PENDING_KEYS_PER_MOUNT: usize = 4;
+#[cfg(test)]
+const DEFAULT_MAX_PENDING_PER_MOUNT: usize = crate::config::DEFAULT_PLAYBACK_GATE_MAX_PENDING;
+#[cfg(test)]
+const MAX_PENDING_KEYS_PER_MOUNT: usize = DEFAULT_MAX_PENDING_PER_MOUNT;
 
 // Remember recently observed playback items across read-activity windows.
 const MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER: usize = 32;
@@ -81,9 +84,12 @@ struct MountState {
 pub struct MountPlaybackGate {
     mount_id: String,
     timeout: Duration,
+    max_pending: usize,
     coordinator: Weak<PlaybackReadGate>,
     state: Mutex<MountState>,
 }
+
+type EpisodeRefreshItemHistory = HashMap<String, VecDeque<(String, String, Instant)>>;
 
 struct PlaybackReadGate {
     configured: AtomicBool,
@@ -94,13 +100,15 @@ struct PlaybackReadGate {
     session_poll_apis: Mutex<Arc<Vec<(String, crate::jellyfin::JellyfinApi)>>>,
     episode_refresh_poll_apis: Mutex<Arc<Vec<(String, crate::jellyfin::JellyfinApi)>>>,
     episode_refresh_active_items: Mutex<HashMap<String, HashSet<String>>>,
-    episode_refresh_item_history: Mutex<HashMap<String, VecDeque<(String, std::time::Instant)>>>,
+    episode_refresh_item_history: Mutex<EpisodeRefreshItemHistory>,
     episode_refresh_tx: Mutex<Option<mpsc::UnboundedSender<PlaybackItemObservation>>>,
     session_poll_state: Mutex<SessionPollState>,
     poll_wake: Notify,
     matches_total: AtomicU64,
     timeouts_total: AtomicU64,
     poll_errors_total: AtomicU64,
+    capacity_evictions_total: AtomicU64,
+    capacity_bypasses_total: AtomicU64,
     mounts: Mutex<HashMap<String, Weak<MountPlaybackGate>>>,
 }
 
@@ -115,6 +123,7 @@ struct SessionPollState {
     activity: HashMap<String, Instant>,
     snapshots: HashMap<String, SessionSnapshot>,
     polling_masters: HashSet<String>,
+    activity_file_names: HashMap<String, String>,
     idle_timeout: Duration,
     poll_interval: Duration,
 }
@@ -125,6 +134,7 @@ impl Default for SessionPollState {
             activity: HashMap::new(),
             snapshots: HashMap::new(),
             polling_masters: HashSet::new(),
+            activity_file_names: HashMap::new(),
             idle_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_secs(5),
         }
@@ -146,34 +156,105 @@ fn record_relevant_request(state: &mut SessionPollState, master_id: &str) -> boo
     !was_active
 }
 
-fn mark_relevant_request_on(global: &PlaybackReadGate, master_id: &str) {
+fn path_was_recently_observed(
+    master_id: &str,
+    jellyfin_path: &Path,
+    item_history: &mut HashMap<String, VecDeque<(String, String, Instant)>>,
+    now: Instant,
+) -> bool {
+    let Some(history) = item_history.get_mut(master_id) else {
+        return false;
+    };
+    history.retain(|(_, _, last_seen)| {
+        now.saturating_duration_since(*last_seen) < EPISODE_REFRESH_ITEM_HISTORY_TTL
+    });
+    let requested_path = jellyfin_path.to_string_lossy();
+    history
+        .iter()
+        .any(|(_, known_path, _)| known_path == requested_path.as_ref())
+}
+
+fn mark_relevant_request_on(
+    global: &PlaybackReadGate,
+    master_id: &str,
+    jellyfin_path: Option<&Path>,
+    force_poll: bool,
+    deferred_eligible: bool,
+) {
+    // Recent episode history suppresses observer-only wakeups. It must never
+    // suppress a deferred-read request, including one that also qualifies
+    // for episode observation.
+    let recently_observed = if force_poll || deferred_eligible {
+        false
+    } else if let Some(path) = jellyfin_path {
+        let mut history = lock(&global.episode_refresh_item_history);
+        path_was_recently_observed(master_id, path, &mut history, Instant::now())
+    } else {
+        false
+    };
+    if recently_observed {
+        return;
+    }
+
+    let file_name = jellyfin_path
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
     let should_wake = {
         let mut state = lock(&global.session_poll_state);
+        if let Some(file_name) = file_name {
+            state
+                .activity_file_names
+                .insert(master_id.to_owned(), file_name);
+        } else {
+            state.activity_file_names.remove(master_id);
+        }
         record_relevant_request(&mut state, master_id)
     };
-
     if should_wake {
         global.poll_wake.notify_one();
     }
 }
 
-pub fn mark_relevant_request(master_id: &str) {
-    let global = gate();
+fn relevant_request_eligibility(
+    master_backed: bool,
+    deferred_api_enabled: bool,
+    episode_refresh_enabled: bool,
+) -> (bool, bool) {
+    (
+        master_backed && deferred_api_enabled,
+        episode_refresh_enabled,
+    )
+}
+
+pub fn mark_relevant_request(master_id: &str, jellyfin_path: Option<&Path>, master_backed: bool) {
+    mark_relevant_request_on_gate(gate(), master_id, jellyfin_path, master_backed);
+}
+
+fn mark_relevant_request_on_gate(
+    global: &PlaybackReadGate,
+    master_id: &str,
+    jellyfin_path: Option<&Path>,
+    master_backed: bool,
+) {
     if !global.configured.load(Ordering::Acquire) {
         return;
     }
 
-    let deferred_eligible = lock(&global.session_poll_apis)
+    let deferred_api_enabled = lock(&global.session_poll_apis)
         .iter()
         .any(|(id, _)| id == master_id);
-    let episode_refresh_eligible = lock(&global.episode_refresh_poll_apis)
+    let episode_refresh_enabled = lock(&global.episode_refresh_poll_apis)
         .iter()
         .any(|(id, _)| id == master_id);
+
+    let (deferred_eligible, episode_refresh_eligible) =
+        relevant_request_eligibility(master_backed, deferred_api_enabled, episode_refresh_enabled);
+
     if deferred_eligible || episode_refresh_eligible {
-        mark_relevant_request_on(global, master_id);
+        mark_relevant_request_on(global, master_id, jellyfin_path, false, deferred_eligible);
     }
 }
-
 fn has_active_session_in_state(
     state: &SessionPollState,
     master_id: &str,
@@ -225,7 +306,7 @@ fn active_session_paths(sessions: &[serde_json::Value]) -> HashSet<String> {
         .collect()
 }
 
-fn active_session_item_ids(sessions: &[serde_json::Value]) -> HashSet<String> {
+fn active_session_items(sessions: &[serde_json::Value]) -> HashMap<String, String> {
     sessions
         .iter()
         .filter_map(|session| {
@@ -237,17 +318,19 @@ fn active_session_item_ids(sessions: &[serde_json::Value]) -> HashSet<String> {
             if !is_playing {
                 return None;
             }
-
-            session
-                .get("NowPlayingItem")
-                .and_then(|item| item.get("Id"))
+            let item = session.get("NowPlayingItem")?;
+            let item_id = item
+                .get("Id")
                 .and_then(serde_json::Value::as_str)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
+                .filter(|id| !id.is_empty())?;
+            let path = item
+                .get("Path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| !path.is_empty())?;
+            Some((item_id.to_owned(), path.to_owned()))
         })
         .collect()
 }
-
 #[cfg(test)]
 pub(crate) fn set_test_active_session(master_id: &str, jellyfin_path: &Path) {
     let global = gate();
@@ -280,6 +363,8 @@ fn gate() -> &'static Arc<PlaybackReadGate> {
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
         })
     })
@@ -304,15 +389,28 @@ pub enum Admission {
     Closed(DeferredReply),
 }
 
-pub fn register_mount(mount_id: &str) -> Arc<MountPlaybackGate> {
-    register_mount_on(gate(), mount_id)
+pub fn register_mount_with_max_pending(
+    mount_id: &str,
+    max_pending: usize,
+) -> Arc<MountPlaybackGate> {
+    register_mount_on_with_max_pending(gate(), mount_id, max_pending)
 }
 
+#[cfg(test)]
 fn register_mount_on(global: &Arc<PlaybackReadGate>, mount_id: &str) -> Arc<MountPlaybackGate> {
+    register_mount_on_with_max_pending(global, mount_id, DEFAULT_MAX_PENDING_PER_MOUNT)
+}
+
+fn register_mount_on_with_max_pending(
+    global: &Arc<PlaybackReadGate>,
+    mount_id: &str,
+    max_pending: usize,
+) -> Arc<MountPlaybackGate> {
     let timeout = *lock(&global.timeout);
     let mount = Arc::new(MountPlaybackGate {
         mount_id: mount_id.to_owned(),
         timeout,
+        max_pending: max_pending.max(1),
         coordinator: Arc::downgrade(global),
         state: Mutex::new(MountState {
             closed: false,
@@ -322,7 +420,11 @@ fn register_mount_on(global: &Arc<PlaybackReadGate>, mount_id: &str) -> Arc<Moun
     });
 
     lock(&global.mounts).insert(mount_id.to_owned(), Arc::downgrade(&mount));
-    info!(mount_id, "Registered per-mount playback-read gate.");
+    info!(
+        mount_id,
+        max_pending = mount.max_pending,
+        "Registered per-mount playback-read gate."
+    );
     mount
 }
 
@@ -363,7 +465,9 @@ fn defer_read_on(
         jellyfin_path: jellyfin_path.to_string_lossy().into_owned(),
     };
     let waiter_id = global.next_waiter.fetch_add(1, Ordering::Relaxed).max(1);
+    let min_residency = lock(&global.session_poll_state).poll_interval;
 
+    let mut evicted_waiters = Vec::new();
     let (generation, is_new) = {
         let mut state = lock(&mount.state);
 
@@ -375,8 +479,35 @@ fn defer_read_on(
             entry.waiters.push((waiter_id, callback));
             (entry.generation, false)
         } else {
-            if state.pending.len() >= MAX_PENDING_KEYS_PER_MOUNT {
-                return Admission::Bypass(callback);
+            if state.pending.len() >= mount.max_pending {
+                let oldest_unmatched = state
+                    .pending
+                    .iter()
+                    .filter(|(_, entry)| {
+                        !entry.activating && entry.started_at.elapsed() >= min_residency
+                    })
+                    .min_by_key(|(_, entry)| entry.started_at)
+                    .map(|(pending_key, _)| pending_key.clone());
+
+                let Some(oldest_key) = oldest_unmatched else {
+                    global
+                        .capacity_bypasses_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Admission::Bypass(callback);
+                };
+
+                if let Some(evicted) = state.pending.remove(&oldest_key) {
+                    evicted_waiters.extend(evicted.waiters.into_iter().map(|(_, waiter)| waiter));
+                    global
+                        .capacity_evictions_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        mount_id = %mount.mount_id,
+                        master_id = %oldest_key.master_id,
+                        jellyfin_path = %oldest_key.jellyfin_path,
+                        "Evicted oldest unmatched playback-gate request at mount capacity."
+                    );
+                }
             }
 
             let generation = state.next_generation;
@@ -395,8 +526,15 @@ fn defer_read_on(
         }
     };
 
+    for waiter in evicted_waiters {
+        waiter(Err(DeferredReadError::Failed(
+            "playback-gate request evicted because the per-mount pending capacity was reached"
+                .to_owned(),
+        )));
+    }
+
     if is_new {
-        info!(
+        debug!(
             mount_id = %mount.mount_id,
             master_id,
             jellyfin_path = %key.jellyfin_path,
@@ -414,7 +552,9 @@ fn defer_read_on(
             }
         });
 
-        mark_relevant_request_on(global, master_id);
+        // Admission is already a deferred-read trigger. Do not let episode
+        // history suppress it; the same poll may also observe a new episode.
+        mark_relevant_request_on(global, master_id, Some(jellyfin_path), false, true);
     }
 
     Admission::Queued(waiter_id)
@@ -518,6 +658,7 @@ pub fn configure(
         state.poll_interval = poll_interval;
         state.activity.clear();
         state.snapshots.clear();
+        state.activity_file_names.clear();
     }
     *lock(&global.runtime) = Some(runtime.clone());
     *lock(&global.session_poll_apis) = Arc::new(session_poll_apis);
@@ -567,6 +708,7 @@ fn reload_session_poll_apis_on(
         let mut state = lock(&global.session_poll_state);
         state.activity.clear();
         state.snapshots.clear();
+        state.activity_file_names.clear();
     }
 
     global.poll_wake.notify_one();
@@ -623,6 +765,7 @@ pub fn replace_session_poll_apis(
         let mut state = lock(&global.session_poll_state);
         state.activity.clear();
         state.snapshots.clear();
+        state.activity_file_names.clear();
     }
 
     global.poll_wake.notify_one();
@@ -770,9 +913,11 @@ pub fn metrics_snapshot() -> crate::status::PlaybackGateMetrics {
     let global = gate();
     let mounts = mount_snapshot(global);
     let mut pending = 0usize;
+    let mut max_pending = 0usize;
     let mut oldest_wait_seconds = 0.0f64;
 
     for mount in mounts {
+        max_pending += mount.max_pending;
         let state = lock(&mount.state);
         pending += state.pending.len();
         for entry in state.pending.values() {
@@ -782,10 +927,13 @@ pub fn metrics_snapshot() -> crate::status::PlaybackGateMetrics {
 
     crate::status::PlaybackGateMetrics {
         pending,
+        max_pending,
         oldest_wait_seconds,
         matches_total: global.matches_total.load(Ordering::Relaxed),
         timeouts_total: global.timeouts_total.load(Ordering::Relaxed),
         poll_errors_total: global.poll_errors_total.load(Ordering::Relaxed),
+        capacity_evictions_total: global.capacity_evictions_total.load(Ordering::Relaxed),
+        capacity_bypasses_total: global.capacity_bypasses_total.load(Ordering::Relaxed),
     }
 }
 
@@ -818,52 +966,168 @@ async fn run_sessions_poller_with_interval(
     }
 }
 
+/// Result returned when a live harness reflection read is deferred.
+#[cfg(test)]
+type LiveDeferredRead = (
+    Admission,
+    tokio::sync::oneshot::Receiver<
+        Result<(Arc<crate::staging::MasterLeaseGuard>, bool, bool), DeferredReadError>,
+    >,
+);
+
+/// Isolated real-poller harness for live integration tests.
+#[cfg(test)]
+pub(crate) struct LivePlaybackPollerHarness {
+    global: Arc<PlaybackReadGate>,
+    mount: Arc<MountPlaybackGate>,
+    mount_id: String,
+    poller: tokio::task::JoinHandle<()>,
+    observations: mpsc::UnboundedReceiver<PlaybackItemObservation>,
+}
+
+#[cfg(test)]
+impl LivePlaybackPollerHarness {
+    pub(crate) fn start(
+        master_id: &str,
+        session_api: crate::jellyfin::JellyfinApi,
+        episode_refresh_api: crate::jellyfin::JellyfinApi,
+        manager: Arc<crate::master_availability::MasterAvailabilityManager>,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Self {
+        let (observation_tx, observations) = mpsc::unbounded_channel();
+        let session_apis = vec![(master_id.to_owned(), session_api)];
+        let episode_refresh_apis = vec![(master_id.to_owned(), episode_refresh_api)];
+
+        let global = Arc::new(PlaybackReadGate {
+            configured: AtomicBool::new(true),
+            armed: AtomicBool::new(true),
+            timeout: Mutex::new(timeout),
+            runtime: Mutex::new(Some(tokio::runtime::Handle::current())),
+            next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
+            session_poll_apis: Mutex::new(Arc::new(session_apis)),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(episode_refresh_apis)),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(Some(observation_tx)),
+            poll_wake: Notify::new(),
+            matches_total: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
+            poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
+            mounts: Mutex::new(HashMap::new()),
+        });
+
+        let mount_id = format!(
+            "live-episode-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock precedes Unix epoch")
+                .as_nanos()
+        );
+        let mount = register_mount_on(&global, &mount_id);
+        let poller = tokio::spawn(run_sessions_poller_with_interval(
+            Arc::clone(&global),
+            manager,
+            poll_interval,
+        ));
+
+        Self {
+            global,
+            mount,
+            mount_id,
+            poller,
+            observations,
+        }
+    }
+
+    pub(crate) fn defer_reflection_read_with_result(
+        &self,
+        master_id: &str,
+        path: &Path,
+    ) -> LiveDeferredRead {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let callback = Box::new(move |result| {
+            let _ = sender.send(result);
+        });
+        let admission = defer_read_on(&self.global, &self.mount, master_id, path, callback);
+        (admission, receiver)
+    }
+
+    pub(crate) fn cancel_waiter(&self, waiter_id: u64) {
+        cancel_waiter(&self.mount, waiter_id);
+    }
+
+    pub(crate) async fn next_observation(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<PlaybackItemObservation, tokio::time::error::Elapsed> {
+        tokio::time::timeout(timeout, self.observations.recv())
+            .await
+            .map(|item| item.expect("playback observation channel closed"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for LivePlaybackPollerHarness {
+    fn drop(&mut self) {
+        self.poller.abort();
+        shutdown_mount_on(&self.global, &self.mount_id);
+    }
+}
+
 /// Poll each master once per cycle, sharing its session response across mounts.
 fn update_episode_refresh_items(
     master_id: &str,
-    current_items: HashSet<String>,
+    current_items: HashMap<String, String>,
     active_items: &mut HashMap<String, HashSet<String>>,
-    item_history: &mut HashMap<String, VecDeque<(String, std::time::Instant)>>,
-    now: std::time::Instant,
+    item_history: &mut HashMap<String, VecDeque<(String, String, Instant)>>,
+    now: Instant,
 ) -> Vec<String> {
-    if current_items.is_empty() {
-        active_items.remove(master_id);
-        item_history.remove(master_id);
-        return Vec::new();
-    }
-
-    let previous = active_items
-        .insert(master_id.to_owned(), current_items.clone())
-        .unwrap_or_default();
+    let current_ids: HashSet<String> = current_items.keys().cloned().collect();
+    let previous = if current_items.is_empty() {
+        active_items.remove(master_id).unwrap_or_default()
+    } else {
+        active_items
+            .insert(master_id.to_owned(), current_ids.clone())
+            .unwrap_or_default()
+    };
 
     let history = item_history.entry(master_id.to_owned()).or_default();
-    history.retain(|(_, last_seen)| {
+    history.retain(|(_, _, last_seen)| {
         now.saturating_duration_since(*last_seen) < EPISODE_REFRESH_ITEM_HISTORY_TTL
     });
 
-    let mut newly_active = Vec::new();
-    let mut ordered_items: Vec<_> = current_items.into_iter().collect();
-    ordered_items.sort();
+    // Empty sessions end the active edge, but do not erase repeat suppression.
+    if current_items.is_empty() {
+        return Vec::new();
+    }
 
-    for item_id in ordered_items {
-        if let Some(index) = history.iter().position(|(known, _)| known == &item_id) {
-            history[index].1 = now;
+    let mut newly_active = Vec::new();
+    let mut ordered: Vec<_> = current_items.into_iter().collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    for (item_id, path) in ordered {
+        if let Some(index) = history.iter().position(|(known, _, _)| known == &item_id) {
+            history[index].1 = path;
+            history[index].2 = now;
+            if !previous.contains(&item_id) {
+                newly_active.push(item_id);
+            }
             continue;
         }
-
-        history.push_back((item_id.clone(), now));
+        history.push_back((item_id.clone(), path, now));
         if history.len() > MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER {
             history.pop_front();
         }
-
         if !previous.contains(&item_id) {
             newly_active.push(item_id);
         }
     }
-
     newly_active
 }
-
 async fn poll_sessions_once(
     global: &Arc<PlaybackReadGate>,
     availability_manager: &Arc<crate::master_availability::MasterAvailabilityManager>,
@@ -937,12 +1201,13 @@ async fn poll_sessions_once(
         // Both deferred matching and episode observation require recent
         // relevant reflection-read activity. Keep deferred snapshots scoped
         // to deferred polling; observer-only masters must not create them.
-        let (recently_active, polling_started, polling_stopped) = {
+        let (recently_active, polling_started, polling_stopped, file_name) = {
             let mut state = lock(&global.session_poll_state);
             match state.activity.get(master_id).copied() {
                 Some(last_activity) if last_activity.elapsed() <= state.idle_timeout => {
                     let started = state.polling_masters.insert(master_id.to_owned());
-                    (true, started, false)
+                    let file_name = state.activity_file_names.get(master_id).cloned();
+                    (true, started, false, file_name)
                 }
                 Some(_) => {
                     state.activity.remove(master_id);
@@ -950,32 +1215,34 @@ async fn poll_sessions_once(
                         state.snapshots.remove(master_id);
                     }
                     let stopped = state.polling_masters.remove(master_id);
-                    (false, false, stopped)
+                    let file_name = state.activity_file_names.remove(master_id);
+                    (false, false, stopped, file_name)
                 }
                 None => {
                     if deferred_enabled {
                         state.snapshots.remove(master_id);
                     }
                     let stopped = state.polling_masters.remove(master_id);
-                    (false, false, stopped)
+                    let file_name = state.activity_file_names.remove(master_id);
+                    (false, false, stopped, file_name)
                 }
             }
         };
-
         if polling_started {
-            info!(
+            tracing::debug!(
                 master_id,
+                file_name = file_name.as_deref().unwrap_or("unknown"),
                 "Jellyfin /Sessions polling started after relevant read activity."
             );
         }
         if polling_stopped {
-            info!(
+            tracing::debug!(
                 master_id,
+                file_name = file_name.as_deref().unwrap_or("unknown"),
                 reason = "read_activity_idle_timeout",
                 "Jellyfin /Sessions polling stopped."
             );
         }
-
         if !recently_active {
             if episode_refresh_enabled {
                 lock(&global.episode_refresh_active_items).remove(master_id);
@@ -1010,12 +1277,30 @@ async fn poll_sessions_once(
 
         // Feed the same successful response to the independent episode
         // observer. Recent-item history survives idle windows, preventing
-        // continuous playback from looking new when polling resumes. An empty
-        // successful response clears history because playback has stopped.
-        if episode_refresh_enabled {
-            let current_items = active_session_item_ids(sessions);
+        // continuous playback from looking new when polling resumes. Empty
+        // successful responses clear the active edge but retain recent-item
+        // history, suppressing repeated playback until the history TTL expires.
+        let current_item_ids = if episode_refresh_enabled {
+            let current_items = active_session_items(sessions);
+            let mut item_ids: Vec<String> = current_items.keys().cloned().collect();
+            item_ids.sort();
+
             let mut active = lock(&global.episode_refresh_active_items);
             let mut history = lock(&global.episode_refresh_item_history);
+
+            // Capture why an observed item may not produce a new threshold event.
+            let previously_active_item_ids = active.get(master_id).cloned().unwrap_or_default();
+            let history_suppressed_item_ids: Vec<String> = item_ids
+                .iter()
+                .filter(|item_id| {
+                    history.get(master_id).is_some_and(|entries| {
+                        entries.iter().any(|(known_id, _, _)| known_id == *item_id)
+                    })
+                })
+                .cloned()
+                .collect();
+            let history_items_before = history.get(master_id).map_or(0, |entries| entries.len());
+
             let newly_active = update_episode_refresh_items(
                 master_id,
                 current_items,
@@ -1023,19 +1308,90 @@ async fn poll_sessions_once(
                 &mut history,
                 std::time::Instant::now(),
             );
+            let history_items_after = history.get(master_id).map_or(0, |entries| entries.len());
+
+            debug!(
+                master_id,
+                current_item_ids = ?item_ids,
+                previously_active_item_ids = ?previously_active_item_ids,
+                history_suppressed_item_ids = ?history_suppressed_item_ids,
+                newly_active_item_ids = ?newly_active,
+                history_items_before,
+                history_items_after,
+                "Playback episode refresh event decision."
+            );
+
             drop(history);
             drop(active);
 
             if !newly_active.is_empty() {
                 let sender = lock(&global.episode_refresh_tx).clone();
                 if let Some(sender) = sender {
-                    let _ = sender.send(PlaybackItemObservation {
+                    match sender.send(PlaybackItemObservation {
                         master_id: master_id.to_owned(),
-                        item_ids: newly_active,
-                    });
+                        // Re-evaluate all active sessions when a new playback
+                        // edge occurs, retaining earlier session anchors.
+                        item_ids: item_ids.clone(),
+                    }) {
+                        Ok(()) => debug!(
+                            master_id,
+                            item_ids = ?item_ids,
+                            newly_active_item_ids = ?newly_active,
+                            "Playback episode refresh event delivered to refresh coordinator."
+                        ),
+                        Err(error) => warn!(
+                            master_id,
+                            error = %error,
+                            "Playback episode refresh event could not be delivered to refresh coordinator."
+                        ),
+                    }
+                } else {
+                    warn!(
+                        master_id,
+                        "Playback episode refresh event has no refresh-coordinator sender."
+                    );
                 }
             }
-        }
+
+            item_ids
+        } else {
+            Vec::new()
+        };
+
+        // Keep the response diagnostic limited to playback paths and the
+        // observer's current, unexpired history size.
+        let now_playing_item_paths: Vec<&str> = sessions
+            .iter()
+            .filter_map(|session| {
+                session
+                    .get("NowPlayingItem")
+                    .and_then(|item| item.get("Path"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|path| !path.is_empty())
+            })
+            .collect();
+
+        let valid_history_items = {
+            let mut history = lock(&global.episode_refresh_item_history);
+            let now = Instant::now();
+            if let Some(items) = history.get_mut(master_id) {
+                items.retain(|(_, _, last_seen)| {
+                    now.saturating_duration_since(*last_seen) < EPISODE_REFRESH_ITEM_HISTORY_TTL
+                });
+                items.len()
+            } else {
+                0
+            }
+        };
+
+        tracing::debug!(
+            master_id,
+            episode_refresh_enabled,
+            valid_history_items,
+            current_item_ids = ?current_item_ids,
+            now_playing_item_paths = ?now_playing_item_paths,
+            "Jellyfin /Sessions playback observation."
+        );
 
         // The original deferred-read snapshot path remains independent.
         if deferred_enabled {
@@ -1105,7 +1461,11 @@ async fn poll_sessions_once(
                         .ok_or_else(|| "Playback-read gate runtime is unavailable".to_string())?;
 
                     let was_woken = availability_manager
-                        .ensure_online_and_acquire_lease_with_activation(master_id, false)
+                        .ensure_online_and_acquire_lease_with_trigger(
+                            master_id,
+                            false,
+                            crate::config::MasterTrigger::PlaybackMatch,
+                        )
                         .await?;
 
                     Ok((
@@ -1145,6 +1505,7 @@ mod tests {
             activity: HashMap::new(),
             snapshots: HashMap::new(),
             polling_masters: HashSet::new(),
+            activity_file_names: HashMap::new(),
             idle_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_secs(5),
         }
@@ -1171,6 +1532,8 @@ mod tests {
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
         })
     }
@@ -1686,6 +2049,8 @@ mod tests {
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
         });
 
@@ -1820,7 +2185,10 @@ mod tests {
 
         let playing_episode = vec![serde_json::json!({
             "PlayState": { "IsPaused": false },
-            "NowPlayingItem": { "Id": "episode-1" }
+            "NowPlayingItem": {
+                "Id": "episode-1",
+                "Path": "/media/episode-1.mkv"
+            }
         })];
 
         // No relevant reflection read: do not issue a Jellyfin request.
@@ -1833,7 +2201,7 @@ mod tests {
         ));
 
         // A relevant reflection read wakes observation for this master.
-        mark_relevant_request_on(&global, "master");
+        mark_relevant_request_on(&global, "master", None, false, false);
         poll_sessions_once(&global, &manager).await;
 
         let first = observation_rx
@@ -1863,18 +2231,19 @@ mod tests {
             "an empty session response must not emit an item observation"
         );
 
-        // A later playback of the same item is a new edge.
+        // A later playback starts a new active edge, even while its item
+        // remains in history for repeat-context tracking.
         sessions_tx.send(playing_episode).unwrap();
         poll_sessions_once(&global, &manager).await;
-
         let restarted = observation_rx
             .try_recv()
-            .expect("restarted playback should emit a fresh observation");
+            .expect("restarted playback should emit a new active-item observation");
         assert_eq!(restarted.master_id, "master");
         assert_eq!(restarted.item_ids, vec!["episode-1"]);
 
         // Once read activity expires, the active edge is discarded but
-        // recent-item history survives. Resuming the same item is suppressed.
+        // recent-item history survives. Resuming the same item starts a new
+        // active edge.
         {
             let mut state = lock(&global.session_poll_state);
             let expired_at = state.idle_timeout + Duration::from_secs(1);
@@ -1893,20 +2262,21 @@ mod tests {
             "inactivity must clear the remembered observer item edge"
         );
 
-        mark_relevant_request_on(&global, "master");
+        mark_relevant_request_on(&global, "master", None, false, false);
         poll_sessions_once(&global, &manager).await;
-        assert!(
-            matches!(
-                observation_rx.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-            ),
-            "resuming the same item after idle must not emit another observation"
-        );
+        let resumed = observation_rx
+            .try_recv()
+            .expect("resuming the same item after idle should emit a new observation");
+        assert_eq!(resumed.master_id, "master");
+        assert_eq!(resumed.item_ids, vec!["episode-1"]);
 
         sessions_tx
             .send(vec![serde_json::json!({
                 "PlayState": { "IsPaused": false },
-                "NowPlayingItem": { "Id": "episode-2" }
+                "NowPlayingItem": {
+                    "Id": "episode-2",
+                    "Path": "/media/episode-2.mkv"
+                }
             })])
             .unwrap();
         poll_sessions_once(&global, &manager).await;
@@ -1929,6 +2299,45 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn cached_reflection_reads_do_not_activate_deferred_polling() {
+        assert_eq!(
+            relevant_request_eligibility(true, true, false),
+            (true, false),
+        );
+        assert_eq!(
+            relevant_request_eligibility(false, true, false),
+            (false, false),
+        );
+    }
+
+    #[test]
+    fn cached_reflection_reads_can_activate_episode_observation() {
+        assert_eq!(
+            relevant_request_eligibility(false, true, true),
+            (false, true),
+        );
+    }
+
+    #[test]
+    fn master_backed_reads_can_activate_both_polling_purposes() {
+        assert_eq!(relevant_request_eligibility(true, true, true), (true, true),);
+    }
+
+    #[test]
+    fn zero_episode_threshold_does_not_disable_deferred_polling() {
+        // With no episode observer API registered, the master-backed
+        // deferred-read trigger remains eligible.
+        assert_eq!(
+            relevant_request_eligibility(true, true, false),
+            (true, false),
+        );
+        assert_eq!(
+            relevant_request_eligibility(false, true, false),
+            (false, false),
+        );
     }
 
     #[test]
@@ -2015,6 +2424,7 @@ mod tests {
         let mount = Arc::new(MountPlaybackGate {
             mount_id: "test-mount".into(),
             timeout: Duration::from_secs(10),
+            max_pending: DEFAULT_MAX_PENDING_PER_MOUNT,
             coordinator: Arc::downgrade(gate()),
             state: Mutex::new(MountState {
                 closed: false,
@@ -2047,7 +2457,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn fifth_distinct_request_bypasses_without_disturbing_four_pending_keys() {
+    async fn fifth_distinct_request_evicts_oldest_unmatched_pending_key() {
         let runtime = tokio::runtime::Handle::current();
         let global = Arc::new(PlaybackReadGate {
             configured: AtomicBool::new(true),
@@ -2065,87 +2475,216 @@ mod tests {
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
         });
-        let mount = register_mount_on(&global, "fifth-request-bypass-test");
+        let mount = register_mount_on(&global, "fifth-request-eviction-test");
 
-        for index in 0..MAX_PENDING_KEYS_PER_MOUNT {
+        let (evicted_tx, evicted_rx) = tokio::sync::oneshot::channel();
+        let mut evicted_tx = Some(evicted_tx);
+        for index in 0..DEFAULT_MAX_PENDING_PER_MOUNT {
+            let callback = if index == 0 {
+                let tx = evicted_tx.take().expect("first callback takes sender");
+                Box::new(move |result| {
+                    let _ = tx.send(result);
+                }) as DeferredReply
+            } else {
+                Box::new(|_| {}) as DeferredReply
+            };
             let admission = defer_read_on(
                 &global,
                 &mount,
-                "fifth-request-bypass-master",
+                "fifth-request-eviction-master",
                 Path::new(&format!("/media/{index}.mkv")),
-                Box::new(|_| {}),
+                callback,
             );
-            assert!(
-                matches!(admission, Admission::Queued(_)),
-                "request {index} should be admitted"
-            );
+            assert!(matches!(admission, Admission::Queued(_)));
         }
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), global.poll_wake.notified())
-                .await
-                .is_ok(),
-            "the first request must wake the poller"
-        );
+        {
+            let mut state = lock(&mount.state);
+            let oldest_key = RequestKey {
+                master_id: "fifth-request-eviction-master".into(),
+                jellyfin_path: "/media/0.mkv".into(),
+            };
+            state.pending.get_mut(&oldest_key).unwrap().started_at =
+                Instant::now() - Duration::from_secs(5);
+        }
 
-        let coalesced = defer_read_on(
-            &global,
-            &mount,
-            "fifth-request-bypass-master",
-            Path::new("/media/0.mkv"),
-            Box::new(|_| {}),
-        );
-        assert!(
-            matches!(coalesced, Admission::Queued(_)),
-            "a waiter for an existing key should coalesce"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), global.poll_wake.notified())
-                .await
-                .is_err(),
-            "a coalesced waiter must not wake the poller again"
-        );
-
-        let (bypass_tx, bypass_rx) = tokio::sync::oneshot::channel();
         let fifth = defer_read_on(
             &global,
             &mount,
-            "fifth-request-bypass-master",
+            "fifth-request-eviction-master",
+            Path::new("/media/fifth.mkv"),
+            Box::new(|_| {}),
+        );
+        assert!(matches!(fifth, Admission::Queued(_)));
+        assert!(
+            matches!(
+                evicted_rx.await.unwrap(),
+                Err(DeferredReadError::Failed(message))
+                    if message.contains("evicted") && message.contains("capacity")
+            ),
+            "evicted waiter must receive a capacity error"
+        );
+
+        let state = lock(&mount.state);
+        assert_eq!(state.pending.len(), DEFAULT_MAX_PENDING_PER_MOUNT);
+        assert!(!state.pending.contains_key(&RequestKey {
+            master_id: "fifth-request-eviction-master".into(),
+            jellyfin_path: "/media/0.mkv".into(),
+        }));
+        assert!(state.pending.contains_key(&RequestKey {
+            master_id: "fifth-request-eviction-master".into(),
+            jellyfin_path: "/media/fifth.mkv".into(),
+        }));
+        drop(state);
+
+        assert_eq!(global.capacity_evictions_total.load(Ordering::Relaxed), 1);
+        assert_eq!(global.capacity_bypasses_total.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_mount_with_only_young_unmatched_requests_bypasses_new_request() {
+        let runtime = tokio::runtime::Handle::current();
+        let global = test_gate(runtime, Duration::from_secs(10), Vec::new());
+        let mount = register_mount_on(&global, "young-capacity-test");
+        let master_id = "young-capacity-master";
+
+        for index in 0..DEFAULT_MAX_PENDING_PER_MOUNT {
+            let admission = defer_read_on(
+                &global,
+                &mount,
+                master_id,
+                Path::new(&format!("/media/{index}.mkv")),
+                Box::new(|_| {}),
+            );
+            assert!(matches!(admission, Admission::Queued(_)));
+        }
+
+        let (bypass_tx, bypass_rx) = tokio::sync::oneshot::channel();
+        let admission = defer_read_on(
+            &global,
+            &mount,
+            master_id,
             Path::new("/media/fifth.mkv"),
             Box::new(move |result| {
                 let _ = bypass_tx.send(result);
             }),
         );
 
-        match fifth {
+        match admission {
             Admission::Bypass(callback) => callback(Err(DeferredReadError::Failed(
                 "synthetic bypass completion".to_owned(),
             ))),
-            Admission::Queued(_) => panic!("fifth distinct request must bypass the gate"),
-            Admission::Closed(_) => panic!("open mount must not reject the fifth request"),
+            Admission::Queued(_) => {
+                panic!("young unmatched requests must not be evicted")
+            }
+            Admission::Closed(_) => panic!("open mount must not reject request"),
         }
 
-        assert!(
-            matches!(
-                bypass_rx.await.unwrap(),
-                Err(DeferredReadError::Failed(error))
-                    if error == "synthetic bypass completion"
-            ),
-            "bypass callback must receive its completion result"
+        assert!(matches!(
+            bypass_rx.await.unwrap(),
+            Err(DeferredReadError::Failed(message))
+                if message == "synthetic bypass completion"
+        ));
+
+        let state = lock(&mount.state);
+        assert_eq!(state.pending.len(), DEFAULT_MAX_PENDING_PER_MOUNT);
+        for index in 0..DEFAULT_MAX_PENDING_PER_MOUNT {
+            let key = RequestKey {
+                master_id: master_id.to_owned(),
+                jellyfin_path: format!("/media/{index}.mkv"),
+            };
+            assert!(
+                state.pending.contains_key(&key),
+                "original request {index} was evicted"
+            );
+        }
+        let fifth_key = RequestKey {
+            master_id: master_id.to_owned(),
+            jellyfin_path: "/media/fifth.mkv".to_owned(),
+        };
+        assert!(!state.pending.contains_key(&fifth_key));
+        drop(state);
+
+        assert_eq!(global.capacity_evictions_total.load(Ordering::Relaxed), 0);
+        assert_eq!(global.capacity_bypasses_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_mount_with_only_activating_requests_bypasses_new_request() {
+        let runtime = tokio::runtime::Handle::current();
+        let global = Arc::new(PlaybackReadGate {
+            configured: AtomicBool::new(true),
+            armed: AtomicBool::new(true),
+            timeout: Mutex::new(Duration::from_secs(10)),
+            runtime: Mutex::new(Some(runtime)),
+            next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
+            session_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
+            poll_wake: Notify::new(),
+            matches_total: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
+            poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
+            mounts: Mutex::new(HashMap::new()),
+        });
+        let mount = register_mount_on(&global, "activating-capacity-test");
+
+        for index in 0..DEFAULT_MAX_PENDING_PER_MOUNT {
+            let admission = defer_read_on(
+                &global,
+                &mount,
+                "activating-capacity-master",
+                Path::new(&format!("/media/{index}.mkv")),
+                Box::new(|_| {}),
+            );
+            assert!(matches!(admission, Admission::Queued(_)));
+        }
+        {
+            let mut state = lock(&mount.state);
+            for entry in state.pending.values_mut() {
+                entry.activating = true;
+            }
+        }
+
+        let (bypass_tx, bypass_rx) = tokio::sync::oneshot::channel();
+        let admission = defer_read_on(
+            &global,
+            &mount,
+            "activating-capacity-master",
+            Path::new("/media/fifth.mkv"),
+            Box::new(move |result| {
+                let _ = bypass_tx.send(result);
+            }),
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), global.poll_wake.notified())
-                .await
-                .is_err(),
-            "a bypassed fifth request must not wake the poller"
-        );
+        match admission {
+            Admission::Bypass(callback) => callback(Err(DeferredReadError::Failed(
+                "synthetic bypass completion".to_owned(),
+            ))),
+            Admission::Queued(_) => {
+                panic!("request must bypass when all entries are activating")
+            }
+            Admission::Closed(_) => panic!("open mount must not reject request"),
+        }
+        assert!(matches!(
+            bypass_rx.await.unwrap(),
+            Err(DeferredReadError::Failed(message))
+                if message == "synthetic bypass completion"
+        ));
         assert_eq!(
             lock(&mount.state).pending.len(),
-            MAX_PENDING_KEYS_PER_MOUNT,
-            "bypass must leave the four admitted requests pending"
+            DEFAULT_MAX_PENDING_PER_MOUNT
         );
+        assert_eq!(global.capacity_evictions_total.load(Ordering::Relaxed), 0);
+        assert_eq!(global.capacity_bypasses_total.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -2264,6 +2803,8 @@ mod tests {
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
         });
 
@@ -2431,7 +2972,7 @@ mod tests {
                         ],
                     },
                     timeout: "2s".into(),
-                    automatic: crate::config::AutomaticCommandPolicy::Always,
+                    automatic: crate::config::AutomaticCommandPolicy::WhenTriggered,
                     manual: crate::config::ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -2458,6 +2999,8 @@ mod tests {
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
         });
 
@@ -2580,7 +3123,7 @@ mod tests {
                         args: vec!["-p".into(), ready_dir.to_string_lossy().into_owned()],
                     },
                     timeout: "2s".into(),
-                    automatic: crate::config::AutomaticCommandPolicy::Always,
+                    automatic: crate::config::AutomaticCommandPolicy::WhenTriggered,
                     manual: crate::config::ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -2829,7 +3372,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
                         args: Vec::new(),
                     },
                     timeout: "2s".into(),
-                    automatic: crate::config::AutomaticCommandPolicy::Always,
+                    automatic: crate::config::AutomaticCommandPolicy::WhenTriggered,
                     manual: crate::config::ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -2856,6 +3399,8 @@ printf '%s' 'mounted deferred playback read' > '{}'
             matches_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
         });
 
@@ -3266,7 +3811,7 @@ printf '%s' 'mounted deferred playback read' > '{}'
                             args: Vec::new(),
                         },
                         timeout: "5s".into(),
-                        automatic: crate::config::AutomaticCommandPolicy::Always,
+                        automatic: crate::config::AutomaticCommandPolicy::WhenTriggered,
                         manual: crate::config::ManualCommandPolicy::Enabled,
                         verify_command: None,
                         idle_delay: None,
@@ -3832,18 +4377,32 @@ printf '%s' 'mounted deferred playback read' > '{}'
             loop {
                 poll_sessions_once(&global, &manager).await;
 
-                if let Ok(observation) = playback_item_rx.try_recv() {
-                    assert_eq!(observation.master_id, "live-master");
-                    assert_eq!(observation.item_ids, vec![item_id.to_owned()]);
+                let active = lock(&global.episode_refresh_active_items)
+                    .get("live-master")
+                    .is_some_and(|items| items.contains(item_id));
+
+                if active {
                     break;
                 }
 
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "restarted playback did not emit a new episode observation"
+                    "restarted playback did not reactivate the episode observer"
                 );
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
+
+            let restarted = playback_item_rx
+                .try_recv()
+                .expect("restarted playback of the same item must emit a new observation");
+            assert_eq!(restarted.master_id, "live-master");
+            assert_eq!(restarted.item_ids, vec![item_id.to_owned()]);
+
+            poll_sessions_once(&global, &manager).await;
+            assert!(
+                playback_item_rx.try_recv().is_err(),
+                "continued playback must not emit a duplicate observation"
+            );
 
             report("/Sessions/Playing/Stopped", false).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -3879,141 +4438,520 @@ printf '%s' 'mounted deferred playback read' > '{}'
 mod episode_refresh_item_history_tests {
     use super::*;
 
-    #[test]
-    fn item_history_survives_idle_but_empty_sessions_reset_it() {
-        let mut active = HashMap::new();
-        let mut history = HashMap::new();
-        let now = std::time::Instant::now();
-
-        let first = update_episode_refresh_items(
-            "master",
-            HashSet::from(["episode-1".to_owned()]),
-            &mut active,
-            &mut history,
-            now,
-        );
-        assert_eq!(first, ["episode-1"]);
-
-        active.remove("master");
-        let resumed = update_episode_refresh_items(
-            "master",
-            HashSet::from(["episode-1".to_owned()]),
-            &mut active,
-            &mut history,
-            now,
-        );
-        assert!(resumed.is_empty());
-
-        update_episode_refresh_items("master", HashSet::new(), &mut active, &mut history, now);
-        let restarted = update_episode_refresh_items(
-            "master",
-            HashSet::from(["episode-1".to_owned()]),
-            &mut active,
-            &mut history,
-            now,
-        );
-        assert_eq!(restarted, ["episode-1"]);
+    fn item(id: &str, path: &str) -> HashMap<String, String> {
+        HashMap::from([(id.to_owned(), path.to_owned())])
     }
 
     #[test]
-    fn item_history_expires_after_ttl_without_empty_session_response() {
+    fn history_survives_idle_and_empty_sessions_until_ttl() {
         let mut active = HashMap::new();
         let mut history = HashMap::new();
-        let first_seen = std::time::Instant::now();
+        let now = Instant::now();
 
-        let first = update_episode_refresh_items(
+        assert_eq!(
+            update_episode_refresh_items(
+                "master",
+                item("episode-1", "/media/episode-1.mkv"),
+                &mut active,
+                &mut history,
+                now
+            ),
+            ["episode-1"]
+        );
+        active.remove("master");
+        assert_eq!(
+            update_episode_refresh_items(
+                "master",
+                item("episode-1", "/media/episode-1.mkv"),
+                &mut active,
+                &mut history,
+                now
+            ),
+            ["episode-1"],
+            "an idle-to-active transition must emit a new edge despite retained history"
+        );
+
+        update_episode_refresh_items("master", HashMap::new(), &mut active, &mut history, now);
+        assert!(!history.get("master").unwrap().is_empty());
+
+        assert_eq!(
+            update_episode_refresh_items(
+                "master",
+                item("episode-1", "/media/episode-1.mkv"),
+                &mut active,
+                &mut history,
+                now
+            ),
+            ["episode-1"],
+            "an empty-session-to-active transition must emit a new edge despite retained history"
+        );
+    }
+
+    #[test]
+    fn path_suppression_expires_after_six_hours() {
+        let mut active = HashMap::new();
+        let mut history = HashMap::new();
+        let first_seen = Instant::now();
+        update_episode_refresh_items(
             "master",
-            HashSet::from(["episode-1".to_owned()]),
+            item("episode-1", "/media/episode-1.mkv"),
             &mut active,
             &mut history,
             first_seen,
         );
-        assert_eq!(first, ["episode-1"]);
 
-        // A successful observation just before expiry refreshes the TTL.
-        active.remove("master");
-        let observed_again =
-            first_seen + EPISODE_REFRESH_ITEM_HISTORY_TTL - std::time::Duration::from_secs(1);
-        let suppressed = update_episode_refresh_items(
+        let before_expiry = first_seen + EPISODE_REFRESH_ITEM_HISTORY_TTL - Duration::from_secs(1);
+        assert!(path_was_recently_observed(
             "master",
-            HashSet::from(["episode-1".to_owned()]),
+            Path::new("/media/episode-1.mkv"),
+            &mut history,
+            before_expiry
+        ));
+
+        let after_expiry = first_seen + EPISODE_REFRESH_ITEM_HISTORY_TTL;
+        assert!(!path_was_recently_observed(
+            "master",
+            Path::new("/media/episode-1.mkv"),
+            &mut history,
+            after_expiry
+        ));
+        active.remove("master");
+        assert_eq!(
+            update_episode_refresh_items(
+                "master",
+                item("episode-1", "/media/episode-1.mkv"),
+                &mut active,
+                &mut history,
+                after_expiry
+            ),
+            ["episode-1"]
+        );
+    }
+
+    #[test]
+    fn path_suppression_is_exact_and_master_scoped() {
+        let mut active = HashMap::new();
+        let mut history = HashMap::new();
+        let now = Instant::now();
+        update_episode_refresh_items(
+            "master-a",
+            item("episode-1", "/media/episode-1.mkv"),
             &mut active,
             &mut history,
-            observed_again,
+            now,
         );
-        assert!(suppressed.is_empty());
-
-        // The item becomes eligible after six hours without another observation.
-        active.remove("master");
-        let after_expiry = observed_again + EPISODE_REFRESH_ITEM_HISTORY_TTL;
-        let replay = update_episode_refresh_items(
-            "master",
-            HashSet::from(["episode-1".to_owned()]),
-            &mut active,
+        assert!(path_was_recently_observed(
+            "master-a",
+            Path::new("/media/episode-1.mkv"),
             &mut history,
-            after_expiry,
-        );
-        assert_eq!(replay, ["episode-1"]);
+            now
+        ));
+        assert!(!path_was_recently_observed(
+            "master-a",
+            Path::new("/media/episode-2.mkv"),
+            &mut history,
+            now
+        ));
+        assert!(!path_was_recently_observed(
+            "master-b",
+            Path::new("/media/episode-1.mkv"),
+            &mut history,
+            now
+        ));
     }
 
     #[test]
     fn item_history_is_bounded_and_evicts_oldest_items() {
         let mut active = HashMap::new();
         let mut history = HashMap::new();
-        let now = std::time::Instant::now();
-
+        let now = Instant::now();
         for index in 0..=MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER {
-            let item_id = format!("episode-{index}");
-            let emitted = update_episode_refresh_items(
-                "master",
-                HashSet::from([item_id.clone()]),
-                &mut active,
-                &mut history,
-                now,
+            let id = format!("episode-{index}");
+            let path = format!("/media/{id}.mkv");
+            assert_eq!(
+                update_episode_refresh_items(
+                    "master",
+                    item(&id, &path),
+                    &mut active,
+                    &mut history,
+                    now
+                ),
+                [id]
             );
-            assert_eq!(emitted, [item_id]);
         }
-
         let remembered = history.get("master").unwrap();
         assert_eq!(
             remembered.len(),
             MAX_EPISODE_REFRESH_ITEM_HISTORY_PER_MASTER
         );
         assert_eq!(
-            remembered.front().map(|(id, _)| id.as_str()),
+            remembered.front().map(|(id, _, _)| id.as_str()),
             Some("episode-1")
         );
 
-        let evicted = update_episode_refresh_items(
-            "master",
-            HashSet::from(["episode-0".to_owned()]),
-            &mut active,
-            &mut history,
-            now,
+        assert_eq!(
+            update_episode_refresh_items(
+                "master",
+                item("episode-0", "/media/episode-0.mkv"),
+                &mut active,
+                &mut history,
+                now
+            ),
+            ["episode-0"]
         );
-        assert_eq!(evicted, ["episode-0"]);
     }
 
     #[test]
     fn item_history_is_isolated_per_master() {
         let mut active = HashMap::new();
         let mut history = HashMap::new();
-        let now = std::time::Instant::now();
-
+        let now = Instant::now();
         update_episode_refresh_items(
             "master-a",
-            HashSet::from(["episode-1".to_owned()]),
+            item("episode-1", "/media/episode-1.mkv"),
             &mut active,
             &mut history,
             now,
         );
-        let other_master = update_episode_refresh_items(
-            "master-b",
-            HashSet::from(["episode-1".to_owned()]),
-            &mut active,
-            &mut history,
-            now,
+        assert_eq!(
+            update_episode_refresh_items(
+                "master-b",
+                item("episode-1", "/media/episode-1.mkv"),
+                &mut active,
+                &mut history,
+                now
+            ),
+            ["episode-1"]
         );
-        assert_eq!(other_master, ["episode-1"]);
+    }
+}
+
+#[cfg(test)]
+mod relevant_request_history_tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn test_gate() -> Arc<PlaybackReadGate> {
+        Arc::new(PlaybackReadGate {
+            configured: AtomicBool::new(true),
+            armed: AtomicBool::new(true),
+            timeout: Mutex::new(Duration::from_secs(30)),
+            runtime: Mutex::new(Some(tokio::runtime::Handle::current())),
+            next_waiter: AtomicU64::new(1),
+            session_poll_state: Mutex::new(SessionPollState::default()),
+            session_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_poll_apis: Mutex::new(Arc::new(Vec::new())),
+            episode_refresh_active_items: Mutex::new(HashMap::new()),
+            episode_refresh_item_history: Mutex::new(HashMap::new()),
+            episode_refresh_tx: Mutex::new(None),
+            poll_wake: Notify::new(),
+            matches_total: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
+            poll_errors_total: AtomicU64::new(0),
+            capacity_evictions_total: AtomicU64::new(0),
+            capacity_bypasses_total: AtomicU64::new(0),
+            mounts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn remember_path(global: &PlaybackReadGate, path: &str, observed_at: Instant) {
+        lock(&global.episode_refresh_item_history).insert(
+            "master".to_owned(),
+            VecDeque::from([("episode-1".to_owned(), path.to_owned(), observed_at)]),
+        );
+    }
+
+    #[tokio::test]
+    async fn recently_observed_path_still_wakes_deferred_read_poller() {
+        let global = test_gate();
+        let mount = register_mount_on(&global, "test-mount");
+        let path = "/media/Star Trek/episode.mkv";
+        remember_path(&global, path, Instant::now());
+
+        let admission = defer_read_on(&global, &mount, "master", Path::new(path), Box::new(|_| {}));
+
+        assert!(matches!(admission, Admission::Queued(_)));
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "a deferred-read trigger must register poll activity despite episode history"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), global.poll_wake.notified())
+                .await
+                .is_ok(),
+            "a deferred-read trigger must wake the poller despite episode history"
+        );
+    }
+
+    #[tokio::test]
+    async fn unseen_path_still_wakes_poller() {
+        let global = test_gate();
+        let mount = register_mount_on(&global, "test-mount");
+        remember_path(
+            &global,
+            "/media/Star Trek/previous-episode.mkv",
+            Instant::now(),
+        );
+
+        let admission = defer_read_on(
+            &global,
+            &mount,
+            "master",
+            Path::new("/media/Star Trek/new-episode.mkv"),
+            Box::new(|_| {}),
+        );
+
+        assert!(matches!(admission, Admission::Queued(_)));
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "an unseen path must register poll activity"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), global.poll_wake.notified())
+                .await
+                .is_ok(),
+            "an unseen path must wake the poller"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_path_history_no_longer_suppresses_poller_wake() {
+        let global = test_gate();
+        let mount = register_mount_on(&global, "test-mount");
+        let path = "/media/Star Trek/episode.mkv";
+        remember_path(
+            &global,
+            path,
+            Instant::now() - EPISODE_REFRESH_ITEM_HISTORY_TTL,
+        );
+
+        let admission = defer_read_on(&global, &mount, "master", Path::new(path), Box::new(|_| {}));
+
+        assert!(matches!(admission, Admission::Queued(_)));
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "an expired history entry must not suppress new poll activity"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), global.poll_wake.notified())
+                .await
+                .is_ok(),
+            "an expired history entry must allow the poller to wake"
+        );
+    }
+
+    #[tokio::test]
+    async fn recently_observed_path_suppresses_episode_only_wakeup() {
+        let global = test_gate();
+        let path = "/media/Star Trek/episode.mkv";
+        remember_path(&global, path, Instant::now());
+
+        // Episode-only activation: deferred_eligible = false.
+        mark_relevant_request_on(&global, "master", Some(Path::new(path)), false, false);
+
+        assert!(
+            !lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "recent episode history must suppress episode-only poll activity"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), global.poll_wake.notified())
+                .await
+                .is_err(),
+            "recent episode history must suppress an episode-only poll wake"
+        );
+    }
+
+    #[tokio::test]
+    async fn unseen_path_allows_episode_only_wakeup() {
+        let global = test_gate();
+        let path = "/media/Star Trek/new-episode.mkv";
+        remember_path(
+            &global,
+            "/media/Star Trek/previous-episode.mkv",
+            Instant::now(),
+        );
+
+        mark_relevant_request_on(&global, "master", Some(Path::new(path)), false, false);
+
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "an unseen episode path must register episode-only poll activity"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), global.poll_wake.notified())
+                .await
+                .is_ok(),
+            "an unseen episode path must wake the poller"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_episode_history_allows_episode_only_wakeup() {
+        let global = test_gate();
+        let path = "/media/Star Trek/episode.mkv";
+        remember_path(
+            &global,
+            path,
+            Instant::now() - EPISODE_REFRESH_ITEM_HISTORY_TTL,
+        );
+
+        mark_relevant_request_on(&global, "master", Some(Path::new(path)), false, false);
+
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "expired episode history must not suppress poll activity"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), global.poll_wake.notified())
+                .await
+                .is_ok(),
+            "expired episode history must allow the poller to wake"
+        );
+    }
+
+    fn test_api() -> crate::jellyfin::JellyfinApi {
+        crate::jellyfin::JellyfinApi::new(&crate::config::JellyfinConfig {
+            url: "http://127.0.0.1:8096".into(),
+            api_key: "playback-gate-test".into(),
+            user_id: "playback-gate-test".into(),
+            request_timeout: Some("1s".into()),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_request_path_ignores_cached_read_without_episode_api() {
+        let global = test_gate();
+        *lock(&global.session_poll_apis) = Arc::new(vec![("master".into(), test_api())]);
+
+        mark_relevant_request_on_gate(
+            &global,
+            "master",
+            Some(Path::new("/media/episode.mkv")),
+            false,
+        );
+
+        assert!(
+            !lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "a cached read must not activate deferred polling"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), global.poll_wake.notified())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_request_path_activates_master_backed_deferred_read() {
+        let global = test_gate();
+        *lock(&global.session_poll_apis) = Arc::new(vec![("master".into(), test_api())]);
+
+        mark_relevant_request_on_gate(
+            &global,
+            "master",
+            Some(Path::new("/media/episode.mkv")),
+            true,
+        );
+
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "a master-backed read must activate deferred polling"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), global.poll_wake.notified())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_request_path_activates_episode_observation_for_cached_read() {
+        let global = test_gate();
+        *lock(&global.episode_refresh_poll_apis) = Arc::new(vec![("master".into(), test_api())]);
+
+        mark_relevant_request_on_gate(
+            &global,
+            "master",
+            Some(Path::new("/media/episode.mkv")),
+            false,
+        );
+
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "an eligible cached read must activate episode observation"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), global.poll_wake.notified())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_request_path_allows_both_purposes_for_master_read() {
+        let global = test_gate();
+        *lock(&global.session_poll_apis) = Arc::new(vec![("master".into(), test_api())]);
+        *lock(&global.episode_refresh_poll_apis) = Arc::new(vec![("master".into(), test_api())]);
+
+        mark_relevant_request_on_gate(
+            &global,
+            "master",
+            Some(Path::new("/media/episode.mkv")),
+            true,
+        );
+
+        assert!(
+            lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "a master-backed read must activate the shared poll for both purposes"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), global.poll_wake.notified())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_request_path_ignores_unconfigured_gate() {
+        let global = test_gate();
+        global.configured.store(false, Ordering::Release);
+        *lock(&global.session_poll_apis) = Arc::new(vec![("master".into(), test_api())]);
+        *lock(&global.episode_refresh_poll_apis) = Arc::new(vec![("master".into(), test_api())]);
+
+        mark_relevant_request_on_gate(
+            &global,
+            "master",
+            Some(Path::new("/media/episode.mkv")),
+            true,
+        );
+
+        assert!(
+            !lock(&global.session_poll_state)
+                .activity
+                .contains_key("master"),
+            "an unconfigured gate must ignore relevant-read requests"
+        );
     }
 }

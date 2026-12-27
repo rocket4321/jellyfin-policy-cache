@@ -1,0 +1,17 @@
+# Jellyfin with a plain read-only media directory, used by the policy-loop
+# live test (Checkpoint I). The test generates the media files itself.
+services:
+  jellyfin:
+    image: ${JPC_JELLYFIN_IMAGE:?JPC_JELLYFIN_IMAGE is required}
+    container_name: ${JPC_JELLYFIN_POLICY_CONTAINER:?JPC_JELLYFIN_POLICY_CONTAINER is required}
+    ports:
+      - "127.0.0.1:${JPC_JELLYFIN_POLICY_PORT:?JPC_JELLYFIN_POLICY_PORT is required}:8096"
+    volumes:
+      - config:/config
+      - cache:/cache
+      - ${JPC_POLICY_MEDIA_DIR:?JPC_POLICY_MEDIA_DIR is required}:/media:ro
+    restart: "no"
+
+volumes:
+  config:
+  cache:

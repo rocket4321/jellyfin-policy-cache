@@ -770,7 +770,7 @@ impl CacheStore {
                     throughput / (1024.0 * 1024.0)
                 );
 
-                let mut stats = io_stats.lock().expect("I/O stats mutex poisoned");
+                let mut stats = crate::io_stats::lock_stats(io_stats);
                 stats.files_copied += 1;
                 stats.bytes_copied += bytes;
                 stats.copy_time += elapsed;
@@ -778,7 +778,7 @@ impl CacheStore {
                 Ok((bytes, elapsed))
             }
             Err(error) => {
-                let mut stats = io_stats.lock().expect("I/O stats mutex poisoned");
+                let mut stats = crate::io_stats::lock_stats(io_stats);
                 stats.copy_errors += 1;
                 Err(error)
             }

@@ -53,8 +53,12 @@ The system supports:
 1. Install the `jellyfin-policy-cache` executable using the release or build
    procedure appropriate to your host.
 2. Create a YAML configuration file. Start with the master, path mappings,
-   cache definitions, and at least one view or reflection. See
-   [Configuration](#2-configuration) for the complete schema and examples.
+   cache definitions, and at least one view or reflection. The repository
+   includes two starting points: [`config.basic.sample.yaml`](config.basic.sample.yaml)
+   for a minimal one-cache setup, and [`config.full.sample.yaml`](config.full.sample.yaml)
+   for a fully annotated example covering every supported YAML option and a
+   multi-tier cache. See [Configuration](#2-configuration) for the complete
+   schema and explanations.
 3. Check the configuration and startup requirements before connecting Jellyfin
    to the new mountpoints.
 4. Start JPC with an explicit configuration path:
@@ -109,6 +113,8 @@ The socket path above is the documented default; use your configured path if
 - [25. Recommended Operational Sequence](#25-recommended-operational-sequence)
 - [26. Current Socket Interface](#26-current-socket-interface)
 - [27. Jellyfin Compatibility](#27-jellyfin-compatibility)
+- [28. Known issues and untested features](#28-known-issues-and-untested-features)
+- [29. Status socket response reference](#29-status-socket-response-reference)
 
 ---
 
@@ -175,6 +181,46 @@ The view exposes the selected namespace while transparently choosing between cac
 
 # 2. Configuration
 
+## Configuration samples
+
+Two configuration samples are included in the repository and release archives:
+
+- **`config.basic.sample.yaml`** is the starting point for a straightforward
+  deployment. It defines one Jellyfin master, one cache, one view with a
+  `recently_added` rule, and one reflection mount. Replace the example
+  Jellyfin URL, API key, user ID, and filesystem paths before using it.
+- **`config.full.sample.yaml`** is the complete configuration reference. It
+  shows the supported YAML options, including their effective defaults,
+  optional settings, and a multi-tier cache arrangement. Use it when you
+  need to explore or configure advanced behavior.
+
+To start with the basic configuration, copy it to the runtime configuration
+filename and edit it for your environment:
+
+```bash
+cp config.basic.sample.yaml config.yaml
+```
+
+To start from the complete reference instead:
+
+```bash
+cp config.full.sample.yaml config.yaml
+```
+
+The application loads `config.yaml` by default when started from that
+directory. Keep the sample files as references; edit your working `config.yaml`
+rather than modifying the samples directly.
+
+The samples are examples, not ready-to-run configurations. JPC uses `snake_case`
+for configuration keys and enum values throughout YAML. User-defined identifiers
+such as master IDs, view IDs, cache IDs, and rule names are free-form strings and
+are not enum values; their spelling is preserved as configured. In particular,
+verify that the Jellyfin API credentials, Jellyfin-to-local path mappings,
+cache directories, view mountpoints, and reflection root match the host.
+
+---
+
+
 The application is configured through a YAML file. Configuration is divided into master sources, cache storage, virtual filesystem views, selection rules, refresh behavior, library snapshots and retries, reflections, and master availability orchestration. Configuration structs reject unknown keys, so misspelled or unsupported YAML fields cause configuration loading to fail instead of being silently ignored.
 
 ## 2.1 Top-level options
@@ -187,7 +233,7 @@ The following top-level keys are supported:
 | `caches` | Yes | Cache storage locations and placement policies |
 | `cache_order` | No | Optional global cache priority order; defaults to cache declaration order |
 | `views` | Yes | Virtual filesystem views, selection rules, and view limits |
-| `refresh` | Yes | Automatic and read-triggered refresh behavior |
+| `refresh` | No | Automatic and read-triggered refresh behavior |
 | `availability` | No | Global master availability and readiness settings; disabled by default |
 | `reflections` | No | Additional reflected filesystem mounts; defaults to an empty list |
 | `share_cached_files_across_views` | No | Controls whether cached files may be shared across views; defaults to `false` |
@@ -236,7 +282,7 @@ FUSE views and reflections. It defaults to `all`.
 Supported presets:
 
 - `owner` — allow the FUSE mount owner.
-- `root-and-owner` — allow root and the FUSE mount owner.
+- `root_and_owner` — allow root and the FUSE mount owner.
 - `all` — allow all users.
 
 An explicit UID allowlist can also be used:
@@ -252,12 +298,12 @@ For non-root JPC processes, the `all` and explicit `users` policies require
 FUSE's `user_allow_other` setting. Ensure `/etc/fuse.conf` contains an
 uncommented line with exactly `user_allow_other`, then restart JPC. Without
 that setting, FUSE rejects mounts that request `allow_other`. The `owner` and
-`root-and-owner` presets do not require it.
+`root_and_owner` presets do not require it.
 
 **Security note:** `access: all` allows any local user to access and read files
 exposed by the mount; it does not restrict access to the Jellyfin service
 account. Normal Unix file permission checks still apply to the files exposed
-through the mount. Use `owner`, `root-and-owner`, or an explicit UID allowlist
+through the mount. Use `owner`, `root_and_owner`, or an explicit UID allowlist
 when access should be restricted.
 
 Views and reflections can override the global policy with their own access setting. For example:
@@ -420,12 +466,14 @@ share one staging cache.
 
 1. A view checks its policy-cache tiers and staging cache before reading from the master. A reflection checks its configured staging cache; reflections do not use policy caches.
 2. For an uncached read on a **reflection with a configured staging cache**, JPC's playback gate can defer the master read while checking Jellyfin `/Sessions`. Views do not use the playback gate. A pending reflection read is eligible for playback-triggered activation only when the session's `NowPlayingItem.Path` exactly matches the requested Jellyfin path for the same master and `PlayState.IsPaused` is `false`.
-3. When a matching session is found, JPC can activate the master only if global availability and the master's availability are enabled and its activation triggers include `playback-match`. A manual-offline override prevents automatic activation. Failed session polling does not authorize a master open.
+3. When a matching session is found, JPC can activate the master only if global availability and the master's availability are enabled and its activation triggers include `playback_match`. A manual-offline override prevents automatic activation. Failed session polling does not authorize a master open.
 4. Once the master is available, JPC opens the file and retains a master lease in the FUSE handle. A staging copy is started or joined only when a current, unpaused Jellyfin session for the same master has a `NowPlayingItem.Path` exactly matching the file's requested Jellyfin path. This staging authorization check also applies to ordinary FUSE reads; those reads are not deferred while waiting for a session. Staging begins only after the actual file size matches the indexed master-file size. The staging worker acquires a separate master lease for the duration of its copy.
 5. When the copy completes, open handles for the file are switched to the staged copy. Reads are positional, so the reading process is not interrupted. Reads already in progress against the master finish before the corresponding handle releases its master lease.
 6. Once all dependent file leases have been released, the master becomes eligible for automatic idle deactivation if JPC automatically activated it and automatic shutdown is enabled. The optional `shutdown.idle_delay` controls the grace period before deactivation. When omitted, the delay defaults to 60 seconds.
 
 A playback session must match the exact requested path; a different file, paused session, or session belonging to another master cannot authorize a deferred read or staging copy. Failed or stale `/Sessions` data never authorizes staging. Ordinary reads and background scans continue to access the master normally, but do not start staging copies unless the exact active-session check succeeds.
+
+To limit repeated `/Sessions` traffic, ordinary reads for a path already confirmed in playback are suppressed for up to six hours per master. The history is bounded to 32 recently observed items and survives empty session responses until its entries expire. A deferred read for an offline master always forces a fresh `/Sessions` check before playback-triggered activation.
 
 **Eviction** is by least-recent read access. Access time is recorded
 explicitly (not through filesystem `relatime`/`noatime` behavior) at open and
@@ -514,6 +562,10 @@ views:
     master: jellyfin_main
     cache: cache_ssd
 
+    # Optional per-mount playback-gate capacity (defaults to 4).
+    playback_gate:
+      max_pending: 4
+
     namespace: policy
 
     uid: 1000
@@ -552,6 +604,7 @@ views:
 | `uid` | No | Owner UID presented by the view; defaults to `1000` |
 | `gid` | No | Owner GID presented by the view; defaults to `1000` |
 | `cache_tiers` | No | Cache membership list defining which caches are available to the view |
+| `playback_gate` | No | Per-view playback-gate settings; `max_pending` defaults to `4` and limits pending requests per mount |
 | `selection_from` | No | Reference to another configured view |
 | `limits` | No | Optional view-level selection limits |
 | `rules` | Yes | Media-selection rules |
@@ -684,6 +737,7 @@ The supported rule types are:
 - `pinned`
 - `recently_added`
 - `episode_window`
+- `currently_watching`
 - `season_episodes`
 
 Rule type names use lowercase snake case.
@@ -759,27 +813,27 @@ When multiple criteria are supplied, they are applied in list order. Item ID is 
 
 Not every field applies to every rule type.
 
-| Field | `pinned` | `recently_added` | `episode_window` | `season_episodes` |
+| Field | `pinned` | `recently_added` | `episode_window` | `currently_watching` | `season_episodes` |
 |---|:---:|:---:|:---:|:---:|
-| `filter` | Yes | Yes | No | Yes |
-| `sort` | No | Yes | No | Yes* |
-| `episode_sort` | No | No | No | Yes |
-| `series_sort` | No | No | No | Yes |
-| `limit` | Yes | Yes | Yes | Yes |
-| `limit_series` | No | No | No | Yes |
-| `limit_per_series` | No | No | No | Yes |
-| `ids` | Yes | No | No | No |
-| `behind` | No | No | Yes | No |
-| `ahead` | No | No | Yes | No |
-| `seasons` | No | No | No | Yes |
+| `filter` | Yes | Yes | No | No | Yes |
+| `sort` | No | Yes | No | No | Yes* |
+| `episode_sort` | No | No | No | No | Yes |
+| `series_sort` | No | No | No | No | Yes |
+| `limit` | Yes | Yes | Yes | Yes | Yes |
+| `limit_series` | No | No | No | No | Yes |
+| `limit_per_series` | No | No | No | No | Yes |
+| `ids` | Yes | No | No | No | No |
+| `behind` | No | No | Yes | Yes | No |
+| `ahead` | No | No | Yes | Yes | No |
+| `seasons` | No | No | No | No | Yes |
 
 Fields not used by a particular rule type should be omitted.
 
-`sort` is not used by `pinned` or `episode_window`. For `season_episodes`, `sort` is a backward-compatible alias for `episode_sort`; the two cannot be specified together.
+`sort` is not used by `pinned`, `episode_window`, or `currently_watching`. For `season_episodes`, `sort` is a backward-compatible alias for `episode_sort`; the two cannot be specified together.
 
 `episode_sort`, `series_sort`, `limit_series`, and `limit_per_series` are supported only by `season_episodes`.
 
-`filter` is not used by `episode_window`.
+`filter` is not used by `episode_window` or `currently_watching`.
 
 ### 2.5.1 Pinned
 
@@ -832,7 +886,7 @@ Behavior:
 
 ### 2.5.3 Episode window
 
-An `episode_window` rule selects episodes around the series' Jellyfin Next Up position.
+An `episode_window` rule selects episodes around every matching Jellyfin Next Up episode. A `currently_watching` rule selects episodes around every actively playing episode reported by Jellyfin sessions. Each valid anchor contributes its own configured window; overlapping selections are deduplicated, and multiple anchors in the same series are all retained.
 
 ```yaml
 - name: next-up-window
@@ -840,18 +894,24 @@ An `episode_window` rule selects episodes around the series' Jellyfin Next Up po
   priority: 40
   behind: 1
   ahead: 1
+
+- name: currently-watching-window
+  type: currently_watching
+  priority: 40
+  behind: 1
+  ahead: 1
 ```
 
 | Field | Default | Description |
 |---|---:|---|
-| `behind` | `0` | Number of episodes before the Next Up episode to include |
-| `ahead` | `0` | Number of episodes after the Next Up episode to include |
+| `behind` | `0` | Number of episodes before each anchor episode to include |
+| `ahead` | `0` | Number of episodes after each anchor episode to include |
 
-The Next Up episode is always included. `behind` and `ahead` count only the episodes before and after it, respectively. Both values may be zero; in that case, the rule selects only the Next Up episode.
+Every valid anchor episode is always included. `behind` and `ahead` count only the episodes before and after it, respectively. Both values may be zero; in that case, the rule selects only the Next Up episode.
 
-Each series contributes up to `behind + ahead + 1` episodes, subject to the available episodes. The optional `limit` caps the total number of episodes processed by this rule across all series. Episodes already selected by another rule still count toward this limit.
+Each series contributes up to `behind + ahead + 1` episodes, subject to the available episodes. The optional `limit` caps surrounding episodes added by this rule. Every valid anchor is retained even when the limit is reached; this can cause the final selection to exceed the configured limit when multiple anchors are present.
 
-The rule uses Jellyfin's Next Up information and orders episodes within each series by season number and episode number. It does not use `filter` or `sort`.
+Both rules order episodes within each series by season number and episode number. `episode_window` uses Jellyfin Next Up anchors; `currently_watching` uses all actively playing episode anchors from Jellyfin sessions. Multiple anchors in one series each contribute a window, and overlapping episodes are deduplicated. Neither rule uses `filter` or `sort`.
 
 This rule is intended for a moving episode window, rather than selecting a fixed list of seasons or episodes.
 
@@ -1031,20 +1091,30 @@ refresh:
 | `lockout` | `"20m"` | Lockout interval between refresh operations |
 | `read_delay` | `"20m"` | Delay before a read-triggered refresh is scheduled |
 | `read_completion_threshold` | `"1MiB"` | How close a read must get to the end of a file to qualify as complete |
-| `playback_episode_refresh_threshold` | `0` | Refresh when a playing episode has this many or fewer selected episodes remaining in its series within a view's cached policy-selection window; `0` disables this behavior |
+| `playback_episode_refresh_threshold` | `0` | Request a refresh when the consecutive selected episodes from the playing one number this many or fewer, including none; watch status is ignored; `0` disables this behavior |
 
 Read-triggered refresh is disabled by default. Set `read_trigger: enabled` to activate it. The completion threshold is an end-of-file tolerance: with the default `1MiB`, a read can qualify when it reaches to within 1 MiB of the file's end. A zero periodic interval means no periodic refresh is scheduled.
 
 **Playback episode refresh.** Set `playback_episode_refresh_threshold` to a
 positive integer to request a refresh when playback reaches the configured
-number of selected episodes remaining. An observation qualifies only when the
-currently playing item resolves as an episode and is present in a runtime
-view's cached policy-selection window. JPC counts actual selected episode
-entries in the same series, starting with and including the currently playing
-episode. It does not infer missing episodes from episode numbers, so gaps and
-season boundaries are handled using the selected entries themselves. A
-refresh is requested when the remaining count is less than or equal to the
-threshold. The default `0` disables the feature.
+number of consecutive selected episodes. An observation qualifies
+when the currently playing item resolves as an episode in a runtime view's
+library index and the metadata needed to identify its series and episode
+position is available. The playing episode does not need to be selected.
+
+JPC combines the current selections of all views of the master, after view
+limits, and counts consecutive episodes of the series starting with the playing
+one. Episodes follow library order by season and episode, and counting stops at
+the first episode that no view selects. Watch status is ignored, so re-watching
+a series needs no change to its watched flags. Season 0 specials and episodes
+without valid positive season and episode numbers are excluded. The count does
+not infer missing episodes from episode numbers.
+
+A refresh is requested when the count is less than or equal to the threshold.
+This includes zero: the playing episode is in the library but no view selects
+it. Playing any such episode therefore requests a refresh, even if no rule
+would then select that series. Movies, specials and items not yet in the loaded
+library do not trigger. The default `0` threshold disables the feature.
 
 The observer uses the shared, per-master Jellyfin `/Sessions` poller and
 detects newly active, unpaused item IDs. Repeated polls during the same
@@ -1055,6 +1125,251 @@ non-forced whole-app refresh. It is subject to the configured refresh lockout
 and refresh-queue capacity; if a refresh is already active, the lockout has not
 expired, or the queue is temporarily full, the request remains pending for a
 later retry.
+
+### Jellyfin library scan
+
+The optional `refresh.jellyfin_library_scan` subsection integrates a
+Jellyfin library scan into the JPC refresh workflow. It is disabled by
+default. When enabled and its activation condition matches, JPC refreshes the
+master's reflection namespace first, then starts or waits for Jellyfin's
+`RefreshLibrary` task. After that task completes successfully, JPC continues
+with its own library and Next Up refresh.
+
+```yaml
+refresh:
+  jellyfin_library_scan:
+    enabled: true
+    activation:
+      - automatic
+      - snapshot
+      - staging_copy
+      - master_already_online
+    poll_interval: 5s
+    timeout: 10m
+    min_interval: 0
+    continue_on_failure: false
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Enables the optional Jellyfin library scan |
+| `activation` | `[]` | List of independent conditions that request a scan |
+| `poll_interval` | `5s` | Interval between Jellyfin task-state checks |
+| `timeout` | `10m` | Maximum time JPC waits for the scan |
+| `min_interval` | `0` | Minimum time between performed scan attempts; `0` disables the interval |
+| `continue_on_failure` | `false` | Whether JPC proceeds with its library refresh after a scan failure or timeout |
+
+A performed scan attempt starts its `min_interval` even if it fails, times
+out, or is interrupted. A scan skipped before it starts does not start or
+extend the interval. Interval history is held in memory and resets when JPC
+restarts.
+
+The activation values are independent OR conditions:
+
+| Value | When it requests a Jellyfin scan |
+|---|---|
+| `manual` | A user-initiated JPC refresh |
+| `automatic` | An automatic JPC refresh, including periodic, completed-read, and playback episode-threshold refreshes |
+| `snapshot` | A periodic background library snapshot refresh |
+| `staging_copy` | A background snapshot refresh queued specifically by staging-copy-triggered recovery |
+| `master_already_online` | The master is already online when the refresh request is evaluated |
+| `always` | Every applicable refresh, regardless of its trigger |
+
+`always` must be used by itself; it cannot be combined with other activation
+values. All other values can be combined, and any one matching condition
+qualifies. In particular, `master_already_online` is an independent condition,
+not an additional requirement on another trigger. JPC uses a non-waking
+readiness check for this condition. A lease already supplied by a staging-copy
+operation, or acquired by the snapshot worker without waking the master, also
+establishes that the master is online.
+
+The `snapshot` and `staging_copy` conditions are distinct. `snapshot` applies
+to periodic background snapshot refreshes; `staging_copy` applies to the
+specific recovery refresh queued after a staging-copy event. The `automatic`
+condition applies to automatic whole-application refreshes, not periodic
+background snapshot refreshes.
+
+JPC locates Jellyfin's scheduled task by the task key `RefreshLibrary`. If the
+task is already running or cancelling, JPC waits for that execution rather
+than starting another. If it is idle, JPC starts it and waits for that run to
+complete. A previous successful execution is not treated as completion of the
+requested scan.
+
+The Jellyfin API key must have administrator permissions to inspect and start
+the scheduled task. Missing task configuration, insufficient permissions,
+task failure or cancellation, and timeout are reported as refresh failures.
+
+A timeout or JPC shutdown ends JPC's wait only; JPC does **not** send a task
+cancellation request to Jellyfin. With `continue_on_failure: false`, a failed
+or timed-out Jellyfin scan prevents JPC from loading that master's library.
+With `true`, JPC logs the failure and continues using the library data
+available to it.
+
+#### Media-info repair
+
+Jellyfin indexes a file it cannot read, such as one on an offline master
+behind a reflection, without probing it. Such an item has no runtime or stream
+information. The first play of it makes Jellyfin probe the file before any
+playback session exists, so the playback gate has nothing to match; the probe
+times out and playback never starts. Once an item has been probed, later plays
+from an offline master work normally.
+
+`refresh.jellyfin_library_scan.media_info_repair` finds those items and asks
+Jellyfin to re-probe them. After JPC loads a master's library it looks for
+Movie and Episode items with a path but no runtime, limited to paths that
+resolve through that master's `path_mappings` and are not covered by its
+`exclude` entries. Unmapped paths and excluded paths are left alone, so media
+outside JPC's managed namespace does not consume the repair budget. For up to
+`max_items` eligible items, newest first, it calls Jellyfin's per-item refresh
+(a full refresh that replaces no existing metadata or images), waits until
+they report a runtime or `timeout` passes, and then reloads the library so
+selection sees the result. The path and exclusion filters are applied before
+the `max_items` limit and retry accounting.
+
+```yaml
+refresh:
+  jellyfin_library_scan:
+    media_info_repair:
+      enabled: true
+      max_items: 50
+      timeout: 5m
+      min_interval: 0
+      poll_interval: 5s
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turn the repair step on. It is independent of the scan's own `enabled`. |
+| `max_items` | `50` | Most items re-probed in one refresh. |
+| `timeout` | `5m` | How long to wait for Jellyfin to finish the re-probes. |
+| `min_interval` | `0` | Minimum time between performed repair attempts; `0` disables the interval. |
+| `poll_interval` | `5s` | How often to check their progress. |
+| `require_master` | `true` | Run only when the master is available at the start of the repair. |
+| `wake_master` | `false` | When the master is not available, wake it first. Requires `require_master: true`. |
+
+Behavior:
+
+- A performed repair attempt starts `min_interval`, including when it fails,
+  times out, or is interrupted. A skipped repair does not start or extend the
+  interval. Interval history resets when JPC restarts.
+- It needs the master available; see
+  [Master requirement](#master-requirement-for-repair-and-follow-up-tasks).
+  By default it runs only when the master is available at the start of the
+  repair and never wakes it. With nothing to repair it checks nothing and
+  wakes nothing.
+- An item that is still unprobed after three attempts in one process run is
+  skipped, so an unreadable file cannot use up `max_items` forever. Restarting
+  JPC clears this.
+- Jellyfin does the probing and a full item refresh may also fill in missing
+  metadata from its configured providers; existing metadata is not replaced.
+- Progress and the remaining unprobed count are in the status response
+  (`masters[].media_info_repair`, Section 29).
+
+#### Follow-up Jellyfin tasks
+
+`refresh.jellyfin_library_scan.followup_tasks` lists other Jellyfin scheduled
+tasks to run, in order, after a Jellyfin library scan that JPC requested. It is
+empty by default. Use it for work that must read the media files, such as the
+subtitle downloader (which computes a hash of each file), so it runs while the
+master is online instead of at Jellyfin's own schedule when reads would fail.
+
+```yaml
+refresh:
+  jellyfin_library_scan:
+    enabled: true
+    activation: [master_already_online, staging_copy]
+    followup_tasks:
+      - key: DownloadSubtitles
+        timeout: 30m
+        min_interval: 0
+        continue_on_failure: true
+      - key: RefreshChapterImages
+        timeout: 1h
+        min_interval: 0
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `key` | | The task's `Key` as listed by Jellyfin. Recommended. |
+| `id` | | The task's `Id` (a GUID, with or without dashes) instead of `key`. |
+| `timeout` | `30m` | How long to wait for this task to finish. |
+| `min_interval` | `0` | Minimum time between performed attempts of this task; `0` disables the interval. |
+| `continue_on_failure` | `false` | When `false`, a failure of this task skips the tasks after it. |
+| `require_master` | `true` | Run this task only when the master is available when the task starts. |
+| `wake_master` | `false` | When the master is not available, wake it first. Requires `require_master: true`. |
+
+Identify each task by exactly one of `key` or `id`. A task's display name is
+not accepted: it is translated and can change. List your server's tasks with:
+
+```bash
+curl -s -H 'Authorization: MediaBrowser Token="API_KEY"' http://JELLYFIN:8096/ScheduledTasks \
+  | jq -r '.[] | [.Category, .Key, .Id, .Name] | @tsv'
+```
+
+Behavior:
+
+- Each task has its own independent `min_interval`. A performed attempt starts
+  the interval even if it fails, times out, or is interrupted. A skipped task
+  does not start or extend its interval. Interval history resets when JPC
+  restarts.
+- The tasks run only after a Jellyfin library scan that JPC requested has
+  succeeded, in this order: the scan, [media-info repair](#media-info-repair)
+  if enabled, then the follow-up tasks in list order. If the scan did not run
+  or failed, none of them run.
+- Each task checks the master when it starts; see
+  [Master requirement](#master-requirement-for-repair-and-follow-up-tasks). A
+  task that is skipped because the master is not available does not end the
+  chain; the next task checks for itself. A lease taken for a task is held
+  until the chain ends, so idle shutdown cannot interrupt a later task.
+- If a task is already running in Jellyfin, JPC waits for that run rather than
+  starting another. As with the scan, a timeout or JPC shutdown ends JPC's wait
+  only; JPC does not cancel the task in Jellyfin.
+- A failed task never fails the JPC refresh. It stops the later tasks unless it
+  has `continue_on_failure: true`; skipped tasks are reported as `skipped`.
+- A task that reads many files keeps the master awake while it runs, so set
+  `timeout` accordingly. Only tasks that appear in Jellyfin's task list can be
+  started this way.
+- The API key needs the same administrator permission the scan already needs.
+- Progress is in the status response (`masters[].jellyfin_followup_tasks`,
+  Section 29).
+
+#### Master requirement for repair and follow-up tasks
+
+[Media-info repair](#media-info-repair) and each
+[follow-up task](#follow-up-jellyfin-tasks) read media files through Jellyfin,
+so by default they run only when the master is available. Each has two
+settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `require_master` | `true` | Run only when the master is available at the start of the operation. |
+| `wake_master` | `false` | When the master is not available, wake it first. |
+
+| `require_master` | `wake_master` | Master not available at the start of the operation |
+|---|---|---|
+| `true` | `false` | The operation is skipped. |
+| `true` | `true` | JPC wakes the master if its policy allows it, then runs; otherwise the operation is skipped. |
+| `false` | `false` | The operation runs anyway; it will usually fail because Jellyfin cannot read the files. |
+| `false` | `true` | Rejected when the configuration is loaded, reloaded or validated. |
+
+- **When it is checked.** Availability is checked once, when the operation
+  begins, not when the refresh begins. A master that an earlier step of the
+  refresh woke counts as available. The scan, snapshot refreshes and library
+  loading have no such requirement.
+- **When waking is allowed.** `wake_master: true` wakes the master only if its
+  `availability.activation` list includes `before_operation` and its `wake`
+  command has `automatic: when_triggered`. With `automatic: never` (or
+  `when_started`), or when the master is manually offline, JPC does not run the
+  wake command; it logs why and treats the master as not available, so
+  `require_master` decides whether the operation runs.
+- **No orchestration.** A master without availability orchestration is assumed
+  to be online: nothing is checked, and `wake_master` has no effect (JPC logs
+  that it is ignored).
+- **Logging and status.** When the master is not available, JPC logs it at
+  info level, and logs the reason when it skips the operation or cannot wake
+  the master. A skipped operation is reported as `skipped`, with the reason, in
+  `masters[].media_info_repair` and `masters[].jellyfin_followup_tasks[]`
+  (Section 29).
 
 ## 2.8 Library snapshots
 
@@ -1085,7 +1400,7 @@ symlinks and emits a warning when the creation path traverses a symlink.
 
 Snapshots allow the application to retain a library namespace for use when the master is unavailable, subject to snapshot validity and the configured master/path mapping identity.
 
-Staging-copy auto-refresh recovery: The optional `availability.auto_refresh_after_staging_copy` setting can retry a failed snapshot refresh after a qualifying activation and successful staging copy. Qualifying activations include ordinary uncached master opens activated through `on-read-miss`, and playback-gated reads activated through `playback-match` when the playback poller actually wakes the master. The setting requires `library_snapshots.enabled: true` and uses `library_snapshots.refresh_interval` as its retry interval. See [Staging-copy auto-refresh recovery](#staging-copy-auto-refresh-recovery).
+Staging-copy auto-refresh recovery: The optional `availability.auto_refresh_after_staging_copy` setting can retry a failed snapshot refresh after a qualifying activation and successful staging copy. Qualifying activations include ordinary uncached master opens activated through `on_read_miss`, and playback-gated reads activated through `playback_match` when the playback poller actually wakes the master. The setting requires `library_snapshots.enabled: true` and uses `library_snapshots.refresh_interval` as its retry interval. See [Staging-copy auto-refresh recovery](#staging-copy-auto-refresh-recovery).
 
 ## 2.9 Library retry configuration
 
@@ -1142,7 +1457,7 @@ reflections:
 | `root` | Yes | Absolute path used as the reflection root |
 | `staging_cache` | No | Optional ID of a configured cache with `role: staging`; policy caches are not permitted |
 | `subpaths` | No | Optional list of subpaths to include |
-| `access` | No | Optional access-policy override for this reflection. Accepts `owner`, `root-and-owner`, `all`, or a non-empty `users` UID list. |
+| `access` | No | Optional access-policy override for this reflection. Accepts `owner`, `root_and_owner`, `all`, or a non-empty `users` UID list. |
 
 If `reflections` is omitted, it defaults to an empty list. The referenced master must exist. The root must be absolute and cannot contain `..` path components or NUL bytes.
 
@@ -1194,7 +1509,7 @@ availability:
 | Field | Default | Description |
 |---|---|---|
 | `enabled` | `false` | Enables global availability orchestration |
-| `auto_refresh_after_staging_copy` | `false` | Enables failure-recovery snapshot refresh after a qualifying ordinary `on-read-miss` or playback-gated `playback-match` activation and successful staging copy |
+| `auto_refresh_after_staging_copy` | `false` | Enables failure-recovery snapshot refresh after a qualifying ordinary `on_read_miss` or playback-gated `playback_match` activation and successful staging copy |
 | `readiness.timeout` | `120s` | Maximum time allowed for readiness checks |
 | `readiness.poll_interval` | `2s` | Interval between readiness checks |
 | `readiness.filesystem.enabled` | `true` | Enables filesystem readiness checks |
@@ -1230,7 +1545,7 @@ masters:
 
     availability:
       enabled: true
-      activation: [before-operation]
+      activation: [before_operation]
 
       wake:
         command:
@@ -1239,7 +1554,7 @@ masters:
             - "--target"
             - "Media Archive"
         timeout: "30s"
-        automatic: when-started
+        automatic: when_started
         manual: enabled
         verify_command:
           program: "/usr/local/bin/verify-master-online"
@@ -1252,7 +1567,7 @@ masters:
             - "--target"
             - "Media Archive"
         timeout: "120s"
-        automatic: when-started
+        automatic: when_started
         manual: enabled
         verify_command:
           program: "/usr/local/bin/verify-master-offline"
@@ -1261,7 +1576,8 @@ masters:
 | Field | Default | Description |
 |---|---|---|
 | `availability.enabled` | `false` | Enables availability management for this master |
-| `availability.activation` | `never` | Determines when the master is activated |
+| `availability.activation` | `[manual_refresh]` | Determines which causes may activate the master |
+| `availability.deactivation` | `[manual_deactivation]` | Determines which causes may deactivate the master |
 | `availability.wake` | None | Optional wake/activation command configuration |
 | `availability.shutdown` | None | Optional shutdown/deactivation command configuration |
 | `wake.command` / `shutdown.command` | Required when configured | Program and argument list to execute |
@@ -1278,17 +1594,23 @@ Commands are executed directly without a shell. Arguments containing spaces shou
 
 ### 2.12.2 Activation triggers
 
-Activation triggers independently determine when JPC attempts to make an unavailable master available. Configure a list containing any combination of these values. An empty list disables automatic activation.
+Activation triggers independently determine when JPC attempts to make an unavailable master available. Configure a list containing any combination of these values. An explicit empty list disables all activation causes. If the field is omitted, only `manual_refresh` is enabled.
 
-- `before-operation`: before an operation that needs the master, attempt activation and wait for readiness. Operations that can be satisfied from cache do not require activation.
-- `playback-match`: permit activation when a pending playback-gated read is authorized by a matching unpaused Jellyfin session. This trigger applies to reflections configured with a staging cache.
-- `on-read-miss`: permit activation when an ordinary master open fails with `ENOENT`. Other open errors do not trigger this activation.
+- `manual_activation`: an explicit manual master activation request.
+- `manual_refresh`: a user-initiated whole-application refresh (default when omitted).
+- `periodic_snapshot`: a periodic library snapshot refresh.
+- `episode_refresh_threshold`: permit activation when playback reaches the configured episode-refresh threshold. The playing episode need not itself be selected; a valid episode with zero selected episodes remaining can qualify. Only masters with this trigger enabled are eligible; the master lease is held for the complete whole-application refresh and released after its outcome is finalized.
+- `before_operation`: before an operation that needs the master, attempt activation and wait for readiness. Operations that can be satisfied from cache do not require activation.
+- `on_read_miss`: permit activation when an ordinary master open fails with `ENOENT`. Other open errors do not trigger this activation.
+- `playback_match`: permit activation when a pending playback-gated read is authorized by a matching unpaused Jellyfin session. This trigger applies to reflections configured with a staging cache.
+- `read_activity`: activation associated with a read-activity refresh.
+- `staging_copy`: activation associated with staging-copy work.
 
-  **Operational warning:** A Jellyfin library scan that accesses uncached files through a reflection can activate an offline master when that reflection has a staging cache configured. This occurs when an ordinary master open encounters `ENOENT` and the master's `on-read-miss` activation trigger is enabled. JPC can then run the configured automatic wake command, provided global and per-master availability are enabled. Take care when scheduling or manually initiating Jellyfin library scans if the master is expected to remain offline.
+  **Operational warning:** `on_read_miss` is evaluated only for an *ordinary* master open. When the master lists `playback_match`, the reflection has a staging cache, and the master is offline, an open of an uncached file is deferred until a matching unpaused Jellyfin session authorizes it. That open never reaches the ordinary path, so a Jellyfin library scan cannot activate the master through `on_read_miss`; only a read matched to an active playback session can. A scan can activate an offline master when its opens are *not* deferred: when `playback_match` is absent from the master's triggers, when the reflection has no staging cache, or on a view (views do not use the playback gate). In those cases an ordinary open that fails with `ENOENT` activates the master if `on_read_miss` is enabled, global and per-master availability are enabled, and an automatic wake command is configured. Take care when scheduling or manually initiating Jellyfin library scans on such configurations if the master is expected to remain offline. The live tests `live_jellyfin_library_on_jpc_reflection_mount` (playback-gated: the scan must not wake the master) and `live_jellyfin_scan_with_on_read_miss_only_wakes_master` (the scan wakes it) pin both behaviors.
 
-The triggers are independent. For example, `activation: [playback-match, on-read-miss]` enables both playback-gated and ordinary read-miss activation. Neither requires the other.
+The triggers are independent. For example, `activation: [playback_match, on_read_miss]` enables both playback-gated and ordinary read-miss activation. Neither requires the other. `episode_refresh_threshold` is also independent: it does not require `playback_match` or a staging cache. The complete activation vocabulary is `manual_activation`, `manual_refresh`, `periodic_snapshot`, `episode_refresh_threshold`, `before_operation`, `on_read_miss`, `playback_match`, `read_activity`, and `staging_copy`. If `activation` is omitted, only `manual_refresh` is enabled; an explicit `activation: []` disables every activation cause. These same cause names appear in master lifecycle history and structured lifecycle logs. Other operation-history entries retain their operation-specific attribution, such as `startup`, `socket`, `schedule`, and `playback`.
 
-Activation triggers control when JPC attempts activation. The `automatic` and `manual` lifecycle command options below separately control whether configured wake or shutdown commands may run automatically or manually.
+Activation triggers control when JPC attempts activation. The `automatic` and `manual` lifecycle command options below separately control whether configured wake or shutdown commands may run automatically or manually. `manual_activation` and `manual_refresh` use `wake.manual`; the automatic triggers use `wake.automatic`. Manual deactivation uses `shutdown.manual`.
 
 **Playback-gated reads**
 
@@ -1302,7 +1624,7 @@ A matching session must:
 - Have a `NowPlayingItem.Path` exactly matching the requested Jellyfin path. 
 - Have `PlayState.IsPaused` set to `false`.
 
-A matching session can trigger automatic master activation only when global availability is enabled, the master's availability is enabled, and its activation triggers include `playback-match`. The `on-read-miss` and `before-operation` triggers do not enable playback-triggered activation. A manual-offline override also blocks it.
+A matching session can trigger automatic master activation only when global availability is enabled, the master's availability is enabled, and its activation triggers include `playback_match`. The `on_read_miss` and `before_operation` triggers do not enable playback-triggered activation. A manual-offline override also blocks it.
 
 If polling fails or no matching session is found, JPC does not treat that as authorization to open the master. Each pending read waits for at most the configured --playback-read-delay. The deferred read then completes with ETIMEDOUT if no matching session authorizes it before the deadline. A later read is a new request and receives a fresh wait.
 
@@ -1338,7 +1660,7 @@ This prevents background library scans and other non-playback access from
 starting staging copies. It does not prevent those operations from attempting
 to read uncached master files through the normal master-availability path.
 Depending on the configured activation triggers, those attempts can activate
-an offline master; in particular, see the `on-read-miss` operational warning
+an offline master; in particular, see the `on_read_miss` operational warning
 in Section 2.12.2. Session polling is authorization for staging, not a
 requirement for ordinary master access.
 
@@ -1374,9 +1696,9 @@ Automatic policies:
 
 | Value | Description |
 |---|---|
-| `always` | Run automatically whenever the applicable lifecycle action occurs |
+| `when_triggered` | Run automatically when one of the master's configured triggers fires: an `activation` trigger for a wake command, a `deactivation` trigger for a shutdown command |
 | `never` | Do not run automatically |
-| `when-started` | Run automatically when the master was started by the application |
+| `when_started` | Run automatically when the master was started by the application |
 
 Manual policies:
 
@@ -1393,7 +1715,7 @@ The default automatic policy is `never`; the default manual policy is `enabled`.
 
 - Cached content can be served without activating an unavailable master.
 - Operations that require the master can trigger activation according to the configured activation triggers.
-- `on-read-miss` allows an uncached master open that returns `ENOENT` to trigger master activation.
+- `on_read_miss` allows an uncached master open that returns `ENOENT` to trigger master activation.
 - Readiness checks determine whether the master is ready for use.
 - Deactivation waits for dependent file leases and handles to be released.
 - If dependent leases or handles do not release before the configured deactivation timeout, deactivation fails according to the configured timeout policy.
@@ -1404,7 +1726,7 @@ The global availability setting and the individual master's `availability.enable
 
 ### Staging-copy auto-refresh recovery
 
-The optional `availability.auto_refresh_after_staging_copy` setting enables a failure-recovery mechanism for library snapshot refreshes associated with qualifying ordinary `on-read-miss` activation or playback-gated `playback-match` activation. In either path, the activation must actually wake the master; a master that was already online does not qualify.
+The optional `availability.auto_refresh_after_staging_copy` setting enables a failure-recovery mechanism for library snapshot refreshes associated with qualifying ordinary `on_read_miss` activation or playback-gated `playback_match` activation. In either path, the activation must actually wake the master; a master that was already online does not qualify.
 
 It is disabled by default:
 
@@ -1442,9 +1764,9 @@ The retry interval begins when unavailability is first recorded. Repeated offlin
 **Qualifying activation paths**
 
 There are two qualifying paths:
-- Ordinary on-read-miss activation: An uncached master open encounters ENOENT and successfully activates the master through the `on-read-miss` activation trigger.
-- Playback-gated activation on a reflection: A pending uncached read on a reflection with a configured staging cache is authorized by a matching unpaused Jellyfin session. The master must have the `playback-match` activation trigger configured, and the playback poller must actually wake it. A gate bypass or a master that was already online does not qualify.
-  Views do not use the playback gate. Their qualifying path is activation through the `on-read-miss` trigger.
+- Ordinary on_read_miss activation: An uncached master open encounters ENOENT and successfully activates the master through the `on_read_miss` activation trigger.
+- Playback-gated activation on a reflection: A pending uncached read on a reflection with a configured staging cache is authorized by a matching unpaused Jellyfin session. The master must have the `playback_match` activation trigger configured, and the playback poller must actually wake it. A gate bypass or a master that was already online does not qualify.
+  Views do not use the playback gate. Their qualifying path is activation through the `on_read_miss` trigger.
 
 **Eligibility and retry rules**
 
@@ -1471,7 +1793,7 @@ If the refresh fails, the failure is recorded for a later eligible retry. A refr
 
 - Global availability.enabled must be true.
 - The individual master's availability.enabled must be true.
-- The master must include `on-read-miss` for the ordinary path or `playback-match` for the playback-gated path in its activation trigger list.
+- The master must include `on_read_miss` for the ordinary path or `playback_match` for the playback-gated path in its activation trigger list.
 - library_snapshots.enabled must be true.
 - library_snapshots.refresh_interval determines the minimum delay between eligible attempts.
 - availability.auto_refresh_after_staging_copy defaults to false.
@@ -1484,27 +1806,28 @@ JPC can automatically deactivate a master after its file leases have been releas
 
 ```yaml
 availability:
-  activation: [on-read-miss]
+  activation: [on_read_miss]
   deactivation: [idle]
   wake:
     command: { program: "/usr/local/bin/wake-master" }
-    automatic: always
+    automatic: when_triggered
   shutdown:
     command: { program: "/usr/local/bin/shutdown-master" }
-    automatic: when-started
+    automatic: when_started
      # Optional grace period; omitted means 60 seconds.
     idle_delay: 5m
 ```
 
 The following conditions apply:
 - The global and individual master availability settings must be enabled. 
-- The master must have been automatically activated by JPC. A master that was already online independently is not automatically deactivated by this idle mechanism, even when shutdown.automatic is always. 
-- `shutdown.automatic` must be `always` or `when-started`. `never` disables automatic idle deactivation. 
-- A wake command with `automatic: always` must be configured so that JPC can automatically activate the master again when needed. 
+- The master must have been automatically activated by JPC. A master that was already online independently is not automatically deactivated by this idle mechanism, even when `shutdown.automatic` is `when_triggered`. 
+- `shutdown.automatic` must be `when_triggered` or `when_started`. `never` disables automatic idle deactivation. 
+- A wake command with `automatic: when_triggered` must be configured so that JPC can automatically activate the master again when needed. 
 - All active file leases must be released before deactivation can begin. 
 - `shutdown.idle_delay` applies to the `idle` trigger. It is optional and defaults to 60 seconds. When configured, it must be a valid positive duration. It specifies how long JPC waits after the master becomes idle before attempting deactivation.
-- `after-operation` is an independent deactivation trigger. It requests shutdown as soon as the final active JPC lease is released, without a grace period.
-- Configure `deactivation: [idle]` for delayed idle deactivation, `deactivation: [after-operation]` for immediate post-operation deactivation, or `deactivation: [idle, after-operation]` to enable both. When both are configured, either trigger can initiate shutdown; `after-operation` does not wait for `shutdown.idle_delay`.
+- `manual_deactivation` permits an explicit manual shutdown request (default when omitted).
+- `after_operation` is an independent deactivation trigger. It requests shutdown as soon as the final active JPC lease is released, without a grace period.
+- Configure `deactivation: [idle]` for delayed idle deactivation, `deactivation: [after_operation]` for immediate post-operation deactivation, or `deactivation: [idle, after_operation]` to enable both. When both are configured, either trigger can initiate shutdown; `after_operation` does not wait for `shutdown.idle_delay`.
 - Automatic idle deactivation is delayed while a refresh is running, then performed after the ongoing refresh attempt finishes.
 
 After successful automatic deactivation, the master is offline without a manual-offline override, allowing a subsequent operation to activate it again.
@@ -1545,13 +1868,13 @@ masters:
     type: jellyfin
     availability:
       enabled: true
-      activation: [before-operation]
+      activation: [before_operation]
       wake:
         command:
           program: "/usr/local/bin/wake-master"
           args: ["--target", "Media Archive"]
         timeout: "10s"
-        automatic: always
+        automatic: when_triggered
         manual: enabled
       shutdown:
         command:
@@ -1572,17 +1895,27 @@ Commands use structured `program` and `args` fields. They are executed directly 
 #### Activation triggers
 
 Activation triggers are independent. Configure a list of any combination of
-the following values. An empty list disables automatic activation.
+the following values. If omitted, only `manual_refresh` is enabled; an explicit
+empty list disables all activation causes.
 
 | Value | Behavior |
 |---|---|
-| `before-operation` | Ensure the master is ready before an operation that requires it. |
-| `playback-match` | Activate the master when a pending playback-gated read is authorized by a matching unpaused Jellyfin session. |
-| `on-read-miss` | Attempt activation when opening the master source returns `ENOENT`. Other open errors do not trigger this activation. |
+| `manual_activation` | Explicit manual master activation. |
+| `manual_refresh` | User-initiated whole-application refresh; default activation trigger when omitted. |
+| `periodic_snapshot` | Periodic library snapshot refresh. |
+| `episode_refresh_threshold` | Permit activation when playback reaches the configured episode-refresh threshold, including when the playing episode is not selected; hold the master lease through the whole-application refresh. |
+| `before_operation` | Ensure the master is ready before an operation that requires it. |
+| `on_read_miss` | Attempt activation when opening the master source returns `ENOENT`. Other open errors do not trigger this activation. |
+| `playback_match` | Activate the master when a pending playback-gated read is authorized by a matching unpaused Jellyfin session. |
+| `read_activity` | Read-activity-triggered refresh. |
+| `staging_copy` | Staging-copy work. |
 
-For example, `activation: [playback-match, on-read-miss]` enables both
+For example, `activation: [playback_match, on_read_miss]` enables both
 playback-gated and ordinary read-miss activation. Neither trigger requires
-the other to be configured.
+the other to be configured. `episode_refresh_threshold` is independent of
+both and does not require a staging cache or a matching `/Sessions` result.
+Its lease remains active until the whole-application refresh outcome is
+finalized; configured `after_operation` or `idle` deactivation then applies.
 
 #### Lifecycle command policies
 
@@ -1590,7 +1923,7 @@ Both `wake` and `shutdown` use the same command configuration fields:
 
 - `command`: required command to execute.
 - `timeout`: maximum command execution time; defaults to `30s`.
-- `automatic`: `always`, `never`, or `when-started`.
+- `automatic`: `when_triggered`, `never`, or `when_started`.
 - `manual`: `enabled` or `disabled`.
 - `verify_command`: optional additional verification command.
 
@@ -1604,12 +1937,12 @@ Deactivation defaults to a `30s` timeout. Currently, `deactivation.on_timeout` s
 
 A shutdown is refused while active file leases remain. Once shutdown begins, the master is marked offline to block new activations while deactivation is in progress.
 
-The `idle` and `after-operation` deactivation triggers are independent.
+The deactivation vocabulary is `manual_deactivation`, `idle`, and `after_operation`. `manual_deactivation` is the default when the field is omitted; an explicit `deactivation: []` disables all deactivation causes. The `idle` and `after_operation` triggers are independent.
 `idle` deactivates an automatically started master after its configured
-`shutdown.idle_delay` (60 seconds by default). `after-operation` requests
+`shutdown.idle_delay` (60 seconds by default). `after_operation` requests
 shutdown as soon as the final active lease is released, without a grace
 period. If both are configured, either trigger can initiate deactivation;
-the `after-operation` trigger can therefore initiate shutdown before the
+the `after_operation` trigger can therefore initiate shutdown before the
 idle delay expires. Configure `deactivation: []` to disable automatic
 deactivation triggers.
 
@@ -1711,6 +2044,57 @@ jellyfin-policy-cache --log-level debug
 ```
 
 The configured level is applied to the `jellyfin_policy_cache` tracing target.
+
+`--log-level` sets the *startup* level. It can be changed while the process
+runs; see [Changing log levels at runtime](#changing-log-levels-at-runtime).
+
+### Changing log levels at runtime
+
+The console (stderr) output and the optional `--log-file` output each have
+their own level, and both can be changed through the status socket on a
+running process. Nothing is restarted or reloaded, no configuration is read
+and no program flow changes, so a problem that appears only after the process
+has been running for a long time, or after a particular event, can be
+investigated without disturbing it.
+
+```bash
+echo "log level" | socat - /tmp/jellyfin-policy-cache/status.sock
+echo "log level debug file 15m" | socat - /tmp/jellyfin-policy-cache/status.sock
+echo "log level reset" | socat - /tmp/jellyfin-policy-cache/status.sock
+```
+
+| Command | Effect |
+|---|---|
+| `log level` | Show the current and startup level of each sink, and the time left before a pending revert |
+| `log level <level>` | Set both sinks (the console only, when no log file is configured) |
+| `log level <level> console` | Set only the console output |
+| `log level <level> file` | Set only the log file; fails if `--log-file` was not given |
+| `log level <level> [console\|file\|all] <duration>` | Revert to the startup level after the duration (`30s`, `10m`, `2h`) |
+| `log level reset [console\|file\|all]` | Return to the startup level now |
+
+Levels are `error`, `warn`, `info`, `debug` and `trace`. A level applies to
+JPC's own events (the `jellyfin_policy_cache` target), as `--log-level` does.
+
+Typical use: start normally with `--log-file` at `info`, then raise only the
+file when something needs a closer look, so the console stays readable:
+
+```bash
+echo "log level debug file 30m" | socat - /tmp/jellyfin-policy-cache/status.sock
+```
+
+Notes:
+
+- Give a duration whenever you raise a level for diagnosis. The level then
+  returns to its startup value on its own and is not left on by accident. A
+  later `log level` command for the same sink replaces a pending revert.
+- `debug` and especially `trace` produce much more output, including on
+  frequently used read paths, and the log file grows accordingly. Prefer
+  `debug`, keep `trace` for short periods, and watch the file size.
+- Every change and every automatic revert is itself logged at `warn` level so
+  it can be found in the log afterwards.
+- Levels are not persisted. A restart returns to `--log-level`.
+- The log file can only be changed if it was opened at startup; a file cannot
+  be attached to a running process.
 
 ---
 
@@ -1928,7 +2312,33 @@ staging cache. They do not enable playback gating for views.
 
 Durations accept an integer followed by `ms`, `s`, or `m`, or an integer
 without a suffix (seconds). Zero, negative values, and durations greater than
-120 seconds are rejected. For example:
+120 seconds are rejected.
+
+Views can independently limit the number of pending playback-gated requests
+with `views[].playback_gate.max_pending`. The default is `4` per mount; this
+setting is separate from the reflection playback timing options above. When a
+mount reaches its limit, JPC evicts the oldest pending request that has not
+started activation, reports an error to its waiters, and admits the new request.
+Requests are never evicted after activation has started. If every pending
+request is already activating, the new request bypasses the deferred gate
+rather than evicting an in-progress activation.
+
+For example, in a view definition:
+
+```yaml
+views:
+  - id: view_main
+    mount: "/media/jpc-main"
+    master: jellyfin_main
+    cache: cache_ssd
+    playback_gate:
+      max_pending: 4
+```
+
+The configured capacity is per mount, not per master. Reflection mounts use
+the default capacity of `4`.
+
+For example:
 
 ```bash
 jellyfin-policy-cache \
@@ -1974,6 +2384,7 @@ The currently supported commands are:
 |---|---|
 | `help` | Show socket command help |
 | `status` | Return current runtime status as JSON |
+| `history [key=value ...]` | List recent operations; see [Operation history](#operation-history) |
 | `refresh` | Request a manual refresh and cache population |
 | `refresh force` | Request a manual refresh, bypassing refresh lockout and forcing policy namespace reload for unchanged views; still rejected if a refresh is active |
 | `refresh reflection` | Refresh all configured reflections |
@@ -1997,6 +2408,48 @@ The currently supported commands are:
 | `master online <id>` | Test readiness and clear the manual-offline override if ready |
 | `master offline <id>` | Set the manual-offline override without running shutdown |
 | `master shutdown <id>` | Run the configured shutdown command and confirm deactivation |
+| `log level` | Show the console and file log levels |
+| `log level <level> [console\|file\|all] [duration]` | Change a log level at runtime; the optional duration reverts it |
+| `log level reset [console\|file\|all]` | Return to the startup log level |
+
+## Operation history
+
+`history` lists the 100 most recent top-level operations since startup, newest
+first. The history is held in memory: a restart clears it, a reload keeps it.
+
+```bash
+echo "history count=20 event=refresh" | socat - /tmp/jellyfin-policy-cache/status.sock
+```
+
+```text
+ID    LOCAL START                UTC START             EVENT      TRIGGER        DURATION  STATUS     COPIED  FAILED  NOTE
+3     2026-12-25 13:40:42 -0800  2026-12-25T21:40:42Z  refresh    socket             1.5s  partial         0       1  1 file(s) failed
+```
+
+Parameters are optional and can be given in any order. A comma list matches any
+of its values, different parameters must all match, and `count` applies after
+filtering.
+
+| Parameter | Values | Default |
+|---|---|---|
+| `format` | `text`, `json` (one object per event per line) | `text` |
+| `count` | 1-100 | 100 |
+| `event` | `startup`, `reload`, `refresh`, `snapshot`, `reconcile`, `validate` | all |
+| `status` | `running`, `success`, `partial`, `failed`, `skipped`, `rejected`, `cancelled` | all |
+| `trigger` | `startup`, `socket`, `schedule`, `read_activity`, `playback`, `staging_copy` | all |
+| `since` | a number followed by `s`, `m`, `h` or `d` | since startup |
+
+- Jellyfin library scans, media-info repair and follow-up tasks appear as
+  indented lines (`steps` in JSON) under their event. A failed step makes the
+  event `partial`; a skipped step does not.
+- A library snapshot refresh is one event per master and stays `running` until
+  the main runtime has applied it, including cache copies.
+- `COPIED` and `FAILED` count rule-based cache copies. They show `-` when the
+  operation does not copy. Staging copies are not included, and a file that a
+  cache tier declines because of its limits is not counted as failed.
+- `reload what-if` is listed as a `reload` marked `what-if preview`. `evict`
+  and master commands are not listed.
+- Local time uses the system time zone of the daemon.
 
 ## Refresh, eviction, and reconciliation
 
@@ -2729,7 +3182,7 @@ The IPv4 subnet restriction remains active whether or not bearer authentication 
 
 ### Exposed metric series
 
-The endpoint currently exposes the following 63 series:
+The endpoint currently exposes the following 66 series:
 
 ```text
 # Build and process
@@ -2787,10 +3240,13 @@ jpc_reconciliation_blocked_by_deletion_limit
 
 # Playback gate
 jpc_playback_gate_pending
+jpc_playback_gate_max_pending
 jpc_playback_gate_oldest_wait_seconds
 jpc_playback_gate_matches_total
 jpc_playback_gate_timeouts_total
 jpc_playback_gate_poll_errors_total
+jpc_playback_gate_capacity_evictions_total
+jpc_playback_gate_capacity_bypasses_total
 
 # Staging caches (labeled by cache; master idle time also by master)
 jpc_staging_bytes
@@ -2814,7 +3270,17 @@ jpc_view_mounted
 jpc_view_selected_files
 ```
 
-Playback-gate gauges are aggregated across registered mounts. `jpc_playback_gate_matches_total` counts eligible pending requests matched to active Jellyfin sessions, not successful activations. `jpc_playback_gate_poll_errors_total` increments once per failed `/Sessions` call for a master.
+Playback-gate gauges are aggregated across registered mounts.
+`jpc_playback_gate_max_pending` is the sum of the configured per-mount
+capacities; reflection mounts contribute the default capacity of `4`.
+`jpc_playback_gate_capacity_evictions_total` counts pending requests evicted
+to admit a new request. `jpc_playback_gate_capacity_bypasses_total` counts
+requests that bypassed the deferred gate because all pending entries were
+already activating and could not safely be evicted.
+`jpc_playback_gate_matches_total` counts eligible pending requests matched to
+active Jellyfin sessions, not successful activations.
+`jpc_playback_gate_poll_errors_total` increments once per failed `/Sessions`
+call for a master.
 
 `jpc_master_idle_seconds` and `jpc_staging_master_idle_seconds` are absent
 while the master holds active file leases. Staging counters reset when the
@@ -3064,7 +3530,7 @@ A successful reload does not require restarting the entire process.
 
 Each view and reflection uses an effective access policy. An object-level `access` setting overrides the global policy; otherwise, the top-level `access` setting applies.
 
-The `owner`, `root-and-owner`, and `all` presets use FUSE session ACLs. Explicit `users` policies use Linux request UIDs to authorize access, with root (UID 0) always permitted.
+The `owner`, `root_and_owner`, and `all` presets use FUSE session ACLs. Explicit `users` policies use Linux request UIDs to authorize access, with root (UID 0) always permitted.
 
 Access is checked for metadata and file operations, including reads through already-open file handles. Releasing a file handle is not restricted, so cleanup and resource release can always complete.
 
@@ -3087,10 +3553,10 @@ When the master is unavailable:
 For an uncached read on a reflection with a staging cache, the playback
 gate can wait for a matching, unpaused Jellyfin `/Sessions` entry before
 attempting to access the master. If playback matches and availability is
-enabled with the `playback-match` activation trigger, JPC can activate the master and retain
+enabled with the `playback_match` activation trigger, JPC can activate the master and retain
 a lease for the read. Views do not use the playback gate; they can still use
 the configured ordinary master-availability behavior, including
-`on-read-miss` activation. Neither mechanism makes uncached content available
+`on_read_miss` activation. Neither mechanism makes uncached content available
 while the master remains offline.
 
 ## Master availability commands
@@ -3377,6 +3843,8 @@ All commands below use the status socket:
 echo "status" | socat - /tmp/jellyfin-policy-cache/status.sock
 ```
 
+Every field of the response is defined in [Section 29](#29-status-socket-response-reference).
+
 ### Refresh selections and populate caches
 
 ```bash
@@ -3638,8 +4106,8 @@ The compatibility targets are maintained in one manifest:
 versions, test ports, and authentication expectations used by the local
 runner and GitHub Actions workflow.
 
-The pinned compatibility targets are Jellyfin 10.7.7, 10.11.11, and
-12.0.0. A separate rolling `latest` target is tested by the weekly
+The pinned compatibility targets are Jellyfin 10.7.7, 10.11.11, 12.0.0,
+and 12.3. A separate rolling `latest` target is tested by the weekly
 GitHub Actions schedule.
 
 The GitHub Actions workflow,
@@ -3655,3 +4123,435 @@ Versions older than 10.7.7 and releases between the pinned versions
 have not been individually verified. The rolling `latest` result only
 establishes compatibility with the image version observed during that
 particular test run.
+
+## 28. Known issues and untested features
+
+### Untested: Jellyfin transcoding
+
+JPC has not been tested with Jellyfin playback that transcodes (for example a
+client that cannot direct play, a bitrate limit, or a subtitle burn-in). The
+maintainer does not use transcoding, so there is no first-hand experience of
+how it interacts with the playback gate.
+
+What is verified: direct play and HTTP Range streaming through a JPC
+reflection mount match the playing session and release deferred reads (see
+[Jellyfin Compatibility](docs/JELLYFIN_COMPATIBILITY.md)). What is unknown:
+whether a transcoding session's `NowPlayingItem.Path` and `PlayMethod`
+behave the same way, whether the transcoder's own reads (ffmpeg opening the
+file, possibly more than once or by seeking) are authorized by the session
+match, and how that interacts with read timeouts and staging.
+
+If you use transcoding with JPC, feedback is welcome: whether you want it
+supported, which clients and settings you use, and what you observe (gate and
+status output, plus the Jellyfin log for the session). Please open an issue.
+
+### Library scans through a reflection or view
+
+- A Jellyfin library scan reads uncached files through the mount. On a
+  playback-gated reflection those reads are held and then fail with a timeout
+  (`ETIMEDOUT`) after the playback gate timeout, so Jellyfin cannot probe
+  media information or extract thumbnails, trickplay images or chapter images
+  for uncached files. Items are still indexed by file name. Expect timeout
+  messages in the Jellyfin log during scans.
+- Writes to the mount fail (it is read-only). Jellyfin features that write next
+  to the media, such as saving local metadata, cannot do so.
+- A scan can wake an offline master when `on_read_miss` is enabled and the
+  reflection is not playback-gated; see the `on_read_miss` operational warning
+  in Section 2.12.2.
+- An item Jellyfin indexed without being able to probe it fails on its first
+  play from an offline master: Jellyfin probes the file before any playback
+  session exists, so the playback gate cannot match one. Enable
+  `refresh.jellyfin_library_scan.media_info_repair` (Section 2.7) so JPC has
+  Jellyfin re-probe such items while the master is online.
+
+### Not yet covered by automated tests
+
+These have no automated coverage today; behavior with them is unverified:
+
+- Jellyfin versions older than 10.7.7 and releases between the tested versions.
+- Transcoding (above).
+- More than one concurrent user or session, and media items that have more
+  than one version.
+- Users that are not administrators or are restricted by parental rating, and
+  a Jellyfin behind a reverse proxy with a base-URL prefix.
+- Very large libraries and library changes made while JPC is paging inventory.
+- File names with unusual Unicode normalization, specials (season 0),
+  multi-episode files, `.strm` items, BDMV folders and symlinks.
+
+
+## 29. Status socket response reference
+
+`status` returns one JSON object. This section defines every field, names the
+`config.yaml` setting that controls it where there is one, and says what
+`null` means. Field names are those of the current source; a running process
+started from an older build can report older names (for example
+`jellyfin_library_refresh`, the former name of `jellyfin_library_scan`).
+Restart the process after upgrading to see current names.
+
+Conventions:
+
+- **Timestamps** are RFC 3339 in UTC (`2026-12-18T05:10:13Z`), except the
+  top-level `started_at`, which is in the host's local time zone and includes
+  the zone name.
+- **`null`** means "not available or not yet known", never zero. Counters and
+  sizes that have not been measured yet are `0` or `null` as noted.
+- **"Refresh"** always means a *JPC refresh*: JPC reloads the Jellyfin library,
+  re-runs the selection rules and reconciles the policy cache. A **Jellyfin
+  library scan** is Jellyfin itself scanning its own media folders, which JPC
+  can request after a snapshot refresh. They are separate: JPC refresh is the
+  top-level `refresh` object and the `refresh:` YAML settings; the Jellyfin
+  scan is `masters[].jellyfin_library_scan` and
+  `refresh.jellyfin_library_scan`.
+- Counters marked *since start* reset when the process restarts.
+
+### Top level
+
+| Field | Type | Meaning | YAML |
+|---|---|---|---|
+| `pid` | number | Process ID. | — |
+| `started_at` | string | When this process started, in local time with the zone name. | — |
+| `state` | string | Process state: `Starting`, `Loading`, `Running` or `Stopping`. | — |
+| `uptime` | string | Time since start. | — |
+| `automatic_refresh_enabled` | boolean | `true` when a periodic JPC refresh is scheduled. | `refresh.interval` (`0` disables) |
+| `next_scheduled_refresh_utc` | string or null | When the next periodic refresh is due; `null` when automatic refresh is disabled. | `refresh.interval` |
+| `next_scheduled_refresh_in` | string or null | Time remaining until it; `null` when disabled. | `refresh.interval` |
+| `refresh` | object or null | The most recent JPC refresh; `null` until one has run. See [`refresh`](#refresh). | `refresh.*` |
+| `reconciliation_error` | string or null | Error from the last cache reconciliation; `null` when it succeeded. | — |
+| `full_reload_error` | string or null | Error from the last full configuration reload; `null` when none failed. | — |
+| `masters` | array | One entry per Jellyfin master. See [`masters[]`](#masters). | `masters:` |
+| `views` | array | One entry per view mount. See [`views[]`](#views). | `views:` |
+| `reflections` | array | One entry per reflection mount. See [`reflections[]`](#reflections). | `reflections:` |
+| `caches` | array | One entry per policy cache. See [`caches[]`](#caches). | `caches:` |
+| `staging_caches` | array | One entry per staging cache. See [`staging_caches[]`](#staging_caches). | `caches:` with a `staging` section |
+| `cache_validations` | object | Results of `validate cache`, keyed by cache id; empty until a validation has run. See [`cache_validations`](#cache_validations). | — |
+| `namespace_scans` | array | Result of the latest namespace scan per reflection. See [`namespace_scans[]`](#namespace_scans). | `reflections:` |
+| `playback_gate` | object | Playback-gate counters. See [`playback_gate`](#playback_gate). | `availability:`, `masters[].availability` |
+| `io_stats` | object | Copy and read throughput counters. See [`io_stats`](#io_stats). | — |
+| `logging` | object | Current log levels. See [`logging`](#logging). | `--log-level`, `--log-file` |
+
+Whether reconciliation was blocked by the deletion limit is not in the status
+JSON; it is exported as the metric `jpc_reconciliation_blocked_by_deletion_limit`
+(setting: the cache's `max_reconciliation_deletion_percentage`).
+
+### `refresh`
+
+The most recent JPC refresh (selection plus cache reconciliation), whatever
+started it: the timer, a read trigger, a playback threshold or a manual
+command.
+
+| Field | Meaning |
+|---|---|
+| `last_attempt_at` | When the latest refresh began. |
+| `last_completed_at` | When the latest refresh finished, successfully or not; `null` while the first is running. |
+| `last_success_at` | When a refresh last completed successfully; `null` if none has. |
+| `outcome` | `running`, `succeeded`, `partial_failure` or `interrupted` (stopped by shutdown). |
+| `message` | Detail for a non-successful outcome; `null` otherwise. |
+
+### `masters[]`
+
+One entry per configured Jellyfin master (`masters[].id`).
+
+| Field | Meaning | YAML |
+|---|---|---|
+| `id` | Master id. | `masters[].id` |
+| `library_source` | Where the master's library data came from: `live` (loaded from Jellyfin) or `snapshot` (loaded from a saved snapshot because Jellyfin was unavailable). It becomes `live` after a refresh loads live data. | `library_snapshots` |
+| `library_snapshot_saved_at` | When the snapshot used at startup was saved. It is set when the process started from a snapshot and is kept after `library_source` becomes `live`; `null` when it started live. | `library_snapshots` |
+| `availability_state` | Master availability. See [availability states](#availability-states). | `masters[].availability` |
+| `manual_offline` | `true` while an operator-issued shutdown holds the master offline, so reads cannot wake it. | — |
+| `orchestrator_started` | `true` when JPC itself started the master (ran the wake command) and is therefore responsible for its idle deactivation. | `masters[].availability` |
+| `last_transition_at` | When `availability_state` last changed. | — |
+| `last_detected_online` | The result of the last availability probe: `true`, `false`, or `null` if never probed. | `availability.readiness` |
+| `last_detected_at` | When that probe ran. | `availability.readiness` |
+| `idle_seconds` | Seconds since the master last had an open file lease. Absent (`null`) while a lease is held. | `masters[].availability` (idle deactivation) |
+| `idle_deactivations` | Automatic idle shutdowns performed *since start*. | `masters[].availability` (`deactivation: idle`, `shutdown.idle_delay`) |
+| `jellyfin_library_snapshot` | Status of saving the Jellyfin library snapshot. See [snapshot datasets](#snapshot-datasets). | `library_snapshots` |
+| `master_metadata_snapshot` | Status of saving the master file-metadata snapshot. See [snapshot datasets](#snapshot-datasets). | `library_snapshots` |
+| `jellyfin_library_scan` | The Jellyfin library scan JPC requests after a snapshot refresh. See [`jellyfin_library_scan`](#jellyfin_library_scan). | `refresh.jellyfin_library_scan` |
+| `media_info_repair` | Re-probing of Jellyfin items that have no media information. See [`media_info_repair`](#media_info_repair). | `refresh.jellyfin_library_scan.media_info_repair` |
+| `jellyfin_followup_tasks` | Jellyfin tasks run after the scan. See [`jellyfin_followup_tasks[]`](#jellyfin_followup_tasks). | `refresh.jellyfin_library_scan.followup_tasks` |
+
+#### Availability states
+
+| Value | Meaning |
+|---|---|
+| `unknown` | Not yet determined (startup). |
+| `available` | The master is online and readable. |
+| `unavailable` | The master is offline. Reads of uncached files are deferred or fail, and may wake it according to its activation triggers. |
+| `starting` | A wake command is running or readiness is being awaited. |
+| `shutting_down` | A shutdown command is running. |
+| `offline` | An automatic (idle) shutdown completed and was confirmed. |
+| `manual_offline` | An operator shut the master down (or marked it offline); automatic activation is suppressed until it is woken manually. |
+| `shutdown_failed` | The shutdown command failed. |
+| `shutdown_unconfirmed` | The shutdown command ran but the master was still online when the confirmation timeout expired. |
+
+#### Snapshot datasets
+
+`jellyfin_library_snapshot` and `master_metadata_snapshot` share one shape.
+Snapshots are written periodically and after refreshes
+(`library_snapshots.enabled`, `library_snapshots.refresh_interval`).
+
+| Field | Meaning |
+|---|---|
+| `last_attempt_at` | When a save was last attempted. |
+| `last_attempt_outcome` | `running`, `success`, `failed` or `interrupted`; `null` if none attempted. |
+| `last_attempt_message` | Error text for a failed attempt; `null` otherwise. |
+| `last_successful_save_at` | When the snapshot on disk was last written successfully. |
+
+#### `jellyfin_library_scan`
+
+The Jellyfin library scan that JPC can request after a snapshot refresh, so
+that Jellyfin notices files JPC has just added or removed. It is not the JPC
+refresh. The first six fields echo the configuration. The scan, repair and follow-up
+`min_interval` histories are held in memory and reset when JPC restarts. A
+performed attempt starts its interval even if it fails, times out or is
+interrupted; skipped attempts do not start or extend the interval.
+
+| Field | Meaning | YAML (`refresh.jellyfin_library_scan.`) |
+|---|---|---|
+| `enabled` | Whether scans are requested. | `enabled` |
+| `activation` | Conditions that allow a scan: `manual`, `automatic`, `snapshot`, `staging_copy`, `master_already_online`, `always`. | `activation` |
+| `poll_interval` | How often JPC polls Jellyfin for scan completion. | `poll_interval` |
+| `timeout` | How long JPC waits for a scan to finish. | `timeout` |
+| `min_interval` | Minimum time between performed scan attempts; `0` disables the interval. | `min_interval` |
+| `continue_on_failure` | Whether a failed scan lets later steps continue. | `continue_on_failure` |
+| `applicable` | Whether the `activation` conditions called for a scan at the last evaluation; `null` until evaluated. | `activation` |
+| `in_progress` | `true` while a scan is running. | — |
+| `started_at` | When the running or latest scan started. | — |
+| `last_attempt_at` | When a scan was last requested. | — |
+| `last_duration_ms` | Duration of the latest JPC scan attempt in milliseconds; `null` before an attempt. | — |
+| `last_timed_out` | Whether the latest JPC scan attempt timed out; `null` before an attempt. | — |
+| `jellyfin_last_duration_ms` | Duration of the latest Jellyfin scheduled-task execution in milliseconds. | — |
+| `jellyfin_last_outcome` | Outcome of the latest Jellyfin scheduled-task execution. | — |
+| `jellyfin_last_error` | Error from the latest Jellyfin scheduled-task execution; `null` when none. | — |
+| `last_outcome` | `running`, `succeeded`, `failed`, `skipped` or `interrupted`; `null` if none yet. | — |
+| `last_error` | Error text for a failed or interrupted scan; `null` otherwise. | — |
+| `last_completed_at` | When a scan last finished (success or failure; not set by `interrupted`). | — |
+| `last_success_at` | When a scan last succeeded. | — |
+
+#### `media_info_repair`
+
+Status of the [media-info repair](#media-info-repair) step.
+
+| Field | Meaning | YAML (`refresh.jellyfin_library_scan.media_info_repair.`) |
+|---|---|---|
+| `enabled` | Whether the repair step is on. | `enabled` |
+| `max_items` | Most items re-probed per refresh. | `max_items` |
+| `require_master` | Whether the repair requires an available master. | `require_master` |
+| `wake_master` | Whether the repair may wake the master. | `wake_master` |
+| `min_interval` | Minimum time between performed repair attempts; `0` disables the interval. | `min_interval` |
+| `last_duration_ms` | Duration of the latest repair attempt in milliseconds; `null` before an attempt. | — |
+| `last_timed_out` | Whether the latest repair attempt timed out; `null` before an attempt. | — |
+| `last_attempted` | Number of items attempted during the latest repair run. | — |
+| `unprobed_items` | Mapped, non-excluded Movie and Episode items with no runtime left after the latest run; items outside this master's `path_mappings` or under its `exclude` paths are not included. `null` until a run has happened. | — |
+| `last_attempt_at` | When the latest run happened. | — |
+| `last_outcome` | `nothing_to_do` (no unprobed items), `succeeded` (all requested items repaired), `partial` (some repaired), `failed` (none repaired or the requests failed) or `skipped` (the master was not available; see `last_error`). | — |
+| `last_requested` | Items Jellyfin accepted a re-probe request for. | — |
+| `last_repaired` | Requested items that now have a runtime. | — |
+| `skipped_after_retries` | Unprobed items skipped because earlier attempts did not fix them. | — |
+| `last_error` | Error or shortfall description; `null` when none. | — |
+
+#### `jellyfin_followup_tasks[]`
+
+One entry per configured [follow-up task](#follow-up-jellyfin-tasks), in
+configuration order. Empty when none are configured. Interval history is
+held in memory and resets when JPC restarts.
+
+| Field | Meaning | YAML (`followup_tasks[].`) |
+|---|---|---|
+| `task` | How the task is identified: `key <Key>` or `id <Id>`. | `key` / `id` |
+| `timeout` | How long JPC waits for it. | `timeout` |
+| `min_interval` | Minimum time between performed attempts of this task; `0` disables the interval. | `min_interval` |
+| `last_duration_ms` | Duration of the latest JPC attempt in milliseconds; `null` before an attempt. | — |
+| `last_timed_out` | Whether the latest JPC attempt timed out; `null` before an attempt. | — |
+| `jellyfin_last_duration_ms` | Duration of the latest Jellyfin task execution in milliseconds. | — |
+| `jellyfin_last_outcome` | Outcome of the latest Jellyfin task execution. | — |
+| `jellyfin_last_error` | Error from the latest Jellyfin task execution; `null` when none. | — |
+| `continue_on_failure` | Whether a failure lets later tasks run. | `continue_on_failure` |
+| `require_master` | Whether the task requires an available master. | `require_master` |
+| `wake_master` | Whether the task may wake the master. | `wake_master` |
+| `last_attempt_at` | When it was last started (or skipped). | — |
+| `last_completed_at` | When it last finished; `null` while running or if it never ran. | — |
+| `last_outcome` | `running`, `succeeded`, `failed`, `skipped` (an earlier task failed, or the master was not available) or `interrupted` (shutdown); `null` if never run. | — |
+| `last_error` | Error text for `failed`, `skipped` and `interrupted`; `null` otherwise. | — |
+
+### `views[]`
+
+| Field | Meaning | YAML |
+|---|---|---|
+| `id`, `mount`, `master`, `cache` | The view's id, FUSE mount point, master id and policy cache id. | `views[].id`, `.mount`, `.master`, `.cache` |
+| `mounted` | `true` while the view is mounted. | — |
+| `selected_count` | Files the selection rules chose for this view. | `views[].rules` |
+| `cached_count` | Selected files verified present in the policy cache with the expected size and modification time. | — |
+| `actual_count` | Regular files visible in the mount. This can exceed `selected_count` because the namespace also lists uncached master files, and can be lower when selected files have no path mapping. | `masters[].path_mappings` |
+| `mount_check` | Latest mount check, or `null` before one has run. | — |
+
+`selected_count` greater than `cached_count` means the cache has not caught up
+yet (or files are missing); equal counts mean everything selected is cached.
+
+#### `mount_check`
+
+| Field | Meaning |
+|---|---|
+| `state` | `passed` (no findings), `warning` (only warnings) or `failed` (a fatal finding). |
+| `checked_at` | When the check ran. |
+| `checks_run` | Number of individual checks executed. |
+| `elapsed_ms` | How long the check took. |
+| `findings` | List of `{check, severity, detail}`. `severity` is `warn` or `fatal`. `check` is the check family (`coverage`, `mountinfo`, `root` or `runner`); `detail` is human-readable text. |
+
+For example, a `coverage` warning such as "1 of 491 selected items are not in
+the namespace" means one selected file has no path mapping or a duplicate path
+(this is also why `actual_count` can be lower than `selected_count`). Other
+`coverage` findings report files listed but unreadable (master offline and not
+cached) or files with size 0.
+
+### `reflections[]`
+
+| Field | Meaning | YAML |
+|---|---|---|
+| `id`, `mount`, `master` | Reflection id, mount point and master id. | `reflections[].id`, `.mount`, `.master` |
+| `mounted` | `true` while mounted. | — |
+
+### `caches[]`
+
+Policy caches (and the base information for staging caches).
+
+| Field | Meaning | YAML |
+|---|---|---|
+| `id` | Cache id. | `caches[].id` |
+| `path` | Directory on disk. | `caches[].path` |
+| `size` | Total bytes of files in the cache. | — |
+| `file_count` | Number of files in the cache. | — |
+
+`size` and `file_count` come from scanning the directory and are refreshed at
+most every `metrics.cache_stats_ttl`, so they can lag recent changes.
+
+### `staging_caches[]`
+
+Staging caches hold files copied on demand during playback. Counters are
+*since start*.
+
+| Field | Meaning |
+|---|---|
+| `id`, `path` | Cache id and directory (`caches[].id`, `caches[].path`). |
+| `copies_started` | Background copies started. |
+| `copies_completed` | Copies that finished successfully. |
+| `copies_failed` | Copies that ended in an error. |
+| `copies_cancelled` | Copies stopped before finishing (for example when playback ended or on shutdown). |
+| `copies_skipped` | Requests that did not start a copy: backoff, busy, too large, no space, thread-spawn failure, or an active lease. |
+| `copies_in_progress` | Copies running now. |
+| `handles_swapped` | Open handles that were switched from reading the master to reading the staged copy mid-playback. |
+| `bytes_copied` | Bytes copied into the staging cache. |
+| `evictions` | Staged files removed to make room. |
+| `promotions` | Staged files promoted into a policy cache. |
+| `staged_files`, `staged_bytes` | Files and bytes currently in the staging cache. |
+| `last_error` | Most recent error, or `null`. |
+| `masters` | Per master: `id`, `idle_seconds`, `idle_deactivations` (same meaning as in [`masters[]`](#masters)). |
+
+### `cache_validations`
+
+An object keyed by cache id, filled in by the `validate cache` command; `{}`
+until one has run.
+
+| Field | Meaning |
+|---|---|
+| `checked_at` | When the last completed validation ran. |
+| `files_checked`, `valid_files`, `invalid_files` | Files examined, passing, and failing. |
+| `missing_files`, `size_mismatches`, `modified_mismatches`, `unreadable_files`, `permission_errors` | Breakdown of why files failed. |
+| `last_attempt_at`, `last_attempt_outcome`, `last_attempt_message` | Latest attempt, its outcome and any error text. |
+
+### `namespace_scans[]`
+
+The latest scan of each reflection's master directory tree.
+
+| Field | Meaning |
+|---|---|
+| `target` | What was scanned, as `reflection:<id>`. |
+| `completed_at` | When it finished. |
+| `outcome` | `success` or `failed`. |
+| `entries_discovered` | Directory entries found. |
+| `skipped_entries` | Entries skipped (for example excluded or unreadable). |
+| `directory_cycles` | Directory cycles detected and not followed. |
+| `error` | Error text, or `null`. |
+
+### `playback_gate`
+
+Counters for the [playback gate](#27-jellyfin-compatibility), which holds
+reads of uncached files until a matching Jellyfin session authorizes them.
+`matches_total`, `timeouts_total`, `poll_errors_total`,
+`capacity_evictions_total` and `capacity_bypasses_total` are *since start*;
+`pending`, `max_pending` and `oldest_wait_seconds` describe now.
+`max_pending` is the aggregate configured capacity across registered mounts.
+
+| Field | Meaning |
+|---|---|
+| `pending` | Reads currently held, waiting for a matching session. |
+| `max_pending` | Aggregate configured pending-request capacity across registered mounts. |
+| `oldest_wait_seconds` | How long the longest-waiting held read has waited; `0` when none. |
+| `matches_total` | Held reads released because a session matched. |
+| `capacity_evictions_total` | Pending requests evicted to admit a new request. |
+| `capacity_bypasses_total` | Requests that bypassed the deferred gate because all pending entries were already activating. |
+| `timeouts_total` | Held reads that gave up without a match. High values are expected while Jellyfin scans a library through a reflection (see Section 28). |
+| `poll_errors_total` | Failed polls of Jellyfin's `/Sessions`. |
+
+### `io_stats`
+
+Process-wide read and copy counters, *since start*. Times are cumulative
+milliseconds spent in the operation, and each throughput is the matching byte
+count divided by that cumulative time, that is, the average speed while
+active, not bytes per wall-clock second.
+
+| Field | Meaning |
+|---|---|
+| `files_copied`, `bytes_copied`, `copy_time_ms`, `copy_throughput_bytes_per_sec` | Policy-cache copies from master to cache. |
+| `cache_reads`, `cache_read_bytes`, `cache_read_time_ms`, `cache_read_throughput_bytes_per_sec` | Reads served from caches. |
+| `master_reads`, `master_read_bytes`, `master_read_time_ms`, `master_read_throughput_bytes_per_sec` | Reads served directly from the master. |
+| `peak_active_copies`, `peak_active_cache_reads`, `peak_active_master_reads` | Highest number of those operations seen running at once. |
+| `copy_errors`, `cache_read_errors`, `master_read_errors` | Failed operations of each kind. |
+
+### `logging`
+
+The current log level of each output. Levels start at `--log-level` and can be
+changed while the process runs with `log level` (see
+[Changing log levels at runtime](#changing-log-levels-at-runtime)). Absent when
+log control is unavailable.
+
+| Field | Meaning |
+|---|---|
+| `console` | The stderr output. An object with the fields below. |
+| `file` | The `--log-file` output: an object with the fields below, or `null` when no log file was configured. |
+| `level` | Current level: `error`, `warn`, `info`, `debug` or `trace`. |
+| `startup_level` | The level the process started with (`--log-level`); where `level` returns on `log level reset` or when a timed change expires. |
+| `reverts_in_seconds` | Seconds until a timed level change reverts to `startup_level`; `null` when no revert is pending. |
+
+Example: the file at `debug` for another ten minutes while the console stays at `info`.
+
+```json
+"logging": {
+  "console": { "level": "info", "startup_level": "info", "reverts_in_seconds": null },
+  "file": { "level": "debug", "startup_level": "info", "reverts_in_seconds": 600 }
+}
+```
+
+### Example
+
+An abbreviated response for a master that is offline between playbacks:
+
+```json
+{
+  "state": "Running",
+  "automatic_refresh_enabled": false,
+  "next_scheduled_refresh_utc": null,
+  "masters": [
+    {
+      "id": "jellyfin_main",
+      "availability_state": "unavailable",
+      "idle_deactivations": 5,
+      "jellyfin_library_scan": { "enabled": true, "last_outcome": "succeeded" }
+    }
+  ],
+  "views": [
+    { "id": "view_main", "selected_count": 491, "cached_count": 482, "actual_count": 490 }
+  ],
+  "playback_gate": { "pending": 0, "matches_total": 1, "timeouts_total": 3830 }
+}
+```

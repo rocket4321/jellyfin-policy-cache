@@ -139,7 +139,7 @@ impl LibraryRetryConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "snake_case")]
 pub enum AccessPreset {
     Owner,
     RootAndOwner,
@@ -214,6 +214,7 @@ pub struct Config {
     pub cache_order: Option<Vec<String>>,
 
     pub views: Vec<ViewConfig>,
+    #[serde(default)]
     pub refresh: RefreshConfig,
 
     #[serde(default)]
@@ -353,10 +354,10 @@ impl Default for DeactivationConfig {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum AutomaticCommandPolicy {
-    Always,
+    WhenTriggered,
     #[default]
     Never,
     WhenStarted,
@@ -372,18 +373,76 @@ pub enum ManualCommandPolicy {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ActivationTrigger {
+#[serde(rename_all = "snake_case")]
+pub enum MasterTrigger {
+    ManualActivation,
+    ManualRefresh,
+    PeriodicSnapshot,
+    EpisodeRefreshThreshold,
     BeforeOperation,
-    PlaybackMatch,
     OnReadMiss,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum DeactivationTrigger {
+    PlaybackMatch,
+    ReadActivity,
+    StagingCopy,
+    ManualDeactivation,
     Idle,
     AfterOperation,
+}
+
+// Both policy lists use the same vocabulary. Category membership is validated
+// by MasterAvailabilityConfig::validate so cross-category entries are rejected.
+pub type ActivationTrigger = MasterTrigger;
+pub type DeactivationTrigger = MasterTrigger;
+
+impl MasterTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualActivation => "manual_activation",
+            Self::ManualRefresh => "manual_refresh",
+            Self::PeriodicSnapshot => "periodic_snapshot",
+            Self::EpisodeRefreshThreshold => "episode_refresh_threshold",
+            Self::BeforeOperation => "before_operation",
+            Self::OnReadMiss => "on_read_miss",
+            Self::PlaybackMatch => "playback_match",
+            Self::ReadActivity => "read_activity",
+            Self::StagingCopy => "staging_copy",
+            Self::ManualDeactivation => "manual_deactivation",
+            Self::Idle => "idle",
+            Self::AfterOperation => "after_operation",
+        }
+    }
+
+    pub fn is_activation(self) -> bool {
+        !matches!(
+            self,
+            Self::ManualDeactivation | Self::Idle | Self::AfterOperation
+        )
+    }
+
+    pub fn is_deactivation(self) -> bool {
+        matches!(
+            self,
+            Self::ManualDeactivation | Self::Idle | Self::AfterOperation
+        )
+    }
+
+    pub fn history_trigger(self) -> crate::history::Trigger {
+        use crate::history::Trigger as H;
+        match self {
+            Self::ManualActivation => H::ManualActivation,
+            Self::ManualRefresh => H::ManualRefresh,
+            Self::PeriodicSnapshot => H::PeriodicSnapshot,
+            Self::EpisodeRefreshThreshold => H::EpisodeRefreshThreshold,
+            Self::BeforeOperation => H::BeforeOperation,
+            Self::OnReadMiss => H::OnReadMiss,
+            Self::PlaybackMatch => H::PlaybackMatch,
+            Self::ReadActivity => H::ReadActivity,
+            Self::StagingCopy => H::StagingCopy,
+            Self::ManualDeactivation => H::ManualDeactivation,
+            Self::Idle => H::Idle,
+            Self::AfterOperation => H::AfterOperation,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -397,7 +456,7 @@ pub struct LifecycleCommandConfig {
 
     /// Shutdown only: deactivate the master after it has had no active file
     /// leases for this long. Requires `automatic` to permit shutdown and a
-    /// wake command with `automatic: always`.
+    /// wake command with `automatic: when_triggered`.
     pub idle_delay: Option<String>,
 }
 
@@ -433,7 +492,7 @@ impl LifecycleCommandConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MasterAvailabilityConfig {
     pub enabled: bool,
@@ -443,8 +502,34 @@ pub struct MasterAvailabilityConfig {
     pub shutdown: Option<LifecycleCommandConfig>,
 }
 
+impl Default for MasterAvailabilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            activation: vec![ActivationTrigger::ManualRefresh],
+            deactivation: vec![DeactivationTrigger::ManualDeactivation],
+            wake: None,
+            shutdown: None,
+        }
+    }
+}
+
 impl MasterAvailabilityConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if self
+            .activation
+            .iter()
+            .any(|trigger| !trigger.is_activation())
+        {
+            return Err("master availability.activation contains a deactivation trigger".into());
+        }
+        if self
+            .deactivation
+            .iter()
+            .any(|trigger| !trigger.is_deactivation())
+        {
+            return Err("master availability.deactivation contains an activation trigger".into());
+        }
         if let Some(command) = &self.wake {
             command.validate("wake")?;
         }
@@ -470,14 +555,13 @@ impl MasterAvailabilityConfig {
             }
 
             if !matches!(shutdown.automatic, AutomaticCommandPolicy::Never) {
-                let wake_reactivates = self
-                    .wake
-                    .as_ref()
-                    .is_some_and(|wake| matches!(wake.automatic, AutomaticCommandPolicy::Always));
+                let wake_reactivates = self.wake.as_ref().is_some_and(|wake| {
+                    matches!(wake.automatic, AutomaticCommandPolicy::WhenTriggered)
+                });
 
                 if !wake_reactivates {
                     return Err(
-                        "automatic shutdown requires a wake command with automatic: always so the master can be reactivated on demand"
+                        "automatic shutdown requires a wake command with automatic: when_triggered so the master can be reactivated on demand"
                             .to_string(),
                     );
                 }
@@ -493,7 +577,7 @@ impl MasterAvailabilityConfig {
 
                 if matches!(shutdown.automatic, AutomaticCommandPolicy::Never) {
                     return Err(
-                        "shutdown.idle_delay requires shutdown.automatic to be 'always' or 'when-started'"
+                        "shutdown.idle_delay requires shutdown.automatic to be 'when_triggered' or 'when_started'"
                             .to_string(),
                     );
                 }
@@ -949,11 +1033,35 @@ pub enum NamespaceMode {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PlaybackGateConfig {
+    #[serde(default = "default_playback_gate_max_pending")]
+    pub max_pending: usize,
+}
+
+impl Default for PlaybackGateConfig {
+    fn default() -> Self {
+        Self {
+            max_pending: default_playback_gate_max_pending(),
+        }
+    }
+}
+
+pub const DEFAULT_PLAYBACK_GATE_MAX_PENDING: usize = 4;
+
+fn default_playback_gate_max_pending() -> usize {
+    DEFAULT_PLAYBACK_GATE_MAX_PENDING
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewConfig {
     pub id: String,
     pub mount: String,
     pub master: String,
     pub cache: String,
+
+    #[serde(default)]
+    pub playback_gate: PlaybackGateConfig,
 
     #[serde(default)]
     pub access: Option<AccessPolicy>,
@@ -1053,6 +1161,7 @@ pub enum RuleType {
     Pinned,
     RecentlyAdded,
     EpisodeWindow,
+    CurrentlyWatching,
     SeasonEpisodes,
 }
 
@@ -1124,6 +1233,9 @@ pub enum ConfigError {
 
     #[error("invalid availability configuration for master '{master_id}': {reason}")]
     InvalidMasterAvailabilityConfig { master_id: String, reason: String },
+
+    #[error("view '{view_id}' playback_gate.max_pending must be greater than zero")]
+    InvalidPlaybackGateMaxPending { view_id: String },
 
     #[error(
         "rule '{rule_name}' has invalid seasons; use positive season numbers, 'all', or an ascending range such as '1-5'"
@@ -1283,6 +1395,8 @@ pub enum ConfigError {
     },
     #[error("invalid refresh read completion threshold: '{value}'")]
     InvalidRefreshCompletionThreshold { value: String },
+    #[error("invalid refresh.jellyfin_library_scan configuration: {0}")]
+    InvalidJellyfinLibraryScan(String),
 
     #[error("invalid {kind} name '{name}': only letters, numbers, '-' and '_' are allowed")]
     InvalidName { kind: &'static str, name: String },
@@ -1422,6 +1536,294 @@ pub enum ReadTrigger {
     Disabled,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JellyfinLibraryScanActivation {
+    Manual,
+    Automatic,
+    Snapshot,
+    StagingCopy,
+    MasterAlreadyOnline,
+    Always,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JellyfinLibraryScanConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub activation: Vec<JellyfinLibraryScanActivation>,
+    #[serde(default = "default_jellyfin_library_poll_interval")]
+    pub poll_interval: String,
+    #[serde(default = "default_jellyfin_library_timeout")]
+    pub timeout: String,
+    #[serde(default = "default_jellyfin_task_lockout")]
+    pub min_interval: String,
+    #[serde(default)]
+    pub continue_on_failure: bool,
+    #[serde(default)]
+    pub media_info_repair: MediaInfoRepairConfig,
+    /// Jellyfin scheduled tasks to run, in order, after a Jellyfin library
+    /// scan that JPC requested, while the master is online.
+    #[serde(default)]
+    pub followup_tasks: Vec<JellyfinFollowupTaskConfig>,
+}
+
+/// A Jellyfin scheduled task to run after a library scan. Identify it by
+/// exactly one of `key` (recommended) or `id`; names are not accepted.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JellyfinFollowupTaskConfig {
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default = "default_followup_task_timeout")]
+    pub timeout: String,
+    #[serde(default = "default_jellyfin_task_lockout")]
+    pub min_interval: String,
+    /// When `false`, a failure of this task skips the tasks after it.
+    #[serde(default)]
+    pub continue_on_failure: bool,
+    /// Run only when the master is available at the start of this task.
+    #[serde(default = "default_require_master")]
+    pub require_master: bool,
+    /// When the master is not available, wake it first. Requires
+    /// `require_master: true`, and the master's `availability.activation` must
+    /// include `before_operation` with a wake policy that permits an automatic
+    /// wake.
+    #[serde(default)]
+    pub wake_master: bool,
+}
+
+impl JellyfinFollowupTaskConfig {
+    pub fn selector(&self) -> Result<crate::jellyfin::TaskSelector, String> {
+        let key = self.key.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let id = self.id.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        match (key, id) {
+            (Some(key), None) => Ok(crate::jellyfin::TaskSelector::Key(key.to_string())),
+            (None, Some(id)) => Ok(crate::jellyfin::TaskSelector::Id(id.to_string())),
+            (Some(_), Some(_)) => Err("specify only one of 'key' or 'id'".to_string()),
+            (None, None) => Err("specify one of 'key' or 'id'".to_string()),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        self.selector()
+            .map(|selector| selector.describe())
+            .unwrap_or_else(|_| "invalid task".to_string())
+    }
+
+    pub fn timeout_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.timeout)
+    }
+
+    pub fn min_interval_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.min_interval)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.selector()?;
+        self.min_interval_duration()?;
+        if self.timeout_duration()?.is_zero() {
+            return Err("timeout must be greater than zero".to_string());
+        }
+        validate_master_requirement(self.require_master, self.wake_master)
+    }
+}
+
+fn default_followup_task_timeout() -> String {
+    "30m".to_string()
+}
+
+/// Re-probing of Jellyfin items that were indexed without media information.
+/// Runs while the master is online by default; `wake_master` can optionally
+/// allow the master to be woken first when the configured availability policy
+/// permits it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaInfoRepairConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Most items re-probed per refresh.
+    #[serde(default = "default_media_info_repair_max_items")]
+    pub max_items: usize,
+    /// How long to wait for Jellyfin to finish the re-probes.
+    #[serde(default = "default_media_info_repair_timeout")]
+    pub timeout: String,
+    #[serde(default = "default_jellyfin_task_lockout")]
+    pub min_interval: String,
+    #[serde(default = "default_media_info_repair_poll_interval")]
+    pub poll_interval: String,
+    /// Run only when the master is available at the start of the repair.
+    #[serde(default = "default_require_master")]
+    pub require_master: bool,
+    /// When the master is not available, wake it first. Requires
+    /// `require_master: true`, and the master's `availability.activation` must
+    /// include `before_operation` with a wake policy that permits an automatic
+    /// wake.
+    #[serde(default)]
+    pub wake_master: bool,
+}
+
+impl Default for MediaInfoRepairConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_items: default_media_info_repair_max_items(),
+            timeout: default_media_info_repair_timeout(),
+            min_interval: default_jellyfin_task_lockout(),
+            poll_interval: default_media_info_repair_poll_interval(),
+            require_master: default_require_master(),
+            wake_master: false,
+        }
+    }
+}
+
+fn default_require_master() -> bool {
+    true
+}
+
+fn validate_master_requirement(require_master: bool, wake_master: bool) -> Result<(), String> {
+    if wake_master && !require_master {
+        return Err("wake_master: true requires require_master: true".to_string());
+    }
+    Ok(())
+}
+
+impl MediaInfoRepairConfig {
+    pub fn timeout_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.timeout)
+    }
+
+    pub fn poll_interval_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.poll_interval)
+    }
+
+    pub fn min_interval_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.min_interval)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.min_interval_duration()?;
+        if self.max_items == 0 {
+            return Err("max_items must be greater than zero".to_string());
+        }
+        if self.timeout_duration()?.is_zero() {
+            return Err("timeout must be greater than zero".to_string());
+        }
+        if self.poll_interval_duration()?.is_zero() {
+            return Err("poll_interval must be greater than zero".to_string());
+        }
+        validate_master_requirement(self.require_master, self.wake_master)
+    }
+}
+
+fn default_media_info_repair_max_items() -> usize {
+    50
+}
+
+fn default_media_info_repair_timeout() -> String {
+    "5m".to_string()
+}
+
+fn default_media_info_repair_poll_interval() -> String {
+    "5s".to_string()
+}
+
+impl Default for JellyfinLibraryScanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            activation: Vec::new(),
+            poll_interval: default_jellyfin_library_poll_interval(),
+            timeout: default_jellyfin_library_timeout(),
+            min_interval: default_jellyfin_task_lockout(),
+            continue_on_failure: false,
+            media_info_repair: MediaInfoRepairConfig::default(),
+            followup_tasks: Vec::new(),
+        }
+    }
+}
+
+impl JellyfinLibraryScanConfig {
+    pub fn poll_interval_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.poll_interval)
+    }
+
+    pub fn timeout_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.timeout)
+    }
+
+    pub fn min_interval_duration(&self) -> Result<std::time::Duration, String> {
+        parse_duration(&self.min_interval)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.min_interval_duration()?;
+        if self
+            .activation
+            .iter()
+            .enumerate()
+            .any(|(index, activation)| self.activation[..index].contains(activation))
+        {
+            return Err("activation contains duplicate values".to_string());
+        }
+
+        if self
+            .activation
+            .contains(&JellyfinLibraryScanActivation::Always)
+            && self.activation.len() != 1
+        {
+            return Err("activation 'always' must be used by itself".to_string());
+        }
+
+        let poll_interval = self.poll_interval_duration()?;
+        if poll_interval.is_zero() {
+            return Err("poll_interval must be greater than zero".to_string());
+        }
+
+        let timeout = self.timeout_duration()?;
+        if timeout.is_zero() {
+            return Err("timeout must be greater than zero".to_string());
+        }
+
+        self.media_info_repair
+            .validate()
+            .map_err(|error| format!("media_info_repair: {error}"))?;
+
+        for (index, task) in self.followup_tasks.iter().enumerate() {
+            task.validate()
+                .map_err(|error| format!("followup_tasks[{index}]: {error}"))?;
+            let selector = task.selector()?;
+            if self.followup_tasks[..index]
+                .iter()
+                .any(|earlier| earlier.selector().ok().as_ref() == Some(&selector))
+            {
+                return Err(format!(
+                    "followup_tasks[{index}]: duplicate task ({})",
+                    selector.describe()
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn default_jellyfin_library_poll_interval() -> String {
+    "5s".to_string()
+}
+
+fn default_jellyfin_library_timeout() -> String {
+    "10m".to_string()
+}
+
+fn default_jellyfin_task_lockout() -> String {
+    "0".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshConfig {
@@ -1443,6 +1845,23 @@ pub struct RefreshConfig {
     /// episodes remaining in its cached policy window. Zero disables it.
     #[serde(default = "default_playback_episode_refresh_threshold")]
     pub playback_episode_refresh_threshold: u32,
+
+    #[serde(default)]
+    pub jellyfin_library_scan: JellyfinLibraryScanConfig,
+}
+
+impl Default for RefreshConfig {
+    fn default() -> Self {
+        Self {
+            read_trigger: ReadTrigger::default(),
+            interval: default_refresh_interval(),
+            lockout: default_refresh_lockout(),
+            read_delay: default_refresh_read_delay(),
+            read_completion_threshold: default_refresh_completion_threshold(),
+            playback_episode_refresh_threshold: default_playback_episode_refresh_threshold(),
+            jellyfin_library_scan: JellyfinLibraryScanConfig::default(),
+        }
+    }
 }
 
 impl RefreshConfig {
@@ -1650,6 +2069,16 @@ fn merge_view_limits(
     Ok(())
 }
 
+fn episode_refresh_threshold_trigger_is_inactive(
+    refresh_threshold: u32,
+    availability: &MasterAvailabilityConfig,
+) -> bool {
+    refresh_threshold == 0
+        && availability
+            .activation
+            .contains(&ActivationTrigger::EpisodeRefreshThreshold)
+}
+
 impl Config {
     pub fn load_from_file_with_mount_checks(
         path: impl AsRef<std::path::Path>,
@@ -1665,9 +2094,26 @@ impl Config {
 
         debug!("  Validating config...");
         config.validate_with_mount_checks(check_mounts)?;
+        config.warn_inactive_episode_refresh_threshold_triggers();
         debug!("  Config validated.");
 
         Ok(config)
+    }
+
+    /// Warn when a master enables the episode-refresh threshold trigger
+    /// while the global threshold is disabled.
+    pub fn warn_inactive_episode_refresh_threshold_triggers(&self) {
+        for master in &self.masters {
+            if episode_refresh_threshold_trigger_is_inactive(
+                self.refresh.playback_episode_refresh_threshold,
+                &master.availability,
+            ) {
+                tracing::warn!(
+                    master_id = %master.id,
+                    "Master enables activation trigger 'episode_refresh_threshold', but refresh.playback_episode_refresh_threshold is 0; the trigger cannot fire."
+                );
+            }
+        }
     }
 
     pub fn view(&self, id: &str) -> Option<&ViewConfig> {
@@ -2063,6 +2509,12 @@ impl Config {
 
             validate_name("view id", &view.id)?;
 
+            if view.playback_gate.max_pending == 0 {
+                return Err(ConfigError::InvalidPlaybackGateMaxPending {
+                    view_id: view.id.clone(),
+                });
+            }
+
             if !view_ids.insert(&view.id) {
                 return Err(ConfigError::DuplicateViewId {
                     id: view.id.clone(),
@@ -2450,6 +2902,12 @@ impl Config {
                 value: self.refresh.read_completion_threshold.clone(),
             }
         })?;
+
+        self.refresh
+            .jellyfin_library_scan
+            .validate()
+            .map_err(ConfigError::InvalidJellyfinLibraryScan)?;
+
         debug!("  Refresh validated.");
 
         let snapshot_refresh_interval = self
@@ -2854,7 +3312,29 @@ impl MasterConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessPolicy, AccessPreset, AccessUsers, Config, ConfigError, JellyfinConfig};
+
+    #[test]
+    fn refresh_section_is_optional_and_uses_defaults() {
+        let yaml = r#"
+masters: []
+caches: []
+views: []
+"#;
+
+        let config: super::Config = serde_yaml::from_str(yaml).unwrap();
+
+        assert_eq!(config.refresh.interval, "0");
+        assert_eq!(config.refresh.lockout, "20m");
+        assert_eq!(config.refresh.read_delay, "20m");
+        assert_eq!(config.refresh.read_completion_threshold, "1MiB");
+        assert!(!config.refresh.read_trigger_enabled());
+        assert_eq!(config.refresh.playback_episode_refresh_threshold, 0);
+    }
+
+    use super::{
+        AccessPolicy, AccessPreset, AccessUsers, ActivationTrigger, Config, ConfigError,
+        DeactivationTrigger, JellyfinConfig,
+    };
     use crate::config::MasterConfig;
     use std::path::{Path, PathBuf};
 
@@ -2880,13 +3360,24 @@ mod tests {
 
     #[test]
     fn config_sample_yaml_deserializes() {
-        let yaml = include_str!("../config.sample.yaml");
+        let yaml = include_str!("../config.full.sample.yaml");
         let config: Config =
-            serde_yaml::from_str(yaml).expect("config.sample.yaml should deserialize");
+            serde_yaml::from_str(yaml).expect("config.full.sample.yaml should deserialize");
 
         config
             .validate_with_mount_checks(false)
-            .expect("config.sample.yaml should pass configuration validation");
+            .expect("config.full.sample.yaml should pass configuration validation");
+    }
+
+    #[test]
+    fn basic_config_sample_yaml_deserializes() {
+        let yaml = include_str!("../config.basic.sample.yaml");
+        let config: Config =
+            serde_yaml::from_str(yaml).expect("config.basic.sample.yaml should deserialize");
+
+        config
+            .validate_with_mount_checks(false)
+            .expect("config.basic.sample.yaml should pass configuration validation");
     }
 
     #[test]
@@ -2908,6 +3399,40 @@ refresh:
                 field: "path",
                 ..
             }) if object == "cache 'cache_main'"
+        ));
+    }
+
+    #[test]
+    fn configured_view_playback_gate_rejects_zero_max_pending() {
+        let yaml = r#"
+masters:
+  - id: test_master
+    type: jellyfin
+    jellyfin:
+      url: "http://127.0.0.1:8096"
+      api_key: "test"
+      user_id: "test-user"
+caches:
+  - id: cache_main
+    path: /tmp/cache-main
+views:
+  - id: test_view
+    mount: /tmp/view
+    master: test_master
+    cache: cache_main
+    playback_gate:
+      max_pending: 0
+    rules: []
+refresh:
+  interval: 1h
+"#;
+
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+
+        assert!(matches!(
+            config.validate_with_mount_checks(false),
+            Err(ConfigError::InvalidPlaybackGateMaxPending { view_id })
+                if view_id == "test_view"
         ));
     }
 
@@ -4283,6 +4808,29 @@ refresh:
         }
     }
 
+    #[test]
+    fn episode_refresh_threshold_activation_warns_only_without_positive_threshold() {
+        let mut availability = super::MasterAvailabilityConfig::default();
+        availability
+            .activation
+            .push(super::ActivationTrigger::EpisodeRefreshThreshold);
+
+        assert!(super::episode_refresh_threshold_trigger_is_inactive(
+            0,
+            &availability
+        ));
+        assert!(!super::episode_refresh_threshold_trigger_is_inactive(
+            1,
+            &availability
+        ));
+
+        availability.activation.clear();
+        assert!(!super::episode_refresh_threshold_trigger_is_inactive(
+            0,
+            &availability
+        ));
+    }
+
     fn master_with_mappings(mappings: &[(&str, &str)]) -> MasterConfig {
         let path_mappings = mappings
             .iter()
@@ -4646,12 +5194,13 @@ refresh:
     fn access_policy_deserializes_all_presets() {
         for (yaml, expected) in [
             ("owner", AccessPreset::Owner),
-            ("root-and-owner", AccessPreset::RootAndOwner),
+            ("root_and_owner", AccessPreset::RootAndOwner),
             ("all", AccessPreset::All),
         ] {
             let policy: AccessPolicy = serde_yaml::from_str(yaml).unwrap();
             assert_eq!(policy, AccessPolicy::Preset(expected));
         }
+        assert!(serde_yaml::from_str::<AccessPolicy>("root-and-owner").is_err());
     }
 
     #[test]
@@ -5070,13 +5619,16 @@ refresh:
     }
 
     #[test]
-    fn availability_trigger_lists_default_to_empty() {
+    fn availability_trigger_lists_default_to_manual_only_causes() {
         let config: crate::config::MasterAvailabilityConfig =
             serde_yaml::from_str("enabled: true\n").unwrap();
 
         assert!(config.enabled);
-        assert!(config.activation.is_empty());
-        assert!(config.deactivation.is_empty());
+        assert_eq!(config.activation, vec![ActivationTrigger::ManualRefresh]);
+        assert_eq!(
+            config.deactivation,
+            vec![DeactivationTrigger::ManualDeactivation]
+        );
 
         let explicit_empty: crate::config::MasterAvailabilityConfig =
             serde_yaml::from_str("enabled: true\nactivation: []\ndeactivation: []\n").unwrap();
@@ -5091,21 +5643,29 @@ refresh:
 
         let yaml = r#"
 enabled: true
-activation: [playback-match, on-read-miss]
-deactivation: [idle, after-operation]
+activation: [manual_activation, manual_refresh, periodic_snapshot, episode_refresh_threshold, before_operation, on_read_miss, playback_match, read_activity, staging_copy]
+deactivation: [manual_deactivation, idle, after_operation]
 "#;
         let config: crate::config::MasterAvailabilityConfig = serde_yaml::from_str(yaml).unwrap();
 
         assert_eq!(
             config.activation,
             vec![
-                ActivationTrigger::PlaybackMatch,
+                ActivationTrigger::ManualActivation,
+                ActivationTrigger::ManualRefresh,
+                ActivationTrigger::PeriodicSnapshot,
+                ActivationTrigger::EpisodeRefreshThreshold,
+                ActivationTrigger::BeforeOperation,
                 ActivationTrigger::OnReadMiss,
+                ActivationTrigger::PlaybackMatch,
+                ActivationTrigger::ReadActivity,
+                ActivationTrigger::StagingCopy,
             ]
         );
         assert_eq!(
             config.deactivation,
             vec![
+                DeactivationTrigger::ManualDeactivation,
                 DeactivationTrigger::Idle,
                 DeactivationTrigger::AfterOperation,
             ]
@@ -5113,9 +5673,34 @@ deactivation: [idle, after-operation]
     }
 
     #[test]
+    fn availability_trigger_lists_reject_cross_category_values() {
+        let mut config = crate::config::MasterAvailabilityConfig {
+            activation: vec![ActivationTrigger::Idle],
+            ..Default::default()
+        };
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("deactivation trigger")
+        );
+
+        config.activation = vec![ActivationTrigger::ManualRefresh];
+        config.deactivation = vec![DeactivationTrigger::PlaybackMatch];
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("activation trigger")
+        );
+    }
+
+    #[test]
     fn availability_trigger_lists_reject_unknown_values() {
         for yaml in [
             "activation: [unknown-trigger]\n",
+            "activation: [schedule]\n",
+            "activation: [before-operation]\n",
             "deactivation: [unknown-trigger]\n",
         ] {
             assert!(
@@ -5127,7 +5712,7 @@ deactivation: [idle, after-operation]
 
     fn idle_availability(automatic_wake: &str, automatic_shutdown: &str, idle: &str) -> String {
         format!(
-            "    availability:\n      enabled: true\n      activation: [on-read-miss]\n      deactivation: [idle]\n      wake:\n        command:\n          program: /bin/true\n        automatic: {automatic_wake}\n      shutdown:\n        command:\n          program: /bin/true\n        automatic: {automatic_shutdown}\n        idle_delay: {idle}\n"
+            "    availability:\n      enabled: true\n      activation: [on_read_miss]\n      deactivation: [idle]\n      wake:\n        command:\n          program: /bin/true\n        automatic: {automatic_wake}\n      shutdown:\n        command:\n          program: /bin/true\n        automatic: {automatic_shutdown}\n        idle_delay: {idle}\n"
         )
     }
 
@@ -5148,32 +5733,226 @@ deactivation: [idle, after-operation]
 
     #[test]
     fn idle_delay_is_accepted_with_automatic_wake_and_shutdown() {
-        assert!(validate_idle(&idle_availability("always", "when-started", "5m")).is_ok());
+        assert!(validate_idle(&idle_availability("when_triggered", "when_started", "5m")).is_ok());
+    }
+
+    #[test]
+    fn automatic_command_policy_rejects_kebab_case_values() {
+        assert!(
+            serde_yaml::from_str::<crate::config::AutomaticCommandPolicy>("when-triggered")
+                .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<crate::config::AutomaticCommandPolicy>("when-started").is_err()
+        );
     }
 
     #[test]
     fn idle_delay_requires_automatic_shutdown() {
-        assert!(validate_idle(&idle_availability("always", "never", "5m")).is_err());
+        assert!(validate_idle(&idle_availability("when_triggered", "never", "5m")).is_err());
     }
 
     #[test]
     fn idle_delay_requires_automatic_wake() {
-        assert!(validate_idle(&idle_availability("never", "when-started", "5m")).is_err());
+        assert!(validate_idle(&idle_availability("never", "when_started", "5m")).is_err());
     }
 
     #[test]
     fn automatic_shutdown_requires_automatic_wake_without_idle_delay() {
-        assert!(validate_idle(&idle_availability_without_delay("never", "when-started")).is_err());
+        assert!(validate_idle(&idle_availability_without_delay("never", "when_started")).is_err());
     }
 
     #[test]
     fn automatic_shutdown_without_idle_delay_accepts_automatic_wake() {
-        assert!(validate_idle(&idle_availability_without_delay("always", "when-started")).is_ok());
+        assert!(
+            validate_idle(&idle_availability_without_delay(
+                "when_triggered",
+                "when_started"
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
     fn idle_delay_must_be_positive_and_valid() {
-        assert!(validate_idle(&idle_availability("always", "always", "0s")).is_err());
-        assert!(validate_idle(&idle_availability("always", "always", "later")).is_err());
+        assert!(
+            validate_idle(&idle_availability("when_triggered", "when_triggered", "0s")).is_err()
+        );
+        assert!(
+            validate_idle(&idle_availability(
+                "when_triggered",
+                "when_triggered",
+                "later"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod followup_task_config_tests {
+    use super::*;
+
+    fn task(key: Option<&str>, id: Option<&str>) -> JellyfinFollowupTaskConfig {
+        JellyfinFollowupTaskConfig {
+            key: key.map(str::to_string),
+            id: id.map(str::to_string),
+            timeout: "30m".to_string(),
+            min_interval: "0".to_string(),
+            continue_on_failure: false,
+            require_master: true,
+            wake_master: false,
+        }
+    }
+
+    #[test]
+    fn a_task_needs_exactly_one_of_key_or_id() {
+        assert!(task(Some("DownloadSubtitles"), None).validate().is_ok());
+        assert!(
+            task(None, Some("a1b2c3d4e5f60718293a4b5c6d7e8f90"))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            task(Some("DownloadSubtitles"), Some("abc"))
+                .validate()
+                .is_err()
+        );
+        assert!(task(None, None).validate().is_err());
+        assert!(task(Some("  "), None).validate().is_err());
+    }
+
+    #[test]
+    fn scan_config_rejects_duplicate_tasks_and_zero_timeouts() {
+        let mut config = JellyfinLibraryScanConfig {
+            followup_tasks: vec![
+                task(Some("DownloadSubtitles"), None),
+                task(Some("DownloadLyrics"), None),
+            ],
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+
+        config
+            .followup_tasks
+            .push(task(Some("DownloadSubtitles"), None));
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.contains("followup_tasks[2]") && error.contains("duplicate"),
+            "{error}"
+        );
+
+        config.followup_tasks.pop();
+        config.followup_tasks[1].timeout = "0s".to_string();
+        assert!(config.validate().unwrap_err().contains("followup_tasks[1]"));
+    }
+
+    #[test]
+    fn task_names_are_not_accepted_in_yaml() {
+        let accepted: JellyfinLibraryScanConfig = serde_yaml::from_str(
+            "followup_tasks:\n  - key: DownloadSubtitles\n    continue_on_failure: true\n",
+        )
+        .expect("key form should parse");
+        assert_eq!(accepted.followup_tasks.len(), 1);
+        assert!(accepted.followup_tasks[0].continue_on_failure);
+
+        let rejected = serde_yaml::from_str::<JellyfinLibraryScanConfig>(
+            "followup_tasks:\n  - name: Download missing subtitles\n",
+        );
+        assert!(rejected.is_err());
+    }
+
+    #[test]
+    fn waking_the_master_requires_requiring_it() {
+        let mut wake_only = task(Some("DownloadSubtitles"), None);
+        wake_only.require_master = false;
+        wake_only.wake_master = true;
+        let error = wake_only.validate().unwrap_err();
+        assert!(error.contains("require_master"), "{error}");
+
+        let mut config = JellyfinLibraryScanConfig {
+            followup_tasks: vec![wake_only],
+            ..Default::default()
+        };
+        assert!(config.validate().unwrap_err().contains("followup_tasks[0]"));
+
+        config.followup_tasks[0].require_master = true;
+        assert!(config.validate().is_ok());
+
+        let repair = MediaInfoRepairConfig {
+            require_master: false,
+            wake_master: true,
+            ..Default::default()
+        };
+        assert!(repair.validate().is_err());
+        for (require_master, wake_master) in [(true, false), (true, true), (false, false)] {
+            let repair = MediaInfoRepairConfig {
+                require_master,
+                wake_master,
+                ..Default::default()
+            };
+            assert!(repair.validate().is_ok(), "{require_master}/{wake_master}");
+        }
+    }
+
+    #[test]
+    fn task_min_intervals_default_to_disabled_and_parse_durations() {
+        let scan = JellyfinLibraryScanConfig::default();
+        assert_eq!(scan.min_interval, "0");
+        assert!(scan.min_interval_duration().unwrap().is_zero());
+
+        let mut scan = scan;
+        scan.min_interval = "90s".to_string();
+        assert_eq!(
+            scan.min_interval_duration().unwrap(),
+            std::time::Duration::from_secs(90)
+        );
+
+        let mut task = task(Some("DownloadSubtitles"), None);
+        assert_eq!(task.min_interval, "0");
+        task.min_interval = "2m".to_string();
+        assert_eq!(
+            task.min_interval_duration().unwrap(),
+            std::time::Duration::from_secs(120)
+        );
+
+        let mut repair = MediaInfoRepairConfig::default();
+        assert_eq!(repair.min_interval, "0");
+        repair.min_interval = "250ms".to_string();
+        assert_eq!(
+            repair.min_interval_duration().unwrap(),
+            std::time::Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn invalid_task_min_intervals_are_rejected() {
+        let scan = JellyfinLibraryScanConfig {
+            min_interval: "later".to_string(),
+            ..Default::default()
+        };
+        assert!(scan.validate().is_err());
+
+        let mut task = task(Some("DownloadSubtitles"), None);
+        task.min_interval = "-5m".to_string();
+        assert!(task.validate().is_err());
+
+        let repair = MediaInfoRepairConfig {
+            min_interval: "5d".to_string(),
+            ..Default::default()
+        };
+        assert!(repair.validate().is_err());
+    }
+
+    #[test]
+    fn master_requirement_defaults_to_required_without_waking() {
+        let repair = MediaInfoRepairConfig::default();
+        assert!(repair.require_master);
+        assert!(!repair.wake_master);
+
+        let parsed: JellyfinLibraryScanConfig =
+            serde_yaml::from_str("followup_tasks:\n  - key: DownloadSubtitles\n").expect("parses");
+        assert!(parsed.followup_tasks[0].require_master);
+        assert!(!parsed.followup_tasks[0].wake_master);
     }
 }

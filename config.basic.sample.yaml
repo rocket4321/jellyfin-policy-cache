@@ -1,0 +1,35 @@
+# Minimal working configuration: one Jellyfin master, one policy cache,
+# one view, and one reflection mount.
+masters:
+  - id: jellyfin_main
+    type: jellyfin
+    jellyfin:
+      url: "http://127.0.0.1:8096"
+      api_key: "replace-with-jellyfin-api-key"
+      user_id: "replace-with-jellyfin-user-id"
+    path_mappings:
+      - jellyfin: "/media"
+        local: "/media"
+
+caches:
+  - id: cache_main
+    path: "/var/cache/jellyfin-policy-cache"
+
+views:
+  - id: view_main
+    mount: "/mnt/jellyfin"
+    master: jellyfin_main
+    cache: cache_main
+    playback_gate:
+      max_pending: 4
+    rules:
+      - name: recently-added
+        type: recently_added
+        priority: 10
+        limit: 100
+
+reflections:
+  - id: reflect_main
+    mount: "/mnt/jellyfin-reflection"
+    master: jellyfin_main
+    root: "/media"

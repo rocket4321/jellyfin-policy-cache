@@ -13,6 +13,35 @@ use std::{
 };
 use tracing::debug;
 
+thread_local! {
+    static FUSE_READ_BUFFER: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const READ_ERROR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct ReadErrorLogState {
+    last_logged: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl ReadErrorLogState {
+    fn record_failure_at(&mut self, now: std::time::Instant) -> Option<u64> {
+        let should_log = self
+            .last_logged
+            .is_none_or(|last| now.saturating_duration_since(last) >= READ_ERROR_LOG_INTERVAL);
+
+        if should_log {
+            self.last_logged = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct VirtualNode {
     ino: INodeNo,
@@ -86,6 +115,7 @@ pub struct ViewFilesystem {
     read_trigger_enabled: Arc<std::sync::atomic::AtomicBool>,
     mount_playback_gate: Arc<RwLock<Option<Arc<crate::playback_gate::MountPlaybackGate>>>>,
     io_stats: crate::io_stats::SharedIoStats,
+    read_error_log: Arc<std::sync::Mutex<ReadErrorLogState>>,
     uid: u32,
     gid: u32,
     availability: Option<(
@@ -229,6 +259,7 @@ impl ViewFilesystem {
             read_trigger_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             mount_playback_gate: Arc::new(RwLock::new(None)),
             io_stats,
+            read_error_log: Arc::new(std::sync::Mutex::new(ReadErrorLogState::default())),
             uid,
             gid,
             availability: None,
@@ -1507,8 +1538,19 @@ impl ViewFilesystem {
             .load(std::sync::atomic::Ordering::Acquire)
             && backing.try_begin_relevant_request()
         {
-            let master_id = read_lock(&self.master, "ViewFilesystem.master").id.clone();
-            crate::playback_gate::mark_relevant_request(&master_id);
+            let master_config = read_lock(&self.master, "ViewFilesystem.master").clone();
+            let master_id = master_config.id.clone();
+            let jellyfin_path = master_config
+                .path_mappings
+                .get(open_file.node.mapping_index)
+                .map(|mapping| {
+                    std::path::Path::new(&mapping.jellyfin).join(&open_file.node.relative_path)
+                });
+            crate::playback_gate::mark_relevant_request(
+                &master_id,
+                jellyfin_path.as_deref(),
+                view.source == "master",
+            );
         }
 
         if view.source == "master"
@@ -1536,93 +1578,111 @@ impl ViewFilesystem {
             },
         );
 
-        let mut buffer = vec![0u8; request.size as usize];
-        let mut filled = 0usize;
+        FUSE_READ_BUFFER.with(|buffer| {
+            let mut buffer = buffer.borrow_mut();
+            let requested_size = request.size as usize;
 
-        while filled < buffer.len() {
-            let read_offset = request.offset.saturating_add(filled as u64);
+            if buffer.len() < requested_size {
+                buffer.resize(requested_size, 0);
+            }
 
-            match view.file.read_at(&mut buffer[filled..], read_offset) {
-                Ok(0) => break,
-                Ok(bytes_read) => filled += bytes_read,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    tracing::error!(
-                        "FUSE read failed: ino={} fh={} source={} offset={} requested={} filled={} error_kind={:?} error={}",
-                        request.ino,
-                        request.fh.0,
-                        view.source,
-                        read_offset,
-                        request.size,
-                        filled,
-                        error.kind(),
-                        error
-                    );
+            let mut filled = 0usize;
 
-                    let mut stats = crate::io_stats::lock_stats(&self.io_stats);
+            while filled < requested_size {
+                let read_offset = request.offset.saturating_add(filled as u64);
 
-                    if view.source == "cache" {
-                        stats.cache_read_errors += 1;
-                    } else {
-                        stats.master_read_errors += 1;
+                match view
+                    .file
+                    .read_at(&mut buffer[filled..requested_size], read_offset)
+                {
+                    Ok(0) => break,
+                    Ok(bytes_read) => filled += bytes_read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        let suppressed =
+                            mutex_lock(&self.read_error_log, "ViewFilesystem.read_error_log")
+                                .record_failure_at(std::time::Instant::now());
+
+                        if let Some(suppressed) = suppressed {
+                            tracing::error!(
+                                "FUSE read failed: ino={} fh={} source={} offset={} requested={} filled={} error_kind={:?} error={} suppressed_since_last_log={}",
+                                request.ino,
+                                request.fh.0,
+                                view.source,
+                                read_offset,
+                                request.size,
+                                filled,
+                                error.kind(),
+                                error,
+                                suppressed
+                            );
+                        }
+
+                        let mut stats = crate::io_stats::lock_stats(&self.io_stats);
+
+                        if view.source == "cache" {
+                            stats.cache_read_errors += 1;
+                        } else {
+                            stats.master_read_errors += 1;
+                        }
+
+                        request.reply.error(fuser::Errno::EIO);
+                        return;
                     }
-
-                    request.reply.error(fuser::Errno::EIO);
-                    return;
                 }
             }
-        }
 
-        let elapsed = read_start.elapsed();
+            let elapsed = read_start.elapsed();
 
-        {
-            let mut stats = crate::io_stats::lock_stats(&self.io_stats);
+            {
+                let mut stats = crate::io_stats::lock_stats(&self.io_stats);
 
-            if view.source == "cache" {
-                stats.cache_reads += 1;
-                stats.cache_read_bytes += filled as u64;
-                stats.cache_read_time += elapsed;
-            } else {
-                stats.master_reads += 1;
-                stats.master_read_bytes += filled as u64;
-                stats.master_read_time += elapsed;
+                if view.source == "cache" {
+                    stats.cache_reads += 1;
+                    stats.cache_read_bytes += filled as u64;
+                    stats.cache_read_time += elapsed;
+                } else {
+                    stats.master_reads += 1;
+                    stats.master_read_bytes += filled as u64;
+                    stats.master_read_time += elapsed;
+                }
             }
-        }
 
-        let throughput = if elapsed.is_zero() {
-            0.0
-        } else {
-            filled as f64 / elapsed.as_secs_f64()
-        };
-
-        debug!(
-            "  Read completed from {}: {} bytes in {:?} ({:.2} MiB/s)",
-            view.source,
-            filled,
-            elapsed,
-            throughput / (1024.0 * 1024.0)
-        );
-
-        let read_end = request.offset.saturating_add(filled as u64);
-
-        if self
-            .read_trigger_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && read_end
-                >= open_file
-                    .size
-                    .saturating_sub(self.read_completion_threshold)
-        {
-            self.read_refresh_tx
-                .send_replace(Some(std::time::Instant::now()));
+            let throughput = if elapsed.is_zero() {
+                0.0
+            } else {
+                filled as f64 / elapsed.as_secs_f64()
+            };
 
             debug!(
-                "  Read reached file completion threshold: end={} file_size={} threshold={}",
-                read_end, open_file.size, self.read_completion_threshold
+                "  Read completed from {}: {} bytes in {:?} ({:.2} MiB/s)",
+                view.source,
+                filled,
+                elapsed,
+                throughput / (1024.0 * 1024.0)
             );
-        }
 
-        request.reply.data(&buffer[..filled]);
+            let read_end = request.offset.saturating_add(filled as u64);
+
+            if self
+                .read_trigger_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && read_end
+                    >= open_file
+                        .size
+                        .saturating_sub(self.read_completion_threshold)
+            {
+                self.read_refresh_tx
+                    .send_replace(Some(std::time::Instant::now()));
+
+                debug!(
+                    "  Read reached file completion threshold: end={} file_size={} threshold={}",
+                    read_end, open_file.size, self.read_completion_threshold
+                );
+            }
+
+            request.reply.data(&buffer[..filled]);
+        });
     }
 
     fn release_master_lease(&self, master_id: Option<&str>) {
@@ -1713,8 +1773,12 @@ impl Filesystem for ViewFilesystem {
             if state.is_none()
                 && let Some((manager, runtime)) = &self.availability
             {
-                match runtime.block_on(manager.ensure_online_and_acquire_lease(&master_id, false)) {
-                    Ok(()) => before_operation_lease = Some(master_id.clone()),
+                match runtime.block_on(manager.ensure_online_and_acquire_lease_with_trigger(
+                    &master_id,
+                    false,
+                    crate::config::MasterTrigger::BeforeOperation,
+                )) {
+                    Ok(_) => before_operation_lease = Some(master_id.clone()),
                     Err(error) => {
                         tracing::warn!(
                             "Master activation or lease acquisition failed for '{}': {}",
@@ -1888,11 +1952,9 @@ impl Filesystem for ViewFilesystem {
                 },
             );
 
-            tracing::info!(
+            debug!(
                 "Deferred master open until PlaybackStart: ino={} name={:?} path={:?}",
-                ino,
-                node.name,
-                source_path
+                ino, node.name, source_path
             );
 
             reply.opened(file_handle, fuser::FopenFlags::empty());
@@ -1977,9 +2039,11 @@ impl Filesystem for ViewFilesystem {
                 }
 
                 let was_woken = if let Some((manager, runtime)) = &self.availability {
-                    match runtime.block_on(
-                        manager.ensure_online_and_acquire_lease_with_activation(&master_id, false),
-                    ) {
+                    match runtime.block_on(manager.ensure_online_and_acquire_lease_with_trigger(
+                        &master_id,
+                        false,
+                        crate::config::MasterTrigger::OnReadMiss,
+                    )) {
                         Ok(was_woken) => {
                             master_lease = Some(master_id.clone());
                             was_woken
@@ -2097,10 +2161,14 @@ impl Filesystem for ViewFilesystem {
                 // Unlike a nonempty cache, it may trigger automatic activation.
                 match &self.availability {
                     Some((manager, runtime)) => {
-                        match runtime
-                            .block_on(manager.ensure_online_and_acquire_lease(&master_id, false))
-                        {
-                            Ok(()) => true,
+                        match runtime.block_on(
+                            manager.ensure_online_and_acquire_lease_with_trigger(
+                                &master_id,
+                                false,
+                                crate::config::MasterTrigger::OnReadMiss,
+                            ),
+                        ) {
+                            Ok(_) => true,
                             Err(error) => {
                                 tracing::warn!(
                                     "Could not activate master for empty cache file: master_id={} ino={} error={}",
@@ -2466,7 +2534,7 @@ impl Filesystem for ViewFilesystem {
                     crate::playback_gate::DeferredReadError::Failed(_) => fuser::Errno::EIO,
                 };
 
-                tracing::warn!(
+                tracing::debug!(
                     master_id = %callback_master_id,
                     jellyfin_path = %callback_jellyfin_path.display(),
                     error = %error,
@@ -2828,7 +2896,7 @@ mod tests {
                         args: vec![wake_marker.to_string_lossy().into_owned()],
                     },
                     timeout: "1s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -5646,7 +5714,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -5823,7 +5891,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -6000,7 +6068,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -6191,7 +6259,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -6380,7 +6448,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -6559,7 +6627,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -6745,14 +6813,14 @@ mod tests {
             "master",
             MasterAvailabilityConfig {
                 enabled: true,
-                activation: vec![ActivationTrigger::BeforeOperation],
+                activation: vec![ActivationTrigger::OnReadMiss],
                 wake: Some(LifecycleCommandConfig {
                     command: crate::config::CommandSpec {
                         program: helper.to_string_lossy().into_owned(),
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -6945,7 +7013,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -7203,7 +7271,7 @@ mod tests {
                         args: vec![],
                     },
                     timeout: "2s".into(),
-                    automatic: AutomaticCommandPolicy::Always,
+                    automatic: AutomaticCommandPolicy::WhenTriggered,
                     manual: ManualCommandPolicy::Enabled,
                     verify_command: None,
                     idle_delay: None,
@@ -7262,6 +7330,37 @@ mod tests {
         assert_eq!(status.state, "unavailable");
 
         session.umount_and_join().unwrap();
+    }
+
+    #[test]
+    fn read_error_log_rate_limit_suppresses_repeats_and_reports_count() {
+        let start = std::time::Instant::now();
+        let mut state = ReadErrorLogState::default();
+
+        assert_eq!(state.record_failure_at(start), Some(0));
+        assert_eq!(
+            state.record_failure_at(start + std::time::Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            state.record_failure_at(start + std::time::Duration::from_secs(30)),
+            None
+        );
+        assert_eq!(
+            state.record_failure_at(start + READ_ERROR_LOG_INTERVAL),
+            Some(2)
+        );
+
+        assert_eq!(
+            state.record_failure_at(
+                start + READ_ERROR_LOG_INTERVAL + std::time::Duration::from_secs(1)
+            ),
+            None
+        );
+        assert_eq!(
+            state.record_failure_at(start + READ_ERROR_LOG_INTERVAL * 2),
+            Some(1)
+        );
     }
 
     #[test]

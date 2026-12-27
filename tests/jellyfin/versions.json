@@ -8,7 +8,9 @@
       "port": 18094,
       "compose_project": "jpc-jellyfin-10-7-test",
       "container_name": "jpc-jellyfin-10-7-test",
-      "legacy_auth_statuses": [200],
+      "legacy_auth_statuses": [
+        200
+      ],
       "manual": true,
       "weekly": false
     },
@@ -19,7 +21,9 @@
       "port": 18095,
       "compose_project": "jpc-jellyfin-11-test",
       "container_name": "jpc-jellyfin-11-test",
-      "legacy_auth_statuses": [200],
+      "legacy_auth_statuses": [
+        200
+      ],
       "manual": true,
       "weekly": false
     },
@@ -30,7 +34,9 @@
       "port": 18096,
       "compose_project": "jpc-jellyfin-test",
       "container_name": "jpc-jellyfin-test",
-      "legacy_auth_statuses": [401],
+      "legacy_auth_statuses": [
+        401
+      ],
       "manual": true,
       "weekly": false
     },
@@ -41,9 +47,25 @@
       "port": 18097,
       "compose_project": "jpc-jellyfin-latest-test",
       "container_name": "jpc-jellyfin-latest-test",
-      "legacy_auth_statuses": [200, 401],
+      "legacy_auth_statuses": [
+        200,
+        401
+      ],
       "manual": false,
       "weekly": true
+    },
+    {
+      "id": "12.3",
+      "image": "ghcr.io/jellyfin/jellyfin@sha256:2038fe038ab3876a80f6e7b7e0aef6607b032c7dc0c9b3ad3296d0b2eba3bbb5",
+      "expected_version": "12.3",
+      "port": 18098,
+      "compose_project": "jpc-jellyfin-12-3-0-test",
+      "container_name": "jpc-jellyfin-12-3-0-test",
+      "legacy_auth_statuses": [
+        401
+      ],
+      "manual": true,
+      "weekly": false
     }
   ]
 }

@@ -110,7 +110,7 @@ media mount, or deleted cache content.
 When you add or change an option, behavior, command, or metric:
 
 - Add validation and unit tests (accepted values, rejected values, defaults).
-- Update `README.md` and `config.sample.yaml` (and `status.sample.json` if the
+- Update `README.md`, `config.basic.sample.yaml`, and `config.full.sample.yaml` (and `status.sample.json` if the
   status output changed).
 - Add a line to `CHANGELOG.md` under *Unreleased*, and call out anything that
   can break an existing configuration.

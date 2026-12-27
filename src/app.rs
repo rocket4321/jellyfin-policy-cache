@@ -308,6 +308,20 @@ async fn load_master_library_with_api(
         library.next_up.len()
     );
 
+    let watching_start = std::time::Instant::now();
+    library.currently_watching = api
+        .load_currently_watching()
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not load currently-watching Jellyfin sessions; continuing without playback anchors.");
+            Vec::new()
+        });
+    info!(
+        "Jellyfin currently-watching API: {:?} ({} episodes)",
+        watching_start.elapsed(),
+        library.currently_watching.len()
+    );
+
     Ok(library)
 }
 
@@ -421,7 +435,16 @@ async fn load_master_library_with_retry_and_source(
                     .map_err(|source| ApplicationError::BlockingTask { source })?;
 
                     match snapshot_result {
-                        Ok((library, metadata, master_files)) => {
+                        Ok((mut library, metadata, master_files)) => {
+                            if let Ok(api) = &api_result {
+                                library.currently_watching = api
+                                    .load_currently_watching()
+                                    .await
+                                    .unwrap_or_else(|error| {
+                                        tracing::warn!(%error, "Could not load currently-watching sessions alongside library snapshot.");
+                                        Vec::new()
+                                    });
+                            }
                             info!(
                                 master = %master.id,
                                 library_saved_at = %metadata.library_saved_at,
@@ -484,14 +507,212 @@ async fn load_master_library_with_retry_and_source(
     }
 }
 
+pub(crate) struct MediaInfoRepairContext<'a> {
+    pub(crate) media_info_repair: &'a crate::config::MediaInfoRepairConfig,
+    pub(crate) availability_manager:
+        &'a std::sync::Arc<crate::master_availability::MasterAvailabilityManager>,
+    pub(crate) task_lockout_manager: &'a std::sync::Arc<crate::task_lockout::TaskLockoutManager>,
+    pub(crate) repair_started_at: &'a std::sync::Mutex<Option<std::time::Instant>>,
+    pub(crate) status: &'a std::sync::Arc<tokio::sync::Mutex<crate::status::RuntimeStatus>>,
+    pub(crate) availability_enabled: bool,
+}
+
+pub async fn record_media_info_repair_interrupted(
+    master: &MasterConfig,
+    status: &std::sync::Arc<tokio::sync::Mutex<crate::status::RuntimeStatus>>,
+    started_at: std::time::Instant,
+) {
+    let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let reason = "Shutdown requested during media-info repair.".to_string();
+
+    {
+        let mut guard = status.lock().await;
+        if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id) {
+            master_status
+                .media_info_repair
+                .record_interrupted(duration_ms, reason);
+        }
+    }
+
+    warn!(
+        master = %master.id,
+        duration_ms,
+        "Media-info repair interrupted by shutdown."
+    );
+}
+
+pub async fn repair_master_media_info<F>(
+    master: &MasterConfig,
+    library: &mut MediaLibrary,
+    retry: &LibraryRetryConfig,
+    repair_context: MediaInfoRepairContext<'_>,
+    shutdown: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let MediaInfoRepairContext {
+        media_info_repair,
+        availability_manager,
+        task_lockout_manager,
+        repair_started_at,
+        status,
+        availability_enabled,
+    } = repair_context;
+
+    if !media_info_repair.enabled {
+        return;
+    }
+
+    let unprobed = crate::media_info_repair::unprobed_items(master, library).len();
+    if unprobed == 0 {
+        let report = crate::media_info_repair::RepairReport::default();
+        let mut guard = status.lock().await;
+        if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id) {
+            master_status.media_info_repair.record(&report);
+        }
+        return;
+    }
+
+    let lockout = media_info_repair
+        .min_interval_duration()
+        .unwrap_or_default();
+
+    let mut claim = match task_lockout_manager.try_claim(&master.id, "media-info repair", lockout) {
+        Ok(claim) => claim,
+        Err(block) => {
+            let reason = match block {
+                crate::task_lockout::TaskLockoutBlock::AlreadyRunning => {
+                    "Media-info repair is already running.".to_string()
+                }
+                crate::task_lockout::TaskLockoutBlock::LockedOut(remaining) => format!(
+                    "Media-info repair minimum interval active for another {}.",
+                    crate::format_duration(remaining)
+                ),
+            };
+
+            debug!(
+                master = %master.id,
+                reason = %reason,
+                "Skipping media-info repair because its claim was refused."
+            );
+
+            let report = crate::media_info_repair::RepairReport::skipped(unprobed, reason);
+            let mut guard = status.lock().await;
+            if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id)
+            {
+                master_status.media_info_repair.record(&report);
+            }
+            return;
+        }
+    };
+
+    let requirement = crate::master_gate::MasterRequirement {
+        require_master: media_info_repair.require_master,
+        wake_master: media_info_repair.wake_master,
+    };
+
+    match crate::master_gate::acquire_master_for_operation(
+        availability_manager,
+        availability_enabled,
+        master,
+        "media-info repair",
+        requirement,
+    )
+    .await
+    {
+        Ok(_lease) => {
+            claim.mark_attempted();
+
+            let repair_started = std::time::Instant::now();
+            *repair_started_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(repair_started);
+            crate::history::step_started("media-info repair");
+
+            let repair_result = tokio::select! {
+                report = crate::media_info_repair::repair_unprobed(
+                    master,
+                    media_info_repair,
+                    library,
+                ) => Some(report),
+                _ = shutdown => None,
+            };
+
+            *repair_started_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+            let Some(report) = repair_result else {
+                record_media_info_repair_interrupted(master, status, repair_started).await;
+                return;
+            };
+
+            info!(
+                master = %master.id,
+                status = report.outcome(),
+                timed_out = report.timed_out,
+                duration_ms = report.duration_ms.unwrap_or_else(|| {
+                    u64::try_from(repair_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX)
+                }),
+                "Media-info repair completed."
+            );
+
+            {
+                let mut guard = status.lock().await;
+                if let Some(master_status) =
+                    guard.masters.iter_mut().find(|item| item.id == master.id)
+                {
+                    master_status.media_info_repair.record(&report);
+                }
+            }
+
+            if report.repaired > 0 {
+                match load_master_library_with_retry(master, retry).await {
+                    Ok(reloaded) => *library = reloaded,
+                    Err(error) => warn!(
+                        master = %master.id,
+                        %error,
+                        "Could not reload the library after media-info repair; using the pre-repair library."
+                    ),
+                }
+            }
+        }
+        Err(reason) => {
+            debug!(
+                master = %master.id,
+                %reason,
+                "Skipping media-info repair because the master gate refused the operation."
+            );
+
+            let report = crate::media_info_repair::RepairReport::skipped(unprobed, reason);
+            let mut guard = status.lock().await;
+            if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id)
+            {
+                master_status.media_info_repair.record(&report);
+            }
+        }
+    }
+}
+
 pub async fn refresh_master_library_snapshot(
     master: &MasterConfig,
     snapshot_config: &crate::config::LibrarySnapshotConfig,
     retry: &LibraryRetryConfig,
     scan_master_inventory: bool,
     master_lease: Option<crate::staging::MasterLeaseGuard>,
+    repair_context: MediaInfoRepairContext<'_>,
 ) -> Result<LibrarySnapshotRefreshResult, ApplicationError> {
-    let library = load_master_library_with_retry(master, retry).await?;
+    let mut library = load_master_library_with_retry(master, retry).await?;
+
+    repair_master_media_info(
+        master,
+        &mut library,
+        retry,
+        repair_context,
+        std::future::pending::<()>(),
+    )
+    .await;
 
     if !snapshot_config.enabled {
         return Ok(LibrarySnapshotRefreshResult {
@@ -1073,6 +1294,7 @@ impl CacheOperations<'_> {
 
         let cache_ranks = self.build_cache_rank_map(&selections);
         let population_start = std::time::Instant::now();
+        crate::history::add_copies(0, 0);
         let mut pre_existing_files = 0usize;
         let mut failed_files = 0usize;
         let mut copied_files = 0usize;
@@ -1101,6 +1323,7 @@ impl CacheOperations<'_> {
 
             let Some(master) = self.masters.get(&selection.master_id) else {
                 failed_files += 1;
+                crate::history::add_copies(0, 1);
                 warn!(
                     "Skipped: {} (unknown master {})",
                     item.path, selection.master_id
@@ -1111,6 +1334,7 @@ impl CacheOperations<'_> {
             let Some(relative) = master.cache_relative_path(std::path::Path::new(&item.path))
             else {
                 failed_files += 1;
+                crate::history::add_copies(0, 1);
                 warn!("Skipped: {} (no relative cache path)", item.path);
                 continue;
             };
@@ -1164,6 +1388,7 @@ impl CacheOperations<'_> {
 
             let Some(master) = self.masters.get(&selection.master_id) else {
                 failed_files += 1;
+                crate::history::add_copies(0, 1);
                 warn!(
                     "Skipped: {} (unknown master {})",
                     item.path, selection.master_id
@@ -1173,6 +1398,7 @@ impl CacheOperations<'_> {
 
             let Some(source) = master.resolve_local_path(std::path::Path::new(&item.path)) else {
                 failed_files += 1;
+                crate::history::add_copies(0, 1);
                 warn!(
                     "Skipped: {} (no path mapping; master={})",
                     item.path, selection.master_id
@@ -1184,6 +1410,7 @@ impl CacheOperations<'_> {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     failed_files += 1;
+                    crate::history::add_copies(0, 1);
                     warn!(
                         "Skipped: {} (resolved path: {}; metadata error: {})",
                         item.path,
@@ -1196,6 +1423,7 @@ impl CacheOperations<'_> {
 
             if !metadata.is_file() {
                 failed_files += 1;
+                crate::history::add_copies(0, 1);
                 warn!(
                     "Skipped: {} (resolved path: {}; not a regular file)",
                     item.path,
@@ -1227,6 +1455,7 @@ impl CacheOperations<'_> {
                 }
                 Ok(CacheItemOutcome::Copied { size, elapsed }) => {
                     copied_files += 1;
+                    crate::history::add_copies(1, 0);
                     copied_bytes += size;
                     copied_time += elapsed;
 
@@ -1247,6 +1476,7 @@ impl CacheOperations<'_> {
                         return Err(error);
                     }
                     failed_files += 1;
+                    crate::history::add_copies(0, 1);
                     warn!(
                         "Cache '{}' failed for '{}': {}",
                         tier.config.id, item.path, error
@@ -2819,8 +3049,8 @@ mod tests {
     };
     use crate::config::{
         CacheConfig, Config, Filter, JellyfinConfig, LibraryRetryConfig, LibrarySnapshotConfig,
-        MasterConfig, MasterType, PathMapping, RefreshConfig, Rule, RuleType, ViewConfig,
-        ViewLimits,
+        MasterConfig, MasterType, PathMapping, PlaybackGateConfig, RefreshConfig, Rule, RuleType,
+        ViewConfig, ViewLimits,
     };
     use crate::jellyfin::{MediaItem, MediaLibrary, MediaType};
 
@@ -3303,6 +3533,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         crate::library_snapshot::save(
@@ -3411,6 +3642,7 @@ mod tests {
             }),
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "existing".to_string(),
                 rule_type: RuleType::Pinned,
@@ -3445,6 +3677,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -3476,6 +3709,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -3586,6 +3820,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "primary".to_string(),
                 rule_type: RuleType::Pinned,
@@ -3626,6 +3861,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "secondary".to_string(),
                 rule_type: RuleType::Pinned,
@@ -3654,6 +3890,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -3704,6 +3941,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -4008,6 +4246,7 @@ mod tests {
         let replacement_library = MediaLibrary {
             items: Vec::new(),
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let result = application.update_library(replacement_library);
@@ -4164,6 +4403,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "pinned".to_string(),
                 rule_type: RuleType::Pinned,
@@ -4196,6 +4436,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4263,6 +4504,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -4400,6 +4642,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![Rule {
                     name: "primary".to_string(),
                     rule_type: RuleType::Pinned,
@@ -4427,6 +4670,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4458,6 +4702,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -4571,6 +4816,7 @@ mod tests {
                 }),
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![
                     Rule {
                         name: "low".to_string(),
@@ -4622,6 +4868,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4672,6 +4919,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -4799,12 +5047,14 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![make_rule("incoming_a", 100), make_rule("incoming_b", 90)],
             }],
             reflections: Vec::new(),
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -4843,6 +5093,7 @@ mod tests {
                 make_item("incoming_b"),
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -4989,6 +5240,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![
                     make_rule("high", 100),
                     make_rule("medium", 50),
@@ -4999,6 +5251,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5036,6 +5289,7 @@ mod tests {
                 make_item("low", b"low-content".len() as u64),
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -5171,6 +5425,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![Rule {
                     name: "pinned_movie".to_string(),
                     rule_type: RuleType::Pinned,
@@ -5198,6 +5453,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5229,6 +5485,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -5410,6 +5667,7 @@ mod tests {
                     limits: None,
                     uid: 1000,
                     gid: 1000,
+                    playback_gate: PlaybackGateConfig::default(),
                     rules: vec![Rule {
                         name: "pinned_movie".to_string(),
                         rule_type: RuleType::Pinned,
@@ -5437,6 +5695,7 @@ mod tests {
                 refresh: RefreshConfig {
                     read_trigger: crate::config::ReadTrigger::Disabled,
                     playback_episode_refresh_threshold: 0,
+                    jellyfin_library_scan: Default::default(),
                     interval: "1h".to_string(),
                     lockout: "1m".to_string(),
                     read_delay: "0s".to_string(),
@@ -5467,6 +5726,7 @@ mod tests {
                     play_count: 0,
                 }],
                 next_up: Vec::new(),
+                currently_watching: Vec::new(),
             };
 
             let mut master_libraries = std::collections::HashMap::new();
@@ -5607,6 +5867,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![
                     Rule {
                         name: "existing".to_string(),
@@ -5658,6 +5919,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5708,6 +5970,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -5837,6 +6100,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![Rule {
                     name: "incoming".to_string(),
                     rule_type: RuleType::Pinned,
@@ -5864,6 +6128,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -5895,6 +6160,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -6009,6 +6275,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![],
         };
 
@@ -6022,6 +6289,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6072,6 +6340,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -6258,6 +6527,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![Rule {
                     name: "existing".to_string(),
                     rule_type: RuleType::Pinned,
@@ -6285,6 +6555,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6316,6 +6587,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -6441,6 +6713,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![
                     Rule {
                         name: "existing".to_string(),
@@ -6492,6 +6765,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6542,6 +6816,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -6648,6 +6923,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![Rule {
                     name: "primary".to_string(),
                     rule_type: RuleType::Pinned,
@@ -6675,6 +6951,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6706,6 +6983,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -6816,6 +7094,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "pinned".to_string(),
                 rule_type: RuleType::Pinned,
@@ -6844,6 +7123,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -6875,6 +7155,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -6977,6 +7258,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "pinned".to_string(),
                 rule_type: RuleType::Pinned,
@@ -7005,6 +7287,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -7036,6 +7319,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -7183,6 +7467,7 @@ mod tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![Rule {
                     name: "primary".to_string(),
                     rule_type: RuleType::Pinned,
@@ -7210,6 +7495,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -7260,6 +7546,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();
@@ -7377,6 +7664,7 @@ mod tests {
                     limits: None,
                     uid: 1000,
                     gid: 1000,
+                    playback_gate: PlaybackGateConfig::default(),
                     rules: vec![Rule {
                         name: "movie-a".to_string(),
                         rule_type: RuleType::Pinned,
@@ -7410,6 +7698,7 @@ mod tests {
                     limits: None,
                     uid: 1000,
                     gid: 1000,
+                    playback_gate: PlaybackGateConfig::default(),
                     rules: vec![Rule {
                         name: "movie-b".to_string(),
                         rule_type: RuleType::Pinned,
@@ -7432,6 +7721,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -7463,6 +7753,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let library_b = MediaLibrary {
@@ -7484,6 +7775,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = std::collections::HashMap::new();

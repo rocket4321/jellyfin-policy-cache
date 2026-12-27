@@ -296,6 +296,15 @@ impl<'a> SelectionEngine<'a> {
         rules: &[Rule],
         filters: &[CompiledFilter],
     ) -> Vec<SelectedMedia> {
+        self.select_compiled_with_currently_watching(rules, filters, None)
+    }
+
+    pub(crate) fn select_compiled_with_currently_watching(
+        &self,
+        rules: &[Rule],
+        filters: &[CompiledFilter],
+        current_anchors: Option<&[MediaItem]>,
+    ) -> Vec<SelectedMedia> {
         if rules.len() != filters.len() {
             tracing::error!(
                 rules = rules.len(),
@@ -334,6 +343,16 @@ impl<'a> SelectionEngine<'a> {
                     self.select_episode_window(
                         rule,
                         rule_order,
+                        &self.library.next_up,
+                        &mut selected,
+                        &mut selected_positions,
+                    );
+                }
+                RuleType::CurrentlyWatching => {
+                    self.select_episode_window(
+                        rule,
+                        rule_order,
+                        current_anchors.unwrap_or(&self.library.currently_watching),
                         &mut selected,
                         &mut selected_positions,
                     );
@@ -590,6 +609,7 @@ impl<'a> SelectionEngine<'a> {
         &self,
         rule: &Rule,
         rule_order: usize,
+        anchors: &[MediaItem],
         selected: &mut Vec<SelectedMedia>,
         selected_positions: &mut HashMap<String, usize>,
     ) {
@@ -616,14 +636,16 @@ impl<'a> SelectionEngine<'a> {
         }
 
         for episodes in episodes_by_series.values_mut() {
-            episodes
-                .sort_by_key(|item| (item.season_number.unwrap(), item.episode_number.unwrap()));
+            episodes.sort_by_key(|item| (item.season_number, item.episode_number));
         }
 
         let mut item_order = 0;
 
-        for next_up in &self.library.next_up {
-            let Some(series_id) = next_up.series_id.as_deref() else {
+        for anchor in anchors {
+            if anchor.item_type != MediaType::Episode {
+                continue;
+            }
+            let Some(series_id) = anchor.series_id.as_deref() else {
                 continue;
             };
 
@@ -631,21 +653,24 @@ impl<'a> SelectionEngine<'a> {
                 continue;
             };
 
-            let Some(next_up_index) = episodes.iter().position(|item| item.id == next_up.id) else {
+            let Some(anchor_index) = episodes.iter().position(|item| item.id == anchor.id) else {
                 continue;
             };
 
-            let start = next_up_index.saturating_sub(behind);
-            let end = next_up_index
+            let start = anchor_index.saturating_sub(behind);
+            let end = anchor_index
                 .saturating_add(ahead)
                 .saturating_add(1)
                 .min(episodes.len());
 
             for item in &episodes[start..end] {
+                // A configured limit may trim the surrounding window, but it
+                // must never discard a valid Next Up or playback anchor.
                 if let Some(limit) = rule.limit
                     && item_order >= limit
+                    && item.id != anchor.id
                 {
-                    return;
+                    continue;
                 }
 
                 add_selection(
@@ -799,68 +824,64 @@ fn series_key(item: &MediaItem) -> String {
         .unwrap_or_else(|| item.id.clone())
 }
 
-/// Counts selected episodes in the playing episode's series from that
-/// episode onward, including the playing episode itself.
-///
-/// Returns None when the playing episode is not selected or the metadata
-/// needed to establish the series/episode ordering is unavailable.
-#[cfg(test)]
-pub(crate) fn selected_series_episodes_remaining(
-    library: &MediaLibrary,
-    selected: &[SelectedMedia],
-    playing_item_id: &str,
-) -> Option<usize> {
-    let index = MediaLibraryIndex::new(library);
-    selected_series_episodes_remaining_indexed(library, &index, selected, playing_item_id)
+/// One view's library and current selection, used to measure how far ahead
+/// of the playing episode the selections reach.
+pub(crate) struct ViewSelection<'a> {
+    pub library: &'a MediaLibrary,
+    pub index: &'a MediaLibraryIndex,
+    pub selected: &'a [SelectedMedia],
 }
 
-pub(crate) fn selected_series_episodes_remaining_indexed(
-    library: &MediaLibrary,
-    index: &MediaLibraryIndex,
-    selected: &[SelectedMedia],
+/// Season and episode position, excluding specials and unnumbered items.
+fn episode_position(item: &MediaItem) -> Option<(i32, i32)> {
+    if item.item_type != MediaType::Episode {
+        return None;
+    }
+    let season = item.season_number.filter(|number| *number > 0)?;
+    let episode = item.episode_number.filter(|number| *number > 0)?;
+    Some((season, episode))
+}
+
+/// Counts consecutive selected episodes in the playing episode's series,
+/// starting with the playing episode, across the selections of all `views`.
+///
+/// Counting follows library order by season and episode and stops at the first
+/// episode that no view selects. Watch status is ignored. Specials and
+/// unnumbered episodes are skipped. The playing item itself must be selected,
+/// while a later position is covered by any selected version of that episode.
+///
+/// Returns `Some(0)` when the playing episode is not selected, and `None` when
+/// no view's library knows it as a numbered episode.
+pub(crate) fn consecutive_selected_episodes(
+    views: &[ViewSelection<'_>],
     playing_item_id: &str,
 ) -> Option<usize> {
-    let playing_is_selected = selected
+    let (position, series) = views.iter().find_map(|view| {
+        let item = view.index.get(view.library, playing_item_id)?;
+        Some((episode_position(item)?, series_key(item)))
+    })?;
+
+    let selected_ids: std::collections::HashSet<&str> = views
         .iter()
-        .any(|item| item.item_id == playing_item_id && item.item_type == MediaType::Episode);
-    if !playing_is_selected {
-        return None;
+        .flat_map(|view| view.selected.iter())
+        .map(|selected| selected.item_id.as_str())
+        .collect();
+
+    if !selected_ids.contains(playing_item_id) {
+        return Some(0);
     }
 
-    let playing = index.get(library, playing_item_id)?;
-    if playing.item_type != MediaType::Episode {
-        return None;
-    }
-
-    let playing_position = (playing.season_number?, playing.episode_number?);
-    let playing_series = series_key(playing);
-    let mut remaining = 0usize;
-
-    for selected_item in selected {
-        if selected_item.item_type != MediaType::Episode {
-            continue;
-        }
-
-        let Some(item) = index.get(library, &selected_item.item_id) else {
+    let mut later = std::collections::BTreeMap::<(i32, i32), bool>::new();
+    for item in views.iter().flat_map(|view| view.library.items.iter()) {
+        let Some(candidate) = episode_position(item) else {
             continue;
         };
-        if item.item_type != MediaType::Episode || series_key(item) != playing_series {
-            continue;
-        }
-
-        let (Some(season_number), Some(episode_number)) = (item.season_number, item.episode_number)
-        else {
-            // An unnumbered special or episode must not invalidate the
-            // remaining count for the rest of the selected series.
-            continue;
-        };
-        let position = (season_number, episode_number);
-        if position >= playing_position {
-            remaining += 1;
+        if candidate > position && series_key(item) == series {
+            *later.entry(candidate).or_default() |= selected_ids.contains(item.id.as_str());
         }
     }
 
-    Some(remaining)
+    Some(1 + later.values().take_while(|selected| **selected).count())
 }
 
 fn add_selection(
@@ -1166,6 +1187,7 @@ mod tests {
         let library = MediaLibrary {
             items: vec![movie, series],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let rule = Rule {
@@ -1226,11 +1248,13 @@ mod tests {
         let library_a = MediaLibrary {
             items: vec![movie_a.clone(), movie_b.clone(), movie_c.clone()],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let library_b = MediaLibrary {
             items: vec![movie_c, movie_a, movie_b],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let selected_a = SelectionEngine::new(&library_a).select(std::slice::from_ref(&rule));
@@ -1283,11 +1307,13 @@ mod tests {
         let library_a = MediaLibrary {
             items: vec![movie_a.clone(), movie_b.clone(), movie_c.clone()],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let library_b = MediaLibrary {
             items: vec![movie_c, movie_a, movie_b],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let selected_a = SelectionEngine::new(&library_a).select(std::slice::from_ref(&rule));
@@ -1319,6 +1345,7 @@ mod tests {
         let library = MediaLibrary {
             items: vec![movie_a, movie_b],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let rules = vec![Rule {
@@ -1380,11 +1407,13 @@ mod tests {
         let library_before = MediaLibrary {
             items: vec![movie_a.clone(), movie_b.clone()],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let library_after = MediaLibrary {
             items: vec![movie_a, movie_b, new_movie],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let selected_before =
@@ -1457,6 +1486,7 @@ mod tests {
         MediaLibrary {
             items,
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         }
     }
 
@@ -1551,6 +1581,7 @@ mod tests {
                 test_media_item("s1e1", Some("series"), Some(1), Some(1)),
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         assert_eq!(
@@ -1570,6 +1601,7 @@ mod tests {
                 test_media_item("special", Some("series"), Some(0), Some(1)),
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         assert_eq!(
@@ -1605,6 +1637,7 @@ mod tests {
                 test_media_item("s2e2", Some("series"), Some(2), Some(2)),
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let rule = season_rule(
@@ -1656,6 +1689,7 @@ mod tests {
                 test_media_item("s2e1", Some("series"), Some(2), Some(1)),
             ],
             next_up: vec![],
+            currently_watching: Vec::new(),
         };
 
         let rule = season_rule(
@@ -1704,6 +1738,7 @@ mod tests {
                 episode_3.clone(),
             ],
             next_up: vec![episode_3.clone()],
+            currently_watching: Vec::new(),
         };
 
         let library_next_up_4 = MediaLibrary {
@@ -1715,6 +1750,7 @@ mod tests {
                 episode_3,
             ],
             next_up: vec![episode_4],
+            currently_watching: Vec::new(),
         };
 
         let selected_next_up_3 =
@@ -1738,6 +1774,53 @@ mod tests {
     }
 
     #[test]
+    fn currently_watching_covers_every_anchor_in_the_same_series() {
+        let episodes: Vec<_> = (1..=8)
+            .map(|number| {
+                test_media_item(
+                    &format!("episode-{number}"),
+                    Some("series-a"),
+                    Some(1),
+                    Some(number),
+                )
+            })
+            .collect();
+        let library = MediaLibrary {
+            items: episodes.clone(),
+            next_up: vec![],
+            currently_watching: vec![episodes[1].clone(), episodes[5].clone()],
+        };
+        let rule = Rule {
+            name: "watching".to_string(),
+            rule_type: RuleType::CurrentlyWatching,
+            priority: 10,
+            filter: None,
+            sort: None,
+            episode_sort: None,
+            series_sort: None,
+            limit: None,
+            behind: Some(1),
+            ahead: Some(1),
+            ids: None,
+            seasons: None,
+            limit_series: None,
+            limit_per_series: None,
+        };
+
+        assert_eq!(
+            selected_ids(&library, &rule),
+            vec![
+                "episode-1",
+                "episode-2",
+                "episode-3",
+                "episode-5",
+                "episode-6",
+                "episode-7"
+            ]
+        );
+    }
+
+    #[test]
     fn episode_window_always_includes_next_up_episode() {
         let episode_1 = test_media_item("episode-1", Some("series-a"), Some(1), Some(1));
         let episode_2 = test_media_item("episode-2", Some("series-a"), Some(1), Some(2));
@@ -1754,6 +1837,7 @@ mod tests {
                 episode_3,
             ],
             next_up: vec![episode_4],
+            currently_watching: Vec::new(),
         };
 
         let mut rule = Rule {
@@ -1794,6 +1878,7 @@ mod tests {
         let library = MediaLibrary {
             items: vec![movie_a, movie_b],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let rule = Rule {
@@ -1832,140 +1917,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selected_series_episodes_remaining_counts_from_playing_episode_inclusive() {
-        let items: Vec<_> = (1..=10)
-            .map(|episode| {
-                test_media_item(
-                    &format!("episode-{episode}"),
-                    Some("show"),
-                    Some(1),
-                    Some(episode),
-                )
+    fn count(library: &MediaLibrary, selections: &[&[&str]], playing: &str) -> Option<usize> {
+        let index = MediaLibraryIndex::new(library);
+        let selected: Vec<Vec<SelectedMedia>> = selections
+            .iter()
+            .map(|ids| ids.iter().copied().map(selected_episode).collect())
+            .collect();
+        let views: Vec<ViewSelection<'_>> = selected
+            .iter()
+            .map(|selected| ViewSelection {
+                library,
+                index: &index,
+                selected,
             })
             .collect();
-        let library = MediaLibrary {
-            items,
-            next_up: Vec::new(),
-        };
-        let selected: Vec<_> = (1..=10)
-            .map(|episode| selected_episode(&format!("episode-{episode}")))
-            .collect();
+        consecutive_selected_episodes(&views, playing)
+    }
 
-        for (playing, expected) in [(7, 4), (8, 3), (9, 2), (10, 1)] {
-            assert_eq!(
-                selected_series_episodes_remaining(
-                    &library,
-                    &selected,
-                    &format!("episode-{playing}"),
-                ),
-                Some(expected),
-                "playing episode {playing}",
-            );
+    fn episodes(items: &[(&str, &str, i32, i32)]) -> MediaLibrary {
+        MediaLibrary {
+            items: items
+                .iter()
+                .map(|(id, series, season, episode)| {
+                    test_media_item(id, Some(series), Some(*season), Some(*episode))
+                })
+                .collect(),
+            next_up: Vec::new(),
+            currently_watching: Vec::new(),
         }
     }
 
     #[test]
-    fn selected_series_episodes_remaining_counts_actual_entries_across_gaps() {
-        let library = MediaLibrary {
-            items: vec![
-                test_media_item("episode-1", Some("show"), Some(1), Some(1)),
-                test_media_item("episode-3", Some("show"), Some(1), Some(3)),
-                test_media_item("episode-7", Some("show"), Some(1), Some(7)),
-                test_media_item("episode-10", Some("show"), Some(1), Some(10)),
-            ],
-            next_up: Vec::new(),
-        };
-        let selected = ["episode-1", "episode-3", "episode-7", "episode-10"]
-            .into_iter()
-            .map(selected_episode)
-            .collect::<Vec<_>>();
+    fn consecutive_episodes_stop_at_the_first_unselected_one() {
+        let library = episodes(&[
+            ("e1", "show", 1, 1),
+            ("e2", "show", 1, 2),
+            ("e3", "show", 1, 3),
+            ("e4", "show", 1, 4),
+            ("e5", "show", 1, 5),
+        ]);
+        assert_eq!(count(&library, &[&["e1", "e2", "e3", "e5"]], "e2"), Some(2));
+    }
 
+    #[test]
+    fn consecutive_episodes_ignore_watch_status() {
+        let mut library = episodes(&[("e1", "show", 1, 1), ("e2", "show", 1, 2)]);
+        for item in &mut library.items {
+            item.played = true;
+        }
+        assert_eq!(count(&library, &[&["e1", "e2"]], "e1"), Some(2));
+    }
+
+    #[test]
+    fn consecutive_episodes_are_zero_when_the_playing_one_is_not_selected() {
+        let library = episodes(&[("e1", "show", 1, 1), ("e2", "show", 1, 2)]);
+        assert_eq!(count(&library, &[&["e2"]], "e1"), Some(0));
+    }
+
+    #[test]
+    fn consecutive_episodes_combine_views_and_ignore_views_without_the_series() {
+        let library = episodes(&[
+            ("e1", "show", 1, 1),
+            ("e2", "show", 1, 2),
+            ("other", "another", 1, 1),
+        ]);
         assert_eq!(
-            selected_series_episodes_remaining(&library, &selected, "episode-7"),
-            Some(2),
+            count(&library, &[&["other"], &["e1"], &["e2"], &[]], "e1"),
+            Some(2)
         );
     }
 
     #[test]
-    fn selected_series_episodes_remaining_skips_episodes_without_numbering() {
-        let library = MediaLibrary {
-            items: vec![
-                test_media_item("episode-1", Some("show"), Some(1), Some(1)),
-                test_media_item("special", Some("show"), None, None),
-                test_media_item("episode-3", Some("show"), Some(1), Some(3)),
-            ],
-            next_up: Vec::new(),
-        };
-        let selected = ["episode-1", "special", "episode-3"]
-            .into_iter()
-            .map(selected_episode)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            selected_series_episodes_remaining(&library, &selected, "episode-1"),
-            Some(2),
-            "the unnumbered special should be skipped, not invalidate the series count",
-        );
+    fn consecutive_episodes_span_seasons_and_exclude_other_series() {
+        let library = episodes(&[
+            ("s2e1", "show", 2, 1),
+            ("s1e1", "show", 1, 1),
+            ("special", "show", 0, 1),
+            ("other", "another", 1, 2),
+        ]);
+        assert_eq!(count(&library, &[&["s1e1", "s2e1"]], "s1e1"), Some(2));
     }
 
     #[test]
-    fn selected_series_episodes_remaining_spans_seasons_and_excludes_other_series() {
-        let library = MediaLibrary {
-            items: vec![
-                test_media_item("show-s1e10", Some("show"), Some(1), Some(10)),
-                test_media_item("show-s2e1", Some("show"), Some(2), Some(1)),
-                test_media_item("show-s2e2", Some("show"), Some(2), Some(2)),
-                test_media_item("other-s2e1", Some("other-show"), Some(2), Some(1)),
-            ],
-            next_up: Vec::new(),
-        };
-        let selected = ["show-s1e10", "show-s2e1", "show-s2e2", "other-s2e1"]
-            .into_iter()
-            .map(selected_episode)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            selected_series_episodes_remaining(&library, &selected, "show-s1e10"),
-            Some(3),
-        );
+    fn consecutive_episodes_accept_any_selected_version_of_a_later_episode() {
+        let library = episodes(&[
+            ("e1", "show", 1, 1),
+            ("e2-hd", "show", 1, 2),
+            ("e2-4k", "show", 1, 2),
+        ]);
+        assert_eq!(count(&library, &[&["e1", "e2-4k"]], "e1"), Some(2));
     }
 
     #[test]
-    fn selected_series_episodes_remaining_requires_playing_episode_to_be_selected() {
-        let library = MediaLibrary {
-            items: vec![test_media_item("episode-1", Some("show"), Some(1), Some(1))],
-            next_up: Vec::new(),
-        };
-
-        assert_eq!(
-            selected_series_episodes_remaining(&library, &[], "episode-1"),
-            None,
-        );
-    }
-
-    #[test]
-    fn selected_series_episodes_remaining_skips_other_episodes_without_order_metadata() {
-        let library = MediaLibrary {
-            items: vec![
-                test_media_item("episode-1", Some("show"), Some(1), Some(1)),
-                test_media_item("episode-2", Some("show"), None, Some(2)),
-            ],
-            next_up: Vec::new(),
-        };
-        let selected = vec![selected_episode("episode-1"), selected_episode("episode-2")];
-
-        assert_eq!(
-            selected_series_episodes_remaining(&library, &selected, "episode-1"),
-            Some(1),
-            "an unnumbered later episode should not invalidate the count",
-        );
-
-        assert_eq!(
-            selected_series_episodes_remaining(&library, &selected, "episode-2"),
-            None,
-            "the playing episode still requires season and episode numbering",
-        );
+    fn consecutive_episodes_are_unknown_for_specials_and_missing_items() {
+        let library = episodes(&[("special", "show", 0, 1)]);
+        assert_eq!(count(&library, &[&["special"]], "special"), None);
+        assert_eq!(count(&library, &[&[]], "missing"), None);
     }
 }
 

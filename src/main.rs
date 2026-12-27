@@ -3,12 +3,16 @@ mod cache;
 mod cache_shared;
 mod config;
 mod filesystem;
+mod history;
 mod io_stats;
 mod jellyfin;
 #[cfg(test)]
 mod jellyfin_test_support;
 mod library_snapshot;
+mod log_control;
 mod master_availability;
+mod master_gate;
+mod media_info_repair;
 mod metrics;
 mod mount_check;
 mod namespace_snapshot;
@@ -17,6 +21,7 @@ mod runtime;
 mod selection;
 mod staging;
 mod status;
+mod task_lockout;
 
 use clap::Parser;
 use config::Config;
@@ -278,9 +283,17 @@ mod playback_poll_interval_tests {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RefreshOrigin {
+    Manual,
+    Scheduled,
+    ReadActivity,
+}
+
 enum RefreshRequest {
     CacheReconcile { force: bool },
-    Manual { force: bool },
+    Manual { force: bool, origin: RefreshOrigin },
+    PlaybackEpisodeThreshold { master_ids: Vec<String> },
     MaintainCache,
     ReloadWhatIf { config_path: std::path::PathBuf },
     ReloadFull { apply: bool, force: bool },
@@ -292,12 +305,14 @@ struct LibrarySnapshotRefresh {
     master_id: String,
     library: jellyfin::MediaLibrary,
     started_at: std::time::Instant,
+    operation: Option<history::Operation>,
 }
 
 struct AutoRefreshRequest {
     master: config::MasterConfig,
     snapshot_config: config::LibrarySnapshotConfig,
     retry_config: config::LibraryRetryConfig,
+    jellyfin_library_scan_config: config::JellyfinLibraryScanConfig,
     lease: staging::MasterLeaseGuard,
     retry_token: Arc<()>,
 }
@@ -408,42 +423,70 @@ impl RefreshState {
 fn init_logging(
     log_file: Option<&std::path::Path>,
     log_level: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Arc<log_control::LogControl>, Box<dyn std::error::Error>> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{Layer, reload};
 
-    let filter = tracing_subscriber::EnvFilter::new(format!("jellyfin_policy_cache={log_level}"));
+    let level: tracing::level_filters::LevelFilter = log_level
+        .parse()
+        .map_err(|error| format!("invalid --log-level '{log_level}': {error}"))?;
 
-    let stderr_layer = tracing_subscriber::fmt::layer()
+    // Each sink has its own reloadable level filter so the status socket can
+    // change either one while the process runs.
+    let (console_filter, console_handle) = reload::Layer::new(log_control::app_targets(level));
+    let console_layer = tracing_subscriber::fmt::layer()
         .without_time()
         .with_target(false)
         .with_level(false)
-        .with_writer(std::io::stderr);
+        .with_writer(std::io::stderr)
+        .with_filter(console_filter);
 
-    let subscriber = tracing_subscriber::registry()
-        .with(filter)
-        .with(stderr_layer);
+    let mut file_setter: Option<log_control::LevelSetter> = None;
+    let file_layer = match log_file {
+        Some(path) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            let (file_filter, file_handle) = reload::Layer::new(log_control::app_targets(level));
+            file_setter = Some(Box::new(move |new_level| {
+                file_handle
+                    .reload(log_control::app_targets(new_level))
+                    .map_err(|error| error.to_string())
+            }));
+            Some(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(file)
+                    .with_filter(file_filter),
+            )
+        }
+        None => None,
+    };
 
-    if let Some(path) = log_file {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+    tracing_subscriber::registry()
+        .with(console_layer)
+        .with(file_layer)
+        .init();
 
-        let file_layer = tracing_subscriber::fmt::layer().with_writer(file);
+    let console_setter: log_control::LevelSetter = Box::new(move |new_level| {
+        console_handle
+            .reload(log_control::app_targets(new_level))
+            .map_err(|error| error.to_string())
+    });
 
-        subscriber.with(file_layer).init();
-    } else {
-        subscriber.init();
-    }
-
-    Ok(())
+    Ok(Arc::new(log_control::LogControl::new(
+        console_setter,
+        level,
+        file_setter,
+        level,
+    )))
 }
 fn effective_uid() -> libc::uid_t {
     // SAFETY: geteuid() has no preconditions and does not dereference pointers.
     unsafe { libc::geteuid() }
 }
-fn format_duration(duration: std::time::Duration) -> String {
+pub(crate) fn format_duration(duration: std::time::Duration) -> String {
     let seconds = duration.as_secs();
 
     if seconds < 60 {
@@ -502,6 +545,7 @@ struct StatusServerContext {
     manual_refresh_notify_tx: tokio::sync::watch::Sender<u64>,
     refresh_state: Arc<Mutex<RefreshState>>,
     availability: Arc<master_availability::MasterAvailabilityManager>,
+    log_control: Option<Arc<log_control::LogControl>>,
 }
 
 async fn run_status_server(listener: tokio::net::UnixListener, context: StatusServerContext) {
@@ -513,6 +557,7 @@ async fn run_status_server(listener: tokio::net::UnixListener, context: StatusSe
         manual_refresh_notify_tx,
         refresh_state,
         availability,
+        log_control,
     } = context;
 
     use tokio::io::AsyncWriteExt;
@@ -535,11 +580,17 @@ Status socket commands:
   reload what-if PATH  Preview reload using a specified config
   reload full          Apply a full reload
   reload full force    Apply a forced full reload
+  history [key=value]  Recent operations: format= count= event= status= trigger= since=
   availability status  Show master availability states
   master wake <id>     Run wake action and verify readiness
   master online <id>   Test readiness; mark online if ready
   master offline <id>  Mark a master manually offline
   master shutdown <id> Run shutdown action and verify offline state
+  log level            Show the console and file log levels
+  log level <level> [console|file|all] [duration]
+                       Change a log level at runtime; duration reverts it
+  log level reset [console|file|all]
+                       Return to the startup level
 
 Commands are newline-terminated; each connection handles one request.
 ";
@@ -614,6 +665,29 @@ Commands are newline-terminated; each connection handles one request.
             }
         };
 
+        if let Some(parsed) = log_control::parse_log_command(request) {
+            let response = match (parsed, log_control.as_ref()) {
+                (Err(message), _) => format!("{message}\n"),
+                (Ok(_), None) => "log control is not available\n".to_string(),
+                (Ok(command), Some(control)) => control.execute(command),
+            };
+            if let Err(error) = writer.write_all(response.as_bytes()).await {
+                debug!("Failed to send log level response: {error}");
+            }
+            continue;
+        }
+
+        if let Some(parsed) = history::parse_command(request) {
+            let response = match parsed {
+                Ok(query) => history::global().respond(&query),
+                Err(message) => format!("{message}\n"),
+            };
+            if let Err(error) = writer.write_all(response.as_bytes()).await {
+                debug!("Failed to send history response: {error}");
+            }
+            continue;
+        }
+
         if request == "help" {
             if let Err(error) = writer.write_all(STATUS_SOCKET_HELP.as_bytes()).await {
                 debug!("Failed to send status socket help: {error}");
@@ -652,6 +726,11 @@ Commands are newline-terminated; each connection handles one request.
                     })
                     .is_err()
                 {
+                    history::global().record_skipped(
+                        history::Event::Refresh,
+                        history::Trigger::Socket,
+                        "request queue is full",
+                    );
                     if let Err(error) = writer
                         .write_all(b"reflection refresh request queue is full\n")
                         .await
@@ -684,6 +763,12 @@ Commands are newline-terminated; each connection handles one request.
                     format_duration(active_for)
                 );
 
+                history::global().record_skipped(
+                    history::Event::Refresh,
+                    history::Trigger::Socket,
+                    "refresh already active",
+                );
+
                 if let Err(error) = writer.write_all(message.as_bytes()).await {
                     debug!("Failed to send refresh response: {error}");
                 }
@@ -695,6 +780,12 @@ Commands are newline-terminated; each connection handles one request.
                 let message = format!(
                     "refresh request ignored: refresh lockout active ({} remaining)\n",
                     format_duration(remaining)
+                );
+
+                history::global().record_skipped(
+                    history::Event::Refresh,
+                    history::Trigger::Socket,
+                    "refresh lockout active",
                 );
 
                 if let Err(error) = writer.write_all(message.as_bytes()).await {
@@ -711,12 +802,20 @@ Commands are newline-terminated; each connection handles one request.
             info!("Manual refresh request received from socket.");
 
             if refresh_tx
-                .try_send(RefreshRequest::Manual { force })
+                .try_send(RefreshRequest::Manual {
+                    force,
+                    origin: RefreshOrigin::Manual,
+                })
                 .is_err()
             {
                 let mut state = refresh_state.lock().await;
                 state.active_since = None;
 
+                history::global().record_skipped(
+                    history::Event::Refresh,
+                    history::Trigger::Socket,
+                    "request queue is full",
+                );
                 if let Err(error) = writer.write_all(b"refresh request queue is full\n").await {
                     debug!("Failed to send refresh response: {error}");
                 }
@@ -807,6 +906,11 @@ Commands are newline-terminated; each connection handles one request.
             info!("Manual cache validation request received from socket.");
 
             if refresh_tx.try_send(RefreshRequest::ValidateCache).is_err() {
+                history::global().record_skipped(
+                    history::Event::Validate,
+                    history::Trigger::Socket,
+                    "request queue is full",
+                );
                 if let Err(error) = writer
                     .write_all(b"cache validation request queue is full\n")
                     .await
@@ -853,6 +957,11 @@ Commands are newline-terminated; each connection handles one request.
                 .try_send(RefreshRequest::CacheReconcile { force })
                 .is_err()
             {
+                history::global().record_skipped(
+                    history::Event::Reconcile,
+                    history::Trigger::Socket,
+                    "request queue is full",
+                );
                 let _ = writer
                     .write_all(b"cache reconciliation request queue is full\n")
                     .await;
@@ -881,6 +990,11 @@ Commands are newline-terminated; each connection handles one request.
                 .try_send(RefreshRequest::ReloadWhatIf { config_path })
                 .is_err()
             {
+                history::global().record_skipped(
+                    history::Event::Reload,
+                    history::Trigger::Socket,
+                    "request queue is full",
+                );
                 if let Err(error) = writer
                     .write_all(b"reload what-if request queue is full\n")
                     .await
@@ -911,6 +1025,11 @@ Commands are newline-terminated; each connection handles one request.
                 .try_send(RefreshRequest::ReloadFull { apply: true, force })
                 .is_err()
             {
+                history::global().record_skipped(
+                    history::Event::Reload,
+                    history::Trigger::Socket,
+                    "request queue is full",
+                );
                 if let Err(error) = writer
                     .write_all(b"reload full request queue is full\n")
                     .await
@@ -964,6 +1083,10 @@ Commands are newline-terminated; each connection handles one request.
         };
         response.extend(schedule_status);
 
+        if let Some(control) = log_control.as_ref() {
+            response.insert("logging".to_string(), control.status_json());
+        }
+
         let response = match serde_json::to_vec(&response) {
             Ok(response) => response,
             Err(error) => {
@@ -978,24 +1101,44 @@ Commands are newline-terminated; each connection handles one request.
     }
 }
 
+struct BackgroundReflectionRefreshRequest {
+    master_id: String,
+    already_leased: bool,
+    reply: tokio::sync::oneshot::Sender<Vec<String>>,
+}
+
 struct LibrarySnapshotTask {
     snapshot_config: config::LibrarySnapshotConfig,
     retry_config: config::LibraryRetryConfig,
+    jellyfin_library_scan_config: config::JellyfinLibraryScanConfig,
     masters: Vec<config::MasterConfig>,
     availability_manager: Arc<master_availability::MasterAvailabilityManager>,
+    task_lockout_manager: Arc<task_lockout::TaskLockoutManager>,
     availability_enabled: bool,
     status: Arc<Mutex<status::RuntimeStatus>>,
     retry_state: Arc<std::sync::Mutex<AutoRefreshRetryState>>,
     refresh_tx: mpsc::Sender<LibrarySnapshotRefresh>,
+    reflection_refresh_tx: mpsc::Sender<BackgroundReflectionRefreshRequest>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum JellyfinLibraryScanTrigger {
+    Manual,
+    Automatic,
+    Snapshot,
+    StagingCopy,
 }
 
 struct LibrarySnapshotContext<'a> {
     snapshot_config: &'a config::LibrarySnapshotConfig,
     retry_config: &'a config::LibraryRetryConfig,
+    jellyfin_library_scan_config: &'a config::JellyfinLibraryScanConfig,
     availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+    task_lockout_manager: &'a Arc<task_lockout::TaskLockoutManager>,
     availability_enabled: bool,
     status: &'a Arc<Mutex<status::RuntimeStatus>>,
     refresh_tx: &'a mpsc::Sender<LibrarySnapshotRefresh>,
+    reflection_refresh_tx: &'a mpsc::Sender<BackgroundReflectionRefreshRequest>,
 }
 
 async fn run_library_snapshot_task(
@@ -1005,21 +1148,27 @@ async fn run_library_snapshot_task(
     let LibrarySnapshotTask {
         snapshot_config,
         retry_config,
+        jellyfin_library_scan_config,
         masters,
         availability_manager,
+        task_lockout_manager,
         availability_enabled,
         status,
         retry_state,
         refresh_tx,
+        reflection_refresh_tx,
     } = task;
 
     let context = LibrarySnapshotContext {
         snapshot_config: &snapshot_config,
         retry_config: &retry_config,
+        jellyfin_library_scan_config: &jellyfin_library_scan_config,
         availability_manager: &availability_manager,
+        task_lockout_manager: &task_lockout_manager,
         availability_enabled,
         status: &status,
         refresh_tx: &refresh_tx,
+        reflection_refresh_tx: &reflection_refresh_tx,
     };
     if !snapshot_config.enabled {
         info!("Library snapshot background refresh disabled.");
@@ -1090,6 +1239,7 @@ fn configure_filesystem_auto_refresh(
                     master,
                     &config.library_snapshots,
                     &config.library_retry,
+                    &config.refresh.jellyfin_library_scan,
                     config.availability.enabled,
                     request_tx.clone(),
                     Arc::clone(retry_state),
@@ -1106,6 +1256,7 @@ fn make_auto_refresh_callback(
     master: &config::MasterConfig,
     snapshot_config: &config::LibrarySnapshotConfig,
     retry_config: &config::LibraryRetryConfig,
+    jellyfin_library_scan_config: &config::JellyfinLibraryScanConfig,
     availability_enabled: bool,
     request_tx: mpsc::UnboundedSender<AutoRefreshRequest>,
     retry_state: Arc<std::sync::Mutex<AutoRefreshRetryState>>,
@@ -1119,6 +1270,7 @@ fn make_auto_refresh_callback(
     let master = master.clone();
     let snapshot_config = snapshot_config.clone();
     let retry_config = retry_config.clone();
+    let jellyfin_library_scan_config = jellyfin_library_scan_config.clone();
 
     Some(Arc::new(move |lease| {
         let Some(lease) = lease else {
@@ -1155,6 +1307,7 @@ fn make_auto_refresh_callback(
             master: master.clone(),
             snapshot_config: snapshot_config.clone(),
             retry_config: retry_config.clone(),
+            jellyfin_library_scan_config: jellyfin_library_scan_config.clone(),
             lease,
             retry_token: Arc::clone(&retry_token),
         };
@@ -1177,12 +1330,18 @@ fn make_auto_refresh_callback(
     }))
 }
 
+struct AutoRefreshTaskContext {
+    reflection_refresh_tx: mpsc::Sender<BackgroundReflectionRefreshRequest>,
+    availability_manager: Arc<master_availability::MasterAvailabilityManager>,
+    task_lockout_manager: Arc<task_lockout::TaskLockoutManager>,
+    availability_enabled: bool,
+    status: Arc<Mutex<status::RuntimeStatus>>,
+}
+
 async fn run_auto_refresh_task(
     mut request_rx: mpsc::UnboundedReceiver<AutoRefreshRequest>,
     refresh_tx: mpsc::Sender<LibrarySnapshotRefresh>,
-    availability_manager: Arc<master_availability::MasterAvailabilityManager>,
-    availability_enabled: bool,
-    status: Arc<Mutex<status::RuntimeStatus>>,
+    context: AutoRefreshTaskContext,
     retry_state: Arc<std::sync::Mutex<AutoRefreshRetryState>>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1210,19 +1369,30 @@ async fn run_auto_refresh_task(
         let context = LibrarySnapshotContext {
             snapshot_config: &request.snapshot_config,
             retry_config: &request.retry_config,
-            availability_manager: &availability_manager,
-            availability_enabled,
-            status: &status,
+            jellyfin_library_scan_config: &request.jellyfin_library_scan_config,
+            availability_manager: &context.availability_manager,
+            task_lockout_manager: &context.task_lockout_manager,
+            availability_enabled: context.availability_enabled,
+            status: &context.status,
             refresh_tx: &refresh_tx,
+            reflection_refresh_tx: &context.reflection_refresh_tx,
         };
 
-        let outcome = refresh_one_master_snapshot(
-            &context,
-            &request.master,
-            Some(request.lease),
-            &mut shutdown_rx,
-        )
-        .await;
+        let operation =
+            history::global().begin(history::Event::Snapshot, history::Trigger::StagingCopy);
+        let outcome = operation
+            .run(refresh_one_master_snapshot(
+                &context,
+                &request.master,
+                Some(request.lease),
+                JellyfinLibraryScanTrigger::StagingCopy,
+                &mut shutdown_rx,
+            ))
+            .await;
+        if !matches!(outcome, MasterSnapshotRefreshOutcome::Stop) {
+            operation.complete();
+        }
+        drop(operation);
 
         let mut state = retry_state
             .lock()
@@ -1291,7 +1461,21 @@ async fn refresh_library_snapshots(
     let mut failure_count = 0usize;
 
     for master in masters {
-        let outcome = refresh_one_master_snapshot(context, master, None, shutdown_rx).await;
+        let operation =
+            history::global().begin(history::Event::Snapshot, history::Trigger::Schedule);
+        let outcome = operation
+            .run(refresh_one_master_snapshot(
+                context,
+                master,
+                None,
+                JellyfinLibraryScanTrigger::Snapshot,
+                shutdown_rx,
+            ))
+            .await;
+        if !matches!(outcome, MasterSnapshotRefreshOutcome::Stop) {
+            operation.complete();
+        }
+        drop(operation);
 
         {
             let mut state = retry_state
@@ -1332,19 +1516,439 @@ async fn refresh_library_snapshots(
     true
 }
 
+async fn wait_for_shutdown_requested(shutdown_requested: &AtomicBool) {
+    while !shutdown_requested.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Loads the latest execution records published by Jellyfin.
+/// Callers treat errors as best-effort so unavailable masters do not block
+/// startup, reload, or local refresh operations.
+async fn refresh_jellyfin_task_history(
+    master: &config::MasterConfig,
+    scan_config: &config::JellyfinLibraryScanConfig,
+    status: &Arc<Mutex<status::RuntimeStatus>>,
+) -> Result<(), String> {
+    const HISTORY_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    match tokio::time::timeout(HISTORY_REFRESH_TIMEOUT, async {
+        let api = jellyfin::JellyfinApi::new(&master.jellyfin)
+            .map_err(|error| format!("Cannot initialize Jellyfin API client: {error}"))?;
+        let tasks = api.scheduled_tasks().await?;
+        let scan_selector = jellyfin::TaskSelector::Key("RefreshLibrary".to_string());
+
+        let mut guard = status.lock().await;
+        let Some(master_status) = guard.masters.iter_mut().find(|entry| entry.id == master.id)
+        else {
+            return Ok(());
+        };
+
+        if let Some(task) = tasks.iter().find(|task| scan_selector.matches(task)) {
+            let result = task.last_execution_result.as_ref();
+            master_status
+                .jellyfin_library_scan
+                .jellyfin_last_duration_ms =
+                result.and_then(jellyfin::ScheduledTaskExecutionResult::duration_ms);
+            master_status.jellyfin_library_scan.jellyfin_last_outcome =
+                result.and_then(|entry| entry.status.clone());
+            master_status.jellyfin_library_scan.jellyfin_last_error =
+                result.and_then(jellyfin_execution_error);
+        }
+
+        for configured in &scan_config.followup_tasks {
+            let Ok(selector) = configured.selector() else {
+                continue;
+            };
+            let Some(task) = tasks.iter().find(|task| selector.matches(task)) else {
+                continue;
+            };
+            let result = task.last_execution_result.as_ref();
+
+            if let Some(entry) = master_status
+                .jellyfin_followup_tasks
+                .iter_mut()
+                .find(|entry| entry.task == configured.describe())
+            {
+                entry.jellyfin_last_duration_ms =
+                    result.and_then(jellyfin::ScheduledTaskExecutionResult::duration_ms);
+                entry.jellyfin_last_outcome = result.and_then(|result| result.status.clone());
+                entry.jellyfin_last_error = result.and_then(jellyfin_execution_error);
+            }
+        }
+
+        Ok(())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "Timed out after {} refreshing Jellyfin scheduled-task history.",
+            format_duration(HISTORY_REFRESH_TIMEOUT)
+        )),
+    }
+}
+
+fn jellyfin_execution_error(result: &jellyfin::ScheduledTaskExecutionResult) -> Option<String> {
+    result
+        .long_error_message
+        .as_deref()
+        .filter(|message| !message.trim().is_empty())
+        .or(result.error_message.as_deref())
+        .filter(|message| !message.trim().is_empty())
+        .map(str::to_string)
+}
+
+async fn run_jellyfin_library_scan(
+    master: &config::MasterConfig,
+    refresh_config: &config::JellyfinLibraryScanConfig,
+) -> Result<(), String> {
+    let poll_interval = refresh_config
+        .poll_interval_duration()
+        .map_err(|error| format!("Invalid Jellyfin library scan poll interval: {error}"))?;
+    let timeout = refresh_config
+        .timeout_duration()
+        .map_err(|error| format!("Invalid Jellyfin library scan timeout: {error}"))?;
+
+    let api = jellyfin::JellyfinApi::new(&master.jellyfin)
+        .map_err(|error| format!("Cannot initialize Jellyfin API client: {error}"))?;
+
+    match tokio::time::timeout(timeout, api.wait_for_library_scan(poll_interval)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "Timed out after {} waiting for Jellyfin library scan task (RefreshLibrary).",
+            format_duration(timeout)
+        )),
+    }
+}
+
+enum FollowupTasksResult {
+    Completed,
+    /// A task that must not be skipped failed; later tasks were skipped.
+    Stopped,
+    Interrupted,
+}
+
+async fn record_followup_task(
+    status: &Arc<Mutex<status::RuntimeStatus>>,
+    master_id: &str,
+    task: &str,
+    apply: impl FnOnce(&mut status::FollowupTaskStatus),
+) {
+    let mut guard = status.lock().await;
+    if let Some(entry) = guard
+        .masters
+        .iter_mut()
+        .find(|item| item.id == master_id)
+        .and_then(|master_status| master_status.followup_task_mut(task))
+    {
+        apply(entry);
+    }
+}
+
+/// Runs the configured follow-up Jellyfin tasks in order. The caller must have
+/// established that a Jellyfin library scan just succeeded. Each task checks
+/// the master's availability when it starts (`require_master`, `wake_master`)
+/// and is skipped, without ending the chain, when the master is not available.
+/// A lease taken for a task is held until the chain ends so idle shutdown
+/// cannot interrupt a later task. A failed task stops the chain unless that
+/// task has `continue_on_failure`. Failures never fail the JPC refresh.
+async fn run_jellyfin_followup_tasks(
+    master: &config::MasterConfig,
+    scan_config: &config::JellyfinLibraryScanConfig,
+    status: &Arc<Mutex<status::RuntimeStatus>>,
+    availability_manager: &Arc<master_availability::MasterAvailabilityManager>,
+    task_lockout_manager: &Arc<task_lockout::TaskLockoutManager>,
+    availability_enabled: bool,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> FollowupTasksResult {
+    tokio::pin!(shutdown);
+
+    let poll_interval = match scan_config.poll_interval_duration() {
+        Ok(interval) => interval,
+        Err(error) => {
+            let reason =
+                format!("Follow-up task runner could not start: invalid poll interval: {error}");
+            skip_followup_tasks(status, &master.id, &scan_config.followup_tasks, &reason).await;
+            warn!(master = %master.id, %error, "Skipping Jellyfin follow-up tasks.");
+            return FollowupTasksResult::Stopped;
+        }
+    };
+    let api = match jellyfin::JellyfinApi::new(&master.jellyfin) {
+        Ok(api) => api,
+        Err(error) => {
+            let reason = format!(
+                "Follow-up task runner could not start: invalid Jellyfin API configuration: {error}"
+            );
+            skip_followup_tasks(status, &master.id, &scan_config.followup_tasks, &reason).await;
+            warn!(master = %master.id, %error, "Skipping Jellyfin follow-up tasks.");
+            return FollowupTasksResult::Stopped;
+        }
+    };
+
+    let tasks = &scan_config.followup_tasks;
+    let mut leases = Vec::new();
+    for (index, task) in tasks.iter().enumerate() {
+        let description = task.describe();
+        let (selector, timeout) = match (task.selector(), task.timeout_duration()) {
+            (Ok(selector), Ok(timeout)) => (selector, timeout),
+            (Err(error), _) | (_, Err(error)) => {
+                record_followup_task(status, &master.id, &description, |entry| {
+                    entry.begin();
+                    entry.finish("failed", Some(error.clone()));
+                })
+                .await;
+                if !task.continue_on_failure {
+                    skip_followup_tasks(
+                        status,
+                        &master.id,
+                        &tasks[index + 1..],
+                        "An earlier follow-up task failed.",
+                    )
+                    .await;
+                    return FollowupTasksResult::Stopped;
+                }
+                continue;
+            }
+        };
+
+        let lockout = match task.min_interval_duration() {
+            Ok(lockout) => lockout,
+            Err(error) => {
+                record_followup_task(status, &master.id, &description, |entry| {
+                    entry.finish(
+                        "failed",
+                        Some(format!("Invalid min_interval duration: {error}")),
+                    );
+                })
+                .await;
+                if !task.continue_on_failure {
+                    skip_followup_tasks(
+                        status,
+                        &master.id,
+                        &tasks[index + 1..],
+                        "An earlier follow-up task failed.",
+                    )
+                    .await;
+                    return FollowupTasksResult::Stopped;
+                }
+                continue;
+            }
+        };
+
+        let mut lockout_claim =
+            match task_lockout_manager.try_claim(&master.id, &description, lockout) {
+                Ok(claim) => claim,
+                Err(crate::task_lockout::TaskLockoutBlock::AlreadyRunning) => {
+                    let reason = "Task is already running.".to_string();
+                    debug!(
+                        master = %master.id,
+                        task = %description,
+                        "Skipping Jellyfin follow-up task because it is already running."
+                    );
+                    record_followup_task(status, &master.id, &description, |entry| {
+                        entry.finish("skipped", Some(reason.clone()));
+                    })
+                    .await;
+                    continue;
+                }
+                Err(crate::task_lockout::TaskLockoutBlock::LockedOut(remaining)) => {
+                    let reason = format!(
+                        "Task interval active for another {}.",
+                        format_duration(remaining)
+                    );
+                    debug!(
+                        master = %master.id,
+                        task = %description,
+                        remaining = %format_duration(remaining),
+                        "Skipping Jellyfin follow-up task because its minimum interval is active."
+                    );
+                    record_followup_task(status, &master.id, &description, |entry| {
+                        entry.finish("skipped", Some(reason.clone()));
+                    })
+                    .await;
+                    continue;
+                }
+            };
+
+        let requirement = master_gate::MasterRequirement {
+            require_master: task.require_master,
+            wake_master: task.wake_master,
+        };
+        let operation = format!("follow-up task ({description})");
+        match master_gate::acquire_master_for_operation(
+            availability_manager,
+            availability_enabled,
+            master,
+            &operation,
+            requirement,
+        )
+        .await
+        {
+            Ok(Some(lease)) => leases.push(lease),
+            Ok(None) => {}
+            Err(reason) => {
+                debug!(
+                    master = %master.id,
+                    task = %description,
+                    %reason,
+                    "Skipping Jellyfin follow-up task because the master is unavailable."
+                );
+                record_followup_task(status, &master.id, &description, |entry| {
+                    entry.finish("skipped", Some(reason.clone()));
+                })
+                .await;
+                continue;
+            }
+        }
+
+        record_followup_task(status, &master.id, &description, |entry| entry.begin()).await;
+        info!(master = %master.id, task = %description, "Running Jellyfin follow-up task.");
+
+        let label = format!("Jellyfin task ({description})");
+        let started = std::time::Instant::now();
+        lockout_claim.mark_attempted();
+        let outcome = tokio::select! {
+            result = tokio::time::timeout(
+                timeout,
+                api.wait_for_scheduled_task_result(&selector, &label, poll_interval),
+            ) => Some(result),
+            _ = &mut shutdown => None,
+        };
+        let duration = started.elapsed();
+        let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+
+        let (outcome_name, failure, timed_out) = match outcome {
+            None => (
+                "interrupted",
+                Some("Shutdown requested.".to_string()),
+                false,
+            ),
+            Some(Ok(Ok(_execution))) => ("succeeded", None, false),
+            Some(Ok(Err(error))) => ("failed", Some(error), false),
+            Some(Err(_)) => (
+                "failed",
+                Some(format!(
+                    "Timed out after {} waiting for {label}.",
+                    format_duration(timeout)
+                )),
+                true,
+            ),
+        };
+
+        record_followup_task(status, &master.id, &description, |entry| {
+            entry.finish(outcome_name, failure.clone());
+            entry.last_duration_ms = Some(duration_ms);
+            entry.last_timed_out = Some(timed_out);
+        })
+        .await;
+
+        if let Err(error) = refresh_jellyfin_task_history(master, scan_config, status).await {
+            debug!(master = %master.id, task = %description, %error,
+                "Could not refresh Jellyfin scheduled-task history after follow-up execution.");
+        }
+
+        match outcome_name {
+            "succeeded" => info!(
+                master = %master.id,
+                task = %description,
+                duration_ms,
+                timed_out,
+                "Jellyfin follow-up task completed."
+            ),
+            "interrupted" => {
+                warn!(
+                    master = %master.id,
+                    task = %description,
+                    duration_ms,
+                    timed_out,
+                    "Jellyfin follow-up task interrupted by shutdown."
+                );
+                return FollowupTasksResult::Interrupted;
+            }
+            _ => {
+                let error = failure.as_deref().unwrap_or("Unknown task failure");
+                warn!(
+                    master = %master.id,
+                    task = %description,
+                    %error,
+                    duration_ms,
+                    timed_out,
+                    "Jellyfin follow-up task failed."
+                );
+                if !task.continue_on_failure {
+                    skip_followup_tasks(
+                        status,
+                        &master.id,
+                        &tasks[index + 1..],
+                        "An earlier follow-up task failed.",
+                    )
+                    .await;
+                    return FollowupTasksResult::Stopped;
+                }
+            }
+        }
+    }
+
+    FollowupTasksResult::Completed
+}
+
+async fn skip_followup_tasks(
+    status: &Arc<Mutex<status::RuntimeStatus>>,
+    master_id: &str,
+    skipped: &[config::JellyfinFollowupTaskConfig],
+    reason: &str,
+) {
+    for task in skipped {
+        let description = task.describe();
+        debug!(
+            master = %master_id,
+            task = %description,
+            %reason,
+            "Skipping Jellyfin follow-up task."
+        );
+        record_followup_task(status, master_id, &description, |entry| {
+            entry.finish("skipped", Some(reason.to_string()));
+        })
+        .await;
+    }
+}
+
+async fn mark_master_snapshot_refresh_interrupted(
+    status: &Arc<Mutex<status::RuntimeStatus>>,
+    master_id: &str,
+    message: &str,
+) {
+    let mut guard = status.lock().await;
+    if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master_id) {
+        for dataset in [
+            &mut master_status.jellyfin_library_snapshot,
+            &mut master_status.master_metadata_snapshot,
+        ] {
+            dataset.last_attempt_at = Some(jiff::Timestamp::now());
+            dataset.last_attempt_outcome = Some("interrupted".to_string());
+            dataset.last_attempt_message = Some(message.to_string());
+        }
+    }
+}
+
 async fn refresh_one_master_snapshot(
     context: &LibrarySnapshotContext<'_>,
     master: &config::MasterConfig,
     supplied_lease: Option<staging::MasterLeaseGuard>,
+    trigger: JellyfinLibraryScanTrigger,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> MasterSnapshotRefreshOutcome {
     let LibrarySnapshotContext {
         snapshot_config,
         retry_config,
+        jellyfin_library_scan_config,
         availability_manager,
+        task_lockout_manager,
         availability_enabled,
         status,
         refresh_tx,
+        reflection_refresh_tx,
     } = context;
     if *shutdown_rx.borrow() {
         info!("Library snapshot background refresh stopping.");
@@ -1352,6 +1956,7 @@ async fn refresh_one_master_snapshot(
     }
 
     let start = std::time::Instant::now();
+    history::set_target(&master.id);
 
     {
         let mut guard = status.lock().await;
@@ -1367,20 +1972,56 @@ async fn refresh_one_master_snapshot(
         }
     }
 
-    // Background snapshot inventory scans must not wake an offline master.
-    // If orchestration is disabled, retain the previous scan behavior.
+    let activation = &jellyfin_library_scan_config.activation;
+    let scan_lockout = jellyfin_library_scan_config
+        .min_interval_duration()
+        .unwrap_or_default();
+    let snapshot_scan_eligible = jellyfin_library_scan_config.enabled
+        && matches!(trigger, JellyfinLibraryScanTrigger::Snapshot)
+        && (activation.contains(&config::JellyfinLibraryScanActivation::Always)
+            || activation.contains(&config::JellyfinLibraryScanActivation::Snapshot));
+
+    let mut scan_claim = None;
+    let mut scan_claim_block = None;
+    if snapshot_scan_eligible {
+        match task_lockout_manager.try_claim(&master.id, "RefreshLibrary", scan_lockout) {
+            Ok(claim) => scan_claim = Some(claim),
+            Err(block) => scan_claim_block = Some(block),
+        }
+    }
+
+    let activate_for_snapshot = snapshot_scan_eligible && scan_claim.is_some();
+
+    // A periodic Jellyfin refresh explicitly activated by `always` or
+    // `snapshot` may bring the master online. Other background scans retain
+    // their non-waking behavior.
     let mut scan_master_inventory = true;
+    let mut master_was_online = supplied_lease.is_some();
     let mut master_lease = supplied_lease;
     let mut master_unavailable = false;
 
-    // A supplied lease was acquired by the staging-copy path. Reuse it
-    // rather than attempting to acquire a second lease.
+    // A supplied staging-copy lease is already held and must be reused.
+    let lifecycle_trigger = match trigger {
+        JellyfinLibraryScanTrigger::Manual => config::MasterTrigger::ManualRefresh,
+        JellyfinLibraryScanTrigger::Automatic => config::MasterTrigger::ReadActivity,
+        JellyfinLibraryScanTrigger::Snapshot => config::MasterTrigger::PeriodicSnapshot,
+        JellyfinLibraryScanTrigger::StagingCopy => config::MasterTrigger::StagingCopy,
+    };
     if master_lease.is_none() && *availability_enabled && master.availability.enabled {
-        match availability_manager
-            .try_acquire_lease_if_online(&master.id)
-            .await
-        {
+        let lease_result = if activate_for_snapshot {
+            availability_manager
+                .ensure_online_and_acquire_lease_with_trigger(&master.id, false, lifecycle_trigger)
+                .await
+                .map(|_| true)
+        } else {
+            availability_manager
+                .try_acquire_lease_if_online_with_trigger(&master.id, lifecycle_trigger)
+                .await
+        };
+
+        match lease_result {
             Ok(true) => {
+                master_was_online = true;
                 master_lease = Some(staging::MasterLeaseGuard::new(
                     Arc::clone(availability_manager),
                     tokio::runtime::Handle::current(),
@@ -1397,14 +2038,354 @@ async fn refresh_one_master_snapshot(
             }
             Err(error) => {
                 scan_master_inventory = false;
+                master_unavailable = true;
                 warn!(
                     master = %master.id,
                     %error,
-                    "Could not acquire non-waking master lease; skipping inventory refresh."
+                    "Could not acquire master lease; skipping inventory refresh."
                 );
             }
         }
     }
+
+    // Without availability orchestration, retain the pre-existing direct
+    // refresh behavior. There is no lifecycle manager to wake or lease it.
+    if !*availability_enabled || !master.availability.enabled {
+        master_was_online = true;
+    }
+
+    let should_scan_jellyfin = jellyfin_library_scan_config.enabled
+        && master_was_online
+        && (activation.contains(&config::JellyfinLibraryScanActivation::Always)
+            || (activation.contains(&config::JellyfinLibraryScanActivation::MasterAlreadyOnline))
+            || match trigger {
+                JellyfinLibraryScanTrigger::Snapshot => {
+                    activation.contains(&config::JellyfinLibraryScanActivation::Snapshot)
+                }
+                JellyfinLibraryScanTrigger::StagingCopy => {
+                    activation.contains(&config::JellyfinLibraryScanActivation::StagingCopy)
+                }
+                JellyfinLibraryScanTrigger::Manual | JellyfinLibraryScanTrigger::Automatic => false,
+            });
+
+    // Retain a snapshot claim across the wake/lease operation. Other
+    // activation paths claim once the master is known to be online.
+    if should_scan_jellyfin && scan_claim.is_none() && scan_claim_block.is_none() {
+        match task_lockout_manager.try_claim(&master.id, "RefreshLibrary", scan_lockout) {
+            Ok(claim) => scan_claim = Some(claim),
+            Err(block) => scan_claim_block = Some(block),
+        }
+    }
+    let run_jellyfin_scan = should_scan_jellyfin && scan_claim.is_some();
+    let mut followup_skip_reason = if !should_scan_jellyfin {
+        Some("Jellyfin library scan was not activated for this refresh.".to_string())
+    } else {
+        scan_claim_block.as_ref().map(|block| match block {
+            crate::task_lockout::TaskLockoutBlock::AlreadyRunning => {
+                "RefreshLibrary is already running.".to_string()
+            }
+            crate::task_lockout::TaskLockoutBlock::LockedOut(remaining) => format!(
+                "Skipped because RefreshLibrary is locked out for another {}.",
+                format_duration(*remaining)
+            ),
+        })
+    };
+
+    {
+        let mut guard = status.lock().await;
+        if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id) {
+            master_status
+                .jellyfin_library_scan
+                .set_applicable(should_scan_jellyfin);
+            if let Some(block) = scan_claim_block {
+                let reason = match block {
+                    crate::task_lockout::TaskLockoutBlock::AlreadyRunning => {
+                        "RefreshLibrary is already running.".to_string()
+                    }
+                    crate::task_lockout::TaskLockoutBlock::LockedOut(remaining) => format!(
+                        "Skipped because RefreshLibrary is locked out for another {}.",
+                        format_duration(remaining)
+                    ),
+                };
+                debug!(master = %master.id, reason = %reason,
+                    "Skipping Jellyfin library scan (RefreshLibrary) because its claim was refused.");
+                master_status.jellyfin_library_scan.finish_skipped(reason);
+            } else if should_scan_jellyfin {
+                master_status.jellyfin_library_scan.begin_attempt();
+            }
+        }
+    }
+
+    let mut jellyfin_scan_succeeded = false;
+    if run_jellyfin_scan {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let request = BackgroundReflectionRefreshRequest {
+            master_id: master.id.clone(),
+            already_leased: master_lease.is_some(),
+            reply: reply_tx,
+        };
+
+        if reflection_refresh_tx.send(request).await.is_err() {
+            let error =
+                "Main runtime stopped before the master reflection could be refreshed.".to_string();
+            history::failed(&error);
+            let mut guard = status.lock().await;
+            if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id)
+            {
+                master_status
+                    .jellyfin_library_scan
+                    .finish_skipped(error.clone());
+                master_status.jellyfin_library_snapshot.last_attempt_outcome =
+                    Some("failed".to_string());
+                master_status.jellyfin_library_snapshot.last_attempt_message = Some(error.clone());
+                master_status.master_metadata_snapshot.last_attempt_outcome =
+                    Some("skipped".to_string());
+                master_status.master_metadata_snapshot.last_attempt_message = Some(
+                    "Skipped because the reflection refresh request could not be serviced."
+                        .to_string(),
+                );
+            }
+            drop(guard);
+            skip_followup_tasks(
+                status,
+                &master.id,
+                &jellyfin_library_scan_config.followup_tasks,
+                "Master reflection refresh request could not be serviced; Jellyfin follow-up tasks were not run.",
+            )
+            .await;
+            debug!(master = %master.id, %error, "Skipping Jellyfin library scan (RefreshLibrary).");
+            return MasterSnapshotRefreshOutcome::Failed;
+        }
+
+        let reflection_result = tokio::select! {
+            result = reply_rx => Some(result),
+            result = shutdown_rx.changed() => {
+                match result {
+                    Ok(()) => info!("Library snapshot background refresh stopping during reflection refresh."),
+                    Err(_) => info!("Library snapshot shutdown channel closed during reflection refresh."),
+                }
+                None
+            }
+        };
+
+        let Some(reflection_result) = reflection_result else {
+            {
+                let mut guard = status.lock().await;
+                if let Some(master_status) =
+                    guard.masters.iter_mut().find(|item| item.id == master.id)
+                {
+                    master_status.jellyfin_library_scan.finish_interrupted(
+                        "Shutdown requested during master reflection refresh.".to_string(),
+                    );
+                }
+            }
+            mark_master_snapshot_refresh_interrupted(
+                status,
+                &master.id,
+                "Shutdown requested during master reflection refresh.",
+            )
+            .await;
+            return MasterSnapshotRefreshOutcome::Stop;
+        };
+
+        let reflection_failures = match reflection_result {
+            Ok(failures) => failures,
+            Err(_) => vec!["Main runtime dropped the reflection refresh response.".to_string()],
+        };
+
+        if !reflection_failures.is_empty() {
+            let error = format!(
+                "Master reflection refresh failed; Jellyfin library scan (RefreshLibrary) was not started: {}",
+                reflection_failures.join("; ")
+            );
+            history::failed(&error);
+            let now = jiff::Timestamp::now();
+            let mut guard = status.lock().await;
+            if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id)
+            {
+                master_status
+                    .jellyfin_library_scan
+                    .finish_skipped(error.clone());
+                master_status.jellyfin_library_snapshot.last_attempt_at = Some(now);
+                master_status.jellyfin_library_snapshot.last_attempt_outcome =
+                    Some("failed".to_string());
+                master_status.jellyfin_library_snapshot.last_attempt_message = Some(error.clone());
+                master_status.master_metadata_snapshot.last_attempt_at = Some(now);
+                master_status.master_metadata_snapshot.last_attempt_outcome =
+                    Some("skipped".to_string());
+                master_status.master_metadata_snapshot.last_attempt_message =
+                    Some("Skipped because the master reflection refresh failed.".to_string());
+            }
+            drop(guard);
+            skip_followup_tasks(
+                status,
+                &master.id,
+                &jellyfin_library_scan_config.followup_tasks,
+                &error,
+            )
+            .await;
+            debug!(master = %master.id, %error, "Skipping Jellyfin library scan (RefreshLibrary).");
+            return MasterSnapshotRefreshOutcome::Failed;
+        }
+
+        let Some(claim) = scan_claim.as_mut() else {
+            let reason = "Jellyfin library scan claim was unexpectedly unavailable.".to_string();
+            {
+                let mut guard = status.lock().await;
+                if let Some(master_status) =
+                    guard.masters.iter_mut().find(|item| item.id == master.id)
+                {
+                    master_status
+                        .jellyfin_library_scan
+                        .finish_skipped(reason.clone());
+                }
+            }
+            skip_followup_tasks(
+                status,
+                &master.id,
+                &jellyfin_library_scan_config.followup_tasks,
+                &reason,
+            )
+            .await;
+            history::failed(&reason);
+            error!(master = %master.id, %reason,
+                "Cannot run Jellyfin library scan without its exclusive claim.");
+            return MasterSnapshotRefreshOutcome::Failed;
+        };
+        claim.mark_attempted();
+
+        let scan_started = std::time::Instant::now();
+        let scan_result = tokio::select! {
+            result = run_jellyfin_library_scan(master, jellyfin_library_scan_config) => Some(result),
+            result = shutdown_rx.changed() => {
+                match result {
+                    Ok(()) => info!("Library snapshot background refresh stopping during Jellyfin library scan."),
+                    Err(_) => info!("Library snapshot shutdown channel closed during Jellyfin library scan."),
+                }
+                None
+            }
+        };
+
+        let Some(scan_result) = scan_result else {
+            let elapsed = scan_started.elapsed();
+            {
+                let mut guard = status.lock().await;
+                if let Some(master_status) =
+                    guard.masters.iter_mut().find(|item| item.id == master.id)
+                {
+                    let scan_status = &mut master_status.jellyfin_library_scan;
+                    scan_status.last_duration_ms =
+                        Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                    scan_status.last_timed_out = Some(false);
+                    scan_status.finish_interrupted(
+                        "Shutdown requested during Jellyfin library scan.".to_string(),
+                    );
+                }
+            }
+            warn!(master = %master.id, duration = %format_duration(elapsed),
+                "Jellyfin library scan interrupted during shutdown.");
+            mark_master_snapshot_refresh_interrupted(
+                status,
+                &master.id,
+                "Shutdown requested during Jellyfin library scan.",
+            )
+            .await;
+            return MasterSnapshotRefreshOutcome::Stop;
+        };
+
+        let scan_elapsed = scan_started.elapsed();
+
+        if let Err(error) =
+            refresh_jellyfin_task_history(master, jellyfin_library_scan_config, status).await
+        {
+            debug!(master = %master.id, %error,
+                "Could not refresh Jellyfin scheduled-task history after library scan.");
+        }
+
+        let scan_timed_out = scan_result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.starts_with("Timed out after"));
+        info!(
+            master = %master.id,
+            status = if scan_result.is_ok() { "succeeded" } else if scan_timed_out { "timed_out" } else { "failed" },
+            timed_out = scan_timed_out,
+            duration = %format_duration(scan_elapsed),
+            "Jellyfin library scan (RefreshLibrary) completed."
+        );
+
+        if let Err(error) = scan_result {
+            followup_skip_reason = Some(format!("Jellyfin library scan failed: {error}"));
+            let now = jiff::Timestamp::now();
+            {
+                let mut guard = status.lock().await;
+                if let Some(master_status) =
+                    guard.masters.iter_mut().find(|item| item.id == master.id)
+                {
+                    let library_status = &mut master_status.jellyfin_library_snapshot;
+                    library_status.last_attempt_at = Some(now);
+                    library_status.last_attempt_outcome = Some("failed".to_string());
+                    library_status.last_attempt_message = Some(error.clone());
+
+                    master_status.jellyfin_library_scan.last_duration_ms =
+                        Some(u64::try_from(scan_elapsed.as_millis()).unwrap_or(u64::MAX));
+                    master_status.jellyfin_library_scan.last_timed_out = Some(scan_timed_out);
+                    master_status
+                        .jellyfin_library_scan
+                        .finish_failure(error.clone());
+
+                    let metadata_status = &mut master_status.master_metadata_snapshot;
+                    metadata_status.last_attempt_at = Some(now);
+                    metadata_status.last_attempt_outcome = Some("skipped".to_string());
+                    metadata_status.last_attempt_message =
+                        Some("Skipped because the Jellyfin library scan task failed.".to_string());
+                }
+            }
+
+            if !jellyfin_library_scan_config.continue_on_failure {
+                if !jellyfin_library_scan_config.followup_tasks.is_empty() {
+                    let reason = followup_skip_reason
+                        .as_deref()
+                        .unwrap_or("Jellyfin library scan failed.");
+                    skip_followup_tasks(
+                        status,
+                        &master.id,
+                        &jellyfin_library_scan_config.followup_tasks,
+                        reason,
+                    )
+                    .await;
+                }
+                history::failed(&format!("Jellyfin library scan failed: {error}"));
+                warn!(
+                    master = %master.id,
+                    %error,
+                    "Jellyfin library scan failed; skipping JPC snapshot refresh."
+                );
+                return MasterSnapshotRefreshOutcome::Failed;
+            }
+
+            warn!(
+                master = %master.id,
+                %error,
+                "Jellyfin library scan failed; continuing with JPC snapshot refresh as configured."
+            );
+        } else {
+            let mut guard = status.lock().await;
+            if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id)
+            {
+                master_status.jellyfin_library_scan.last_duration_ms =
+                    Some(u64::try_from(scan_elapsed.as_millis()).unwrap_or(u64::MAX));
+                master_status.jellyfin_library_scan.last_timed_out = Some(false);
+                master_status.jellyfin_library_scan.finish_success();
+            }
+            jellyfin_scan_succeeded = true;
+        }
+    }
+    drop(scan_claim.take());
+
+    // Synchronous marker lets the shutdown branch detect whether the
+    // nested media-info repair was interrupted when this future was dropped.
+    let repair_started_at = std::sync::Mutex::new(None);
 
     let refresh_result = tokio::select! {
         result = app::refresh_master_library_snapshot(
@@ -1413,6 +2394,14 @@ async fn refresh_one_master_snapshot(
             retry_config,
             scan_master_inventory,
             master_lease,
+            app::MediaInfoRepairContext {
+                media_info_repair: &jellyfin_library_scan_config.media_info_repair,
+                availability_manager,
+                task_lockout_manager,
+                repair_started_at: &repair_started_at,
+                status,
+                availability_enabled: *availability_enabled,
+            },
         ) => Some(result),
 
         result = shutdown_rx.changed() => {
@@ -1420,13 +2409,66 @@ async fn refresh_one_master_snapshot(
                 Ok(()) => info!("Library snapshot background refresh stopping."),
                 Err(_) => info!("Library snapshot shutdown channel closed; stopping background refresh."),
             }
+
+            let repair_started = repair_started_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+
+            if let Some(started_at) = repair_started {
+                app::record_media_info_repair_interrupted(master, status, started_at).await;
+            }
+
             None
         }
     };
 
     let Some(refresh_result) = refresh_result else {
+        mark_master_snapshot_refresh_interrupted(
+            status,
+            &master.id,
+            "Shutdown requested during JPC library snapshot refresh.",
+        )
+        .await;
         return MasterSnapshotRefreshOutcome::Stop;
     };
+
+    // Follow-up Jellyfin tasks run after a successful scan and the library
+    // refresh (including media-info repair). Each task checks the master's
+    // availability when it starts, according to its own settings.
+    if jellyfin_scan_succeeded
+        && refresh_result.is_ok()
+        && !jellyfin_library_scan_config.followup_tasks.is_empty()
+    {
+        // An interruption needs no special handling here: the refresh has
+        // already completed, and the caller checks for shutdown next.
+        run_jellyfin_followup_tasks(
+            master,
+            jellyfin_library_scan_config,
+            status,
+            availability_manager,
+            task_lockout_manager,
+            *availability_enabled,
+            async {
+                let _ = shutdown_rx.changed().await;
+            },
+        )
+        .await;
+    } else if !jellyfin_library_scan_config.followup_tasks.is_empty() {
+        let reason = followup_skip_reason
+            .clone()
+            .unwrap_or_else(|| match &refresh_result {
+                Err(error) => format!("JPC library snapshot refresh failed: {error}"),
+                Ok(_) => "Jellyfin library scan did not complete successfully.".to_string(),
+            });
+        skip_followup_tasks(
+            status,
+            &master.id,
+            &jellyfin_library_scan_config.followup_tasks,
+            &reason,
+        )
+        .await;
+    }
 
     match refresh_result {
         Ok(result) => {
@@ -1484,6 +2526,26 @@ async fn refresh_one_master_snapshot(
                 }
             }
 
+            if failed {
+                let reason = [
+                    &result.library_snapshot_error,
+                    &result.master_metadata_error,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+                let reason = format!("snapshot save failed: {reason}");
+                if result.library_snapshot_saved || result.master_metadata_saved {
+                    history::problem(&reason);
+                } else {
+                    history::failed(&reason);
+                }
+            } else if master_unavailable {
+                history::note("master offline; inventory not refreshed");
+            }
+
             info!(
                 "Library refresh for master '{}' completed after {:.1} seconds ({} items).",
                 master.id,
@@ -1495,7 +2557,9 @@ async fn refresh_one_master_snapshot(
                 master_id: master.id.clone(),
                 library: result.library,
                 started_at: start,
+                operation: history::current(),
             };
+            history::expect_apply();
 
             let send_result = tokio::select! {
                 result = refresh_tx.send(refresh) => Some(result),
@@ -1526,6 +2590,7 @@ async fn refresh_one_master_snapshot(
             }
         }
         Err(error) => {
+            history::failed(&error.to_string());
             let now = jiff::Timestamp::now();
 
             {
@@ -1544,7 +2609,7 @@ async fn refresh_one_master_snapshot(
                     metadata_status.last_attempt_at = Some(now);
                     metadata_status.last_attempt_outcome = Some("skipped".to_string());
                     metadata_status.last_attempt_message =
-                        Some("Skipped because the Jellyfin library refresh failed.".to_string());
+                        Some("Skipped because the Jellyfin library scan failed.".to_string());
                 }
             }
 
@@ -2514,17 +3579,20 @@ async fn reconcile_and_populate_caches_blocking(
 
     let io_stats = io_stats.clone();
     let shutdown_requested = Arc::clone(shutdown_requested);
+    let history_operation = history::current();
 
     let worker_errors = tokio::task::spawn_blocking(move || {
         // Keep leases alive until blocking filesystem work has actually ended,
         // even if the async caller is cancelled.
         let _lease_guards = lease_guards;
-        reconcile_and_populate_caches_from_snapshot(
-            &snapshot,
-            &io_stats,
-            &shutdown_requested,
-            Some(&population_allowed_master_ids),
-        )
+        history::run_blocking(history_operation, || {
+            reconcile_and_populate_caches_from_snapshot(
+                &snapshot,
+                &io_stats,
+                &shutdown_requested,
+                Some(&population_allowed_master_ids),
+            )
+        })
     })
     .await
     .map_err(|error| format!("Cache reconciliation blocking task failed: {error}"))?;
@@ -3151,6 +4219,11 @@ struct ReflectionRefreshContext<'a> {
     availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
 }
 
+struct ReflectionRefreshFailure {
+    master_id: String,
+    message: String,
+}
+
 async fn refresh_reflection_namespaces(
     context: &ReflectionRefreshContext<'_>,
     reflections: &mut [RuntimeReflection],
@@ -3158,7 +4231,7 @@ async fn refresh_reflection_namespaces(
     only_reflection: Option<&str>,
     force: bool,
     already_leased_master_ids: HashSet<String>,
-) -> Vec<String> {
+) -> Vec<ReflectionRefreshFailure> {
     let config = context.config;
     let runtime_views = context.runtime_views;
     let registry = context.registry;
@@ -3225,6 +4298,7 @@ async fn refresh_reflection_namespaces(
             }
         };
 
+        let reflection_master_id = reflection.master.clone();
         let config = config.clone();
         let scan_registry = registry.clone();
 
@@ -3249,7 +4323,10 @@ async fn refresh_reflection_namespaces(
                     runtime_reflection.config.id
                 );
                 warn!("{message}");
-                failures.push(message);
+                failures.push(ReflectionRefreshFailure {
+                    master_id: reflection_master_id.clone(),
+                    message,
+                });
                 continue;
             }
         };
@@ -3262,7 +4339,10 @@ async fn refresh_reflection_namespaces(
                 );
             }
             ReflectionRefreshPreparation::Failed(message) => {
-                failures.push(message);
+                failures.push(ReflectionRefreshFailure {
+                    master_id: reflection_master_id.clone(),
+                    message,
+                });
             }
             ReflectionRefreshPreparation::Ready {
                 filtered,
@@ -3305,10 +4385,13 @@ async fn refresh_reflection_namespaces(
                             "Could not refresh reflection '{}'; preserving active namespace: {error}",
                             runtime_reflection.config.id
                         );
-                        failures.push(format!(
-                            "Reflection '{}': namespace reload failed: {error}",
-                            runtime_reflection.config.id
-                        ));
+                        failures.push(ReflectionRefreshFailure {
+                            master_id: reflection_master_id.clone(),
+                            message: format!(
+                                "Reflection '{}': namespace reload failed: {error}",
+                                runtime_reflection.config.id
+                            ),
+                        });
                     }
                     Err(error) => {
                         let message = format!(
@@ -3316,7 +4399,10 @@ async fn refresh_reflection_namespaces(
                             runtime_reflection.config.id
                         );
                         warn!("{message}");
-                        failures.push(message);
+                        failures.push(ReflectionRefreshFailure {
+                            master_id: reflection_master_id.clone(),
+                            message,
+                        });
                     }
                 }
             }
@@ -3608,6 +4694,36 @@ mod operation_lease_guard_tests {
         manager
     }
 
+    fn test_manager_with_master_config(
+        enabled: bool,
+        master_config: MasterAvailabilityConfig,
+    ) -> Arc<MasterAvailabilityManager> {
+        let manager = Arc::new(MasterAvailabilityManager::new(AvailabilityConfig {
+            enabled,
+            readiness: crate::config::ReadinessConfig {
+                filesystem: crate::config::FilesystemReadinessConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        manager.register_master("test", master_config, vec![]);
+        manager
+    }
+
+    #[test]
+    fn playback_episode_refresh_threshold_includes_zero_unless_disabled() {
+        assert!(playback_episode_refresh_threshold_reached(Some(0), 3));
+        assert!(playback_episode_refresh_threshold_reached(Some(1), 3));
+        assert!(playback_episode_refresh_threshold_reached(Some(3), 3));
+        assert!(!playback_episode_refresh_threshold_reached(Some(4), 3));
+        assert!(!playback_episode_refresh_threshold_reached(None, 3));
+        assert!(!playback_episode_refresh_threshold_reached(Some(0), 0));
+        assert!(!playback_episode_refresh_threshold_reached(Some(1), 0));
+    }
+
     #[test]
     fn before_operation_gate_matches_only_before_operation_policy() {
         assert!(requires_before_operation_activation(&[
@@ -3655,6 +4771,84 @@ mod operation_lease_guard_tests {
             assert_eq!(manager.active_leases("test").await.unwrap(), 0);
             assert!(guard.master_ids.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn episode_threshold_activation_acquires_and_tracks_lease() {
+        let manager = test_manager_with_master_config(
+            true,
+            MasterAvailabilityConfig {
+                enabled: true,
+                activation: vec![ActivationTrigger::EpisodeRefreshThreshold],
+                ..Default::default()
+            },
+        );
+        let mut guard = OperationLeaseGuard::new(&manager);
+
+        guard
+            .acquire_episode_refresh_threshold(&test_master(vec![
+                ActivationTrigger::EpisodeRefreshThreshold,
+            ]))
+            .await
+            .unwrap();
+
+        assert_eq!(manager.active_leases("test").await.unwrap(), 1);
+        assert_eq!(guard.master_ids, vec!["test".to_string()]);
+
+        guard.release_all().await;
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn episode_threshold_activation_requires_registered_opt_in() {
+        let manager = test_manager_with_master_config(
+            true,
+            MasterAvailabilityConfig {
+                enabled: true,
+                activation: vec![ActivationTrigger::PlaybackMatch],
+                ..Default::default()
+            },
+        );
+        let mut guard = OperationLeaseGuard::new(&manager);
+
+        guard
+            .acquire_episode_refresh_threshold(&test_master(vec![
+                ActivationTrigger::EpisodeRefreshThreshold,
+            ]))
+            .await
+            .unwrap();
+
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
+        assert!(guard.master_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn episode_threshold_activation_does_not_duplicate_existing_lease() {
+        let manager = test_manager_with_master_config(
+            true,
+            MasterAvailabilityConfig {
+                enabled: true,
+                activation: vec![ActivationTrigger::EpisodeRefreshThreshold],
+                ..Default::default()
+            },
+        );
+        let mut guard = OperationLeaseGuard::new(&manager);
+        let master = test_master(vec![ActivationTrigger::EpisodeRefreshThreshold]);
+
+        guard
+            .acquire_episode_refresh_threshold(&master)
+            .await
+            .unwrap();
+        guard
+            .acquire_episode_refresh_threshold(&master)
+            .await
+            .unwrap();
+
+        assert_eq!(manager.active_leases("test").await.unwrap(), 1);
+        assert_eq!(guard.master_ids, vec!["test".to_string()]);
+
+        guard.release_all().await;
+        assert_eq!(manager.active_leases("test").await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -3769,6 +4963,21 @@ impl OperationLeaseGuard {
         }
     }
 
+    async fn acquire_for_trigger(
+        &mut self,
+        master: &config::MasterConfig,
+        trigger: config::MasterTrigger,
+    ) -> Result<(), String> {
+        if self.contains(&master.id) || !master.availability.activation.contains(&trigger) {
+            return Ok(());
+        }
+        self.manager
+            .ensure_online_and_acquire_lease_with_trigger(&master.id, false, trigger)
+            .await?;
+        self.track_acquired(master.id.clone());
+        Ok(())
+    }
+
     async fn acquire_before_operation(
         &mut self,
         master: &config::MasterConfig,
@@ -3780,7 +4989,34 @@ impl OperationLeaseGuard {
         }
 
         self.manager
-            .ensure_online_and_acquire_lease(&master.id, false)
+            .ensure_online_and_acquire_lease_with_trigger(
+                &master.id,
+                false,
+                config::MasterTrigger::BeforeOperation,
+            )
+            .await?;
+        self.track_acquired(master.id.clone());
+        Ok(())
+    }
+
+    async fn acquire_episode_refresh_threshold(
+        &mut self,
+        master: &config::MasterConfig,
+    ) -> Result<(), String> {
+        if self.contains(&master.id)
+            || !self
+                .manager
+                .episode_refresh_threshold_activation_enabled(&master.id)?
+        {
+            return Ok(());
+        }
+
+        self.manager
+            .ensure_online_and_acquire_lease_with_trigger(
+                &master.id,
+                false,
+                config::MasterTrigger::EpisodeRefreshThreshold,
+            )
             .await?;
         self.track_acquired(master.id.clone());
         Ok(())
@@ -3826,11 +5062,14 @@ impl Drop for OperationLeaseGuard {
 
 struct ManualRefreshContext<'a> {
     config: &'a Config,
+    activation_trigger: config::MasterTrigger,
     refresh_state: &'a Arc<Mutex<RefreshState>>,
     status: &'a Arc<Mutex<status::RuntimeStatus>>,
     io_stats: &'a io_stats::SharedIoStats,
     shutdown_requested: &'a Arc<AtomicBool>,
     availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+    task_lockout_manager: &'a Arc<task_lockout::TaskLockoutManager>,
+    episode_threshold_master_ids: &'a [String],
 }
 
 async fn handle_manual_refresh(
@@ -3838,14 +5077,18 @@ async fn handle_manual_refresh(
     runtime_views: &mut [runtime::RuntimeView],
     runtime_reflections: &mut [RuntimeReflection],
     force: bool,
+    jellyfin_trigger: JellyfinLibraryScanTrigger,
 ) -> bool {
     let ManualRefreshContext {
         config,
+        activation_trigger,
         refresh_state,
         status,
         io_stats,
         shutdown_requested,
         availability_manager,
+        task_lockout_manager,
+        episode_threshold_master_ids,
     } = context;
     info!(
         "{} refresh requested.",
@@ -3863,10 +5106,71 @@ async fn handle_manual_refresh(
 
     let mut operation_leases = OperationLeaseGuard::new(availability_manager);
     let mut activation_failed_master_ids: HashSet<String> = HashSet::new();
+    let mut master_already_online_ids: HashSet<String> = HashSet::new();
+
+    let jellyfin_scan_config = &config.refresh.jellyfin_library_scan;
+    if jellyfin_scan_config.enabled
+        && jellyfin_scan_config
+            .activation
+            .contains(&config::JellyfinLibraryScanActivation::MasterAlreadyOnline)
+    {
+        for master in &config.masters {
+            match availability_manager
+                .is_online_without_waking_with_trigger(&master.id, activation_trigger)
+                .await
+            {
+                Ok(true) => {
+                    master_already_online_ids.insert(master.id.clone());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    debug!(
+                        master = %master.id,
+                        %error,
+                        "Could not establish master-already-online Jellyfin library scan activation."
+                    );
+                }
+            }
+        }
+    }
+
+    for master_id in episode_threshold_master_ids {
+        let Some(master) = config.masters.iter().find(|master| &master.id == master_id) else {
+            warn!("Skipping episode-threshold activation for unknown master '{master_id}'.");
+            continue;
+        };
+
+        match operation_leases
+            .acquire_episode_refresh_threshold(master)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) => {
+                error!(
+                    "Could not activate master '{}' for episode-threshold refresh: {error}",
+                    master.id
+                );
+                refresh_failures.push(format!(
+                    "Master '{}': episode-threshold activation failed: {error}",
+                    master.id
+                ));
+                activation_failed_master_ids.insert(master.id.clone());
+            }
+        }
+    }
 
     for master in &config.masters {
-        if requires_before_operation_activation(&master.availability.activation) {
-            match operation_leases.acquire_before_operation(master).await {
+        if activation_failed_master_ids.contains(&master.id) {
+            continue;
+        }
+
+        if activation_trigger != config::MasterTrigger::EpisodeRefreshThreshold
+            && master.availability.activation.contains(&activation_trigger)
+        {
+            match operation_leases
+                .acquire_for_trigger(master, activation_trigger)
+                .await
+            {
                 Ok(()) => {}
                 Err(error) => {
                     error!(
@@ -3883,21 +5187,30 @@ async fn handle_manual_refresh(
         }
     }
 
+    let reflection_failures = refresh_reflection_namespaces(
+        &ReflectionRefreshContext {
+            config,
+            runtime_views,
+            registry: &scan_registry,
+            availability_manager,
+        },
+        runtime_reflections,
+        None,
+        None,
+        force,
+        operation_leases.master_ids.iter().cloned().collect(),
+    )
+    .await;
+
+    let reflection_failed_master_ids: HashSet<String> = reflection_failures
+        .iter()
+        .map(|failure| failure.master_id.clone())
+        .collect();
+
     refresh_failures.extend(
-        refresh_reflection_namespaces(
-            &ReflectionRefreshContext {
-                config,
-                runtime_views,
-                registry: &scan_registry,
-                availability_manager,
-            },
-            runtime_reflections,
-            None,
-            None,
-            force,
-            operation_leases.master_ids.iter().cloned().collect(),
-        )
-        .await,
+        reflection_failures
+            .into_iter()
+            .map(|failure| failure.message),
     );
 
     for master in &config.masters {
@@ -3926,10 +5239,296 @@ async fn handle_manual_refresh(
             return false;
         }
 
+        let should_scan_jellyfin = jellyfin_scan_config.enabled
+            && (jellyfin_scan_config
+                .activation
+                .contains(&config::JellyfinLibraryScanActivation::Always)
+                || (matches!(jellyfin_trigger, JellyfinLibraryScanTrigger::Manual)
+                    && jellyfin_scan_config
+                        .activation
+                        .contains(&config::JellyfinLibraryScanActivation::Manual))
+                || (matches!(jellyfin_trigger, JellyfinLibraryScanTrigger::Automatic)
+                    && jellyfin_scan_config
+                        .activation
+                        .contains(&config::JellyfinLibraryScanActivation::Automatic))
+                || master_already_online_ids.contains(&master.id));
+
+        if config.masters.len() > 1 {
+            history::set_step_target(&master.id);
+        }
+
+        let reflection_refresh_failed = reflection_failed_master_ids.contains(&master.id);
+        let scan_lockout = jellyfin_scan_config
+            .min_interval_duration()
+            .unwrap_or_default();
+        let mut scan_claim = None;
+        let mut scan_claim_block = None;
+
+        if should_scan_jellyfin && !reflection_refresh_failed {
+            match task_lockout_manager.try_claim(&master.id, "RefreshLibrary", scan_lockout) {
+                Ok(claim) => scan_claim = Some(claim),
+                Err(block) => scan_claim_block = Some(block),
+            }
+        }
+
+        let run_jellyfin_scan =
+            should_scan_jellyfin && !reflection_refresh_failed && scan_claim.is_some();
+        let mut followup_skip_reason = if !should_scan_jellyfin {
+            Some("Jellyfin library scan was not activated for this refresh.".to_string())
+        } else if reflection_refresh_failed {
+            Some(
+                "Master reflection refresh failed; Jellyfin library scan (RefreshLibrary) was not started."
+                    .to_string(),
+            )
+        } else {
+            scan_claim_block.as_ref().map(|block| match block {
+                crate::task_lockout::TaskLockoutBlock::AlreadyRunning => {
+                    "RefreshLibrary is already running.".to_string()
+                }
+                crate::task_lockout::TaskLockoutBlock::LockedOut(remaining) => format!(
+                    "Skipped because RefreshLibrary is locked out for another {}.",
+                    format_duration(*remaining)
+                ),
+            })
+        };
+
+        if should_scan_jellyfin && reflection_refresh_failed {
+            warn!(
+                master = %master.id,
+                "Skipping Jellyfin library scan (RefreshLibrary) because the master reflection refresh failed."
+            );
+        }
+
+        {
+            let mut guard = status.lock().await;
+            if let Some(master_status) = guard.masters.iter_mut().find(|item| item.id == master.id)
+            {
+                master_status
+                    .jellyfin_library_scan
+                    .set_applicable(should_scan_jellyfin);
+
+                if should_scan_jellyfin && reflection_refresh_failed {
+                    master_status.jellyfin_library_scan.finish_skipped(
+                        "Master reflection refresh failed; Jellyfin library scan (RefreshLibrary) was not started."
+                            .to_string(),
+                    );
+                } else if let Some(block) = scan_claim_block {
+                    let reason = match block {
+                        crate::task_lockout::TaskLockoutBlock::AlreadyRunning => {
+                            "RefreshLibrary is already running.".to_string()
+                        }
+                        crate::task_lockout::TaskLockoutBlock::LockedOut(remaining) => format!(
+                            "Skipped because RefreshLibrary is locked out for another {}.",
+                            format_duration(remaining)
+                        ),
+                    };
+                    debug!(master = %master.id, reason = %reason,
+                        "Skipping Jellyfin library scan (RefreshLibrary) because its claim was refused.");
+                    master_status.jellyfin_library_scan.finish_skipped(reason);
+                } else if should_scan_jellyfin {
+                    master_status.jellyfin_library_scan.begin_attempt();
+                }
+            }
+        }
+
+        let mut jellyfin_scan_succeeded = false;
+        if run_jellyfin_scan {
+            let Some(claim) = scan_claim.as_mut() else {
+                let reason =
+                    "Jellyfin library scan claim was unexpectedly unavailable.".to_string();
+                {
+                    let mut guard = status.lock().await;
+                    if let Some(master_status) =
+                        guard.masters.iter_mut().find(|item| item.id == master.id)
+                    {
+                        master_status
+                            .jellyfin_library_scan
+                            .finish_skipped(reason.clone());
+                    }
+                }
+                followup_skip_reason = Some(reason.clone());
+                skip_followup_tasks(
+                    status,
+                    &master.id,
+                    &jellyfin_scan_config.followup_tasks,
+                    &reason,
+                )
+                .await;
+                error!(master = %master.id, %reason,
+                    "Cannot run Jellyfin library scan without its exclusive claim; skipping this master.");
+                refresh_failures.push(format!("Master '{}': {reason}", master.id));
+                drop(scan_claim.take());
+                continue;
+            };
+            claim.mark_attempted();
+
+            let scan_started = std::time::Instant::now();
+            let scan_result = tokio::select! {
+                result = run_jellyfin_library_scan(master, jellyfin_scan_config) => Some(result),
+                _ = wait_for_shutdown_requested(shutdown_requested) => None,
+            };
+
+            let Some(scan_result) = scan_result else {
+                let elapsed = scan_started.elapsed();
+                {
+                    let mut guard = status.lock().await;
+                    if let Some(master_status) =
+                        guard.masters.iter_mut().find(|item| item.id == master.id)
+                    {
+                        let scan_status = &mut master_status.jellyfin_library_scan;
+                        scan_status.last_duration_ms =
+                            Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                        scan_status.last_timed_out = Some(false);
+                        scan_status.finish_interrupted(
+                            "Shutdown requested during Jellyfin library scan.".to_string(),
+                        );
+                    }
+                }
+                warn!(master = %master.id, duration = %format_duration(elapsed),
+                    "Jellyfin library scan interrupted during shutdown.");
+                info!(
+                    "Stopping refresh because shutdown was requested during Jellyfin library scan."
+                );
+                {
+                    let mut status_guard = status.lock().await;
+                    status_guard.finish_refresh(
+                        status::RefreshOutcome::Interrupted,
+                        Some("Shutdown requested during Jellyfin library scan.".to_string()),
+                    );
+                }
+                {
+                    let mut refresh_guard = refresh_state.lock().await;
+                    refresh_guard.last_completed = Some(std::time::Instant::now());
+                    refresh_guard.active_since = None;
+                }
+                operation_leases.release_all().await;
+                return false;
+            };
+
+            let scan_elapsed = scan_started.elapsed();
+            let scan_timed_out = scan_result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.starts_with("Timed out after"));
+            info!(
+                master = %master.id,
+                status = if scan_result.is_ok() { "succeeded" } else if scan_timed_out { "timed_out" } else { "failed" },
+                timed_out = scan_timed_out,
+                duration = %format_duration(scan_elapsed),
+                "Jellyfin library scan (RefreshLibrary) completed."
+            );
+
+            if let Err(error) = scan_result {
+                followup_skip_reason = Some(format!("Jellyfin library scan failed: {error}"));
+                {
+                    let mut guard = status.lock().await;
+                    if let Some(master_status) =
+                        guard.masters.iter_mut().find(|item| item.id == master.id)
+                    {
+                        master_status.jellyfin_library_scan.last_duration_ms =
+                            Some(u64::try_from(scan_elapsed.as_millis()).unwrap_or(u64::MAX));
+                        master_status.jellyfin_library_scan.last_timed_out = Some(scan_timed_out);
+                        master_status
+                            .jellyfin_library_scan
+                            .finish_failure(error.clone());
+                    }
+                }
+                if jellyfin_scan_config.continue_on_failure {
+                    warn!(
+                        master = %master.id,
+                        %error,
+                        "Jellyfin library scan failed; continuing with JPC refresh as configured."
+                    );
+                } else {
+                    if !jellyfin_scan_config.followup_tasks.is_empty() {
+                        let reason = followup_skip_reason
+                            .as_deref()
+                            .unwrap_or("Jellyfin library scan failed.");
+                        skip_followup_tasks(
+                            status,
+                            &master.id,
+                            &jellyfin_scan_config.followup_tasks,
+                            reason,
+                        )
+                        .await;
+                    }
+                    error!(
+                        master = %master.id,
+                        %error,
+                        "Jellyfin library scan failed; skipping JPC refresh for this master."
+                    );
+                    refresh_failures.push(format!(
+                        "Master '{}': Jellyfin library scan failed: {error}",
+                        master.id
+                    ));
+                    continue;
+                }
+            } else {
+                let mut guard = status.lock().await;
+                if let Some(master_status) =
+                    guard.masters.iter_mut().find(|item| item.id == master.id)
+                {
+                    master_status.jellyfin_library_scan.last_duration_ms =
+                        Some(u64::try_from(scan_elapsed.as_millis()).unwrap_or(u64::MAX));
+                    master_status.jellyfin_library_scan.last_timed_out = Some(false);
+                    master_status.jellyfin_library_scan.finish_success();
+                }
+                jellyfin_scan_succeeded = true;
+            }
+        }
+        drop(scan_claim.take());
+
         let library_start = std::time::Instant::now();
 
         match app::load_master_library_with_retry(master, &config.library_retry).await {
-            Ok(library) => {
+            Ok(mut library) => {
+                let repair_config = &jellyfin_scan_config.media_info_repair;
+                if repair_config.enabled {
+                    let repair_started_at = std::sync::Mutex::new(None);
+                    app::repair_master_media_info(
+                        master,
+                        &mut library,
+                        &config.library_retry,
+                        app::MediaInfoRepairContext {
+                            media_info_repair: repair_config,
+                            availability_manager,
+                            task_lockout_manager,
+                            repair_started_at: &repair_started_at,
+                            status,
+                            availability_enabled: config.availability.enabled,
+                        },
+                        wait_for_shutdown_requested(shutdown_requested),
+                    )
+                    .await;
+                }
+
+                if jellyfin_scan_succeeded && !jellyfin_scan_config.followup_tasks.is_empty() {
+                    let result = run_jellyfin_followup_tasks(
+                        master,
+                        jellyfin_scan_config,
+                        status,
+                        availability_manager,
+                        task_lockout_manager,
+                        config.availability.enabled,
+                        wait_for_shutdown_requested(shutdown_requested),
+                    )
+                    .await;
+                    if matches!(result, FollowupTasksResult::Interrupted) {
+                        warn!(master = %master.id, "Jellyfin follow-up tasks interrupted by shutdown.");
+                    }
+                } else if !jellyfin_scan_config.followup_tasks.is_empty() {
+                    let reason = followup_skip_reason
+                        .as_deref()
+                        .unwrap_or("Jellyfin library scan did not complete successfully.");
+                    skip_followup_tasks(
+                        status,
+                        &master.id,
+                        &jellyfin_scan_config.followup_tasks,
+                        reason,
+                    )
+                    .await;
+                }
+
                 info!(
                     "Jellyfin master '{}' refreshed in {:?} ({} items)",
                     master.id,
@@ -3940,6 +5539,18 @@ async fn handle_manual_refresh(
                 refreshed_libraries.insert(master.id.clone(), library);
             }
             Err(error) => {
+                if !jellyfin_scan_config.followup_tasks.is_empty() {
+                    let reason = followup_skip_reason
+                        .clone()
+                        .unwrap_or_else(|| format!("Jellyfin library load failed: {error}"));
+                    skip_followup_tasks(
+                        status,
+                        &master.id,
+                        &jellyfin_scan_config.followup_tasks,
+                        &reason,
+                    )
+                    .await;
+                }
                 error!("Failed to refresh Jellyfin master '{}': {error}", master.id);
                 refresh_failures.push(format!("Master '{}': {error}", master.id));
             }
@@ -4150,6 +5761,13 @@ async fn handle_manual_refresh(
             report.log("post-refresh");
             status_guard.update_view_mount_check(report);
         }
+    }
+
+    if force {
+        history::note("forced");
+    }
+    if refreshed_libraries.is_empty() && !refresh_failures.is_empty() {
+        history::failed(&refresh_failures.join("; "));
     }
 
     let outcome = determine_refresh_outcome(&refresh_failures);
@@ -4566,6 +6184,7 @@ async fn handle_cache_reconcile(
     }
 
     if plans.is_empty() {
+        history::skipped("no active cache tiers");
         info!("Cache reconciliation skipped: no active cache tiers were found.");
         return;
     }
@@ -4696,6 +6315,19 @@ async fn handle_cache_reconcile(
     })
     .await;
 
+    if force {
+        history::note("forced");
+    }
+    match &result {
+        Ok(Ok(())) => {}
+        Ok(Err((error, true))) => history::rejected(error),
+        Ok(Err((error, false))) if error.starts_with("execution incomplete") => {
+            history::problem(error);
+        }
+        Ok(Err((error, false))) => history::failed(error),
+        Err(error) => history::failed(&format!("Blocking task failed: {error}")),
+    }
+
     let deletion_limit_exceeded = matches!(&result, Ok(Err((_, true))));
 
     {
@@ -4729,9 +6361,12 @@ async fn handle_reload_what_if(
         config_path.display()
     );
 
+    history::note("what-if preview");
+
     let config = match runtime::load_reload_config_blocking(&config_path).await {
         Ok(config) => config,
         Err(error) => {
+            history::rejected(&format!("configuration invalid: {error}"));
             error!("What-if configuration failed validation: {error}");
             return;
         }
@@ -4844,6 +6479,7 @@ async fn handle_reload_what_if(
     }
 
     if master_libraries.len() != config.masters.len() {
+        history::failed("evaluation aborted: not every master library loaded");
         error!("What-if evaluation aborted; no runtime changes were made.");
         return;
     }
@@ -4866,6 +6502,7 @@ async fn handle_reload_what_if(
     {
         Ok(evaluation) => evaluation,
         Err(error) => {
+            history::failed(&format!("evaluation task failed: {error}"));
             error!("What-if evaluation blocking task failed: {error}");
             return;
         }
@@ -5045,6 +6682,7 @@ async fn handle_reload_full(
         auto_refresh_retry_state,
     } = context;
     if force {
+        history::note("forced");
         warn!("Full reload running with FORCE enabled.");
     } else {
         info!("Full reload requested.");
@@ -5253,7 +6891,9 @@ async fn handle_reload_full(
                         force,
                         HashSet::new(),
                     )
-                    .await,
+                    .await
+                    .into_iter()
+                    .map(|failure| failure.message),
                 );
 
                 for reflection in &result.config.reflections {
@@ -5419,28 +7059,30 @@ async fn handle_reload_full(
                         view_id, application.view.mount
                     );
 
-                    let (filesystem_handle, session) = match runtime::mount_view_blocking(
-                        view_id.clone(),
-                        mount_path.to_path_buf(),
-                        filesystem.clone(),
-                        result
-                            .config
-                            .effective_view_access(&application.view)
-                            .clone(),
-                    )
-                    .await
-                    {
-                        Ok(value) => value,
-                        Err(error) => {
-                            let message = format!(
-                                "Failed to mount reloaded view '{}' at '{}': {error}",
-                                view_id, application.view.mount
-                            );
-                            error!("{message}");
-                            reload_errors.push(message);
-                            continue;
-                        }
-                    };
+                    let (filesystem_handle, session) =
+                        match runtime::mount_view_blocking_with_max_pending(
+                            view_id.clone(),
+                            mount_path.to_path_buf(),
+                            filesystem.clone(),
+                            result
+                                .config
+                                .effective_view_access(&application.view)
+                                .clone(),
+                            application.view.playback_gate.max_pending,
+                        )
+                        .await
+                        {
+                            Ok(value) => value,
+                            Err(error) => {
+                                let message = format!(
+                                    "Failed to mount reloaded view '{}' at '{}': {error}",
+                                    view_id, application.view.mount
+                                );
+                                error!("{message}");
+                                reload_errors.push(message);
+                                continue;
+                            }
+                        };
 
                     runtime_views.push(runtime::RuntimeView::new(application, filesystem_handle));
 
@@ -5555,6 +7197,7 @@ async fn handle_reload_full(
                     let cache_id_for_worker = cache_id.clone();
                     let worker_io_stats = io_stats.clone();
 
+                    let history_operation = history::current();
                     let worker_result = tokio::task::spawn_blocking(move || {
                         // Keep leases until this blocking worker has finished.
                         let _lease_guards = lease_guards;
@@ -5580,16 +7223,17 @@ async fn handle_reload_full(
                             worker_errors.push(message);
                         }
 
-                        if let Err(error) = operations
-                            .populate_cache_tier_with_inventory_cancellable_with_placement(
-                                &cache_id_for_worker,
-                                &population_selections,
-                                &worker_io_stats,
-                                None,
-                                None,
-                                false,
-                            )
-                        {
+                        if let Err(error) = history::run_blocking(history_operation, || {
+                            operations
+                                .populate_cache_tier_with_inventory_cancellable_with_placement(
+                                    &cache_id_for_worker,
+                                    &population_selections,
+                                    &worker_io_stats,
+                                    None,
+                                    None,
+                                    false,
+                                )
+                        }) {
                             let message = format!(
                                 "Cache population failed for '{}': {error}",
                                 cache_id_for_worker
@@ -5733,6 +7377,9 @@ async fn handle_reload_full(
 
             {
                 let mut status_guard = status.lock().await;
+                if !reload_errors.is_empty() {
+                    history::problem(&reload_errors.join("; "));
+                }
                 status_guard.full_reload_error =
                     (!reload_errors.is_empty()).then(|| reload_errors.join("; "));
             }
@@ -5758,6 +7405,7 @@ async fn handle_reload_full(
             let message =
                 format!("Full reload failed before runtime changes were applied: {error}");
             error!("{message}");
+            history::rejected(&message);
 
             let mut status_guard = status.lock().await;
             status_guard.full_reload_error = Some(message);
@@ -5787,12 +7435,21 @@ async fn handle_refresh_reflections_request(
             "Reflection refresh requested for unknown reflection '{}'.",
             id
         );
+        history::rejected(&format!("unknown reflection '{id}'"));
         return false;
+    }
+
+    history::note(&match only_reflection {
+        Some(id) => format!("reflection {id}"),
+        None => "all reflections".to_string(),
+    });
+    if force {
+        history::note("forced");
     }
 
     let scan_registry = { status.lock().await.namespace_scan_registry() };
 
-    let _ = refresh_reflection_namespaces(
+    let failures = refresh_reflection_namespaces(
         &ReflectionRefreshContext {
             config,
             runtime_views,
@@ -5806,6 +7463,14 @@ async fn handle_refresh_reflections_request(
         HashSet::new(),
     )
     .await;
+
+    for failure in failures {
+        if only_reflection.is_some() {
+            history::failed(&failure.message);
+        } else {
+            history::problem(&failure.message);
+        }
+    }
 
     staging::registry().prune_expired_failures_all();
 
@@ -5888,31 +7553,31 @@ masters:
       user_id: test
     availability:
       enabled: true
-      activation: [playback-match]
+      activation: [playback_match]
   - id: on-read-miss
     type: jellyfin
     jellyfin: *jellyfin
     availability:
       enabled: true
-      activation: [on-read-miss]
+      activation: [on_read_miss]
   - id: before-operation
     type: jellyfin
     jellyfin: *jellyfin
     availability:
       enabled: true
-      activation: [before-operation]
+      activation: [before_operation]
   - id: disabled
     type: jellyfin
     jellyfin: *jellyfin
     availability:
       enabled: false
-      activation: [playback-match]
+      activation: [playback_match]
   - id: no-staging
     type: jellyfin
     jellyfin: *jellyfin
     availability:
       enabled: true
-      activation: [playback-match]
+      activation: [playback_match]
 caches: []
 views: []
 refresh: {}
@@ -6004,6 +7669,7 @@ struct ReloadAdoptionContext<'a> {
     config: &'a mut Config,
     snapshot_provider: &'a Arc<metrics::StatusSnapshotProvider>,
     availability_manager: &'a Arc<master_availability::MasterAvailabilityManager>,
+    task_lockout_manager: &'a Arc<task_lockout::TaskLockoutManager>,
     refresh_state: &'a Arc<Mutex<RefreshState>>,
     refresh_interval: &'a mut std::time::Duration,
     read_delay: &'a mut std::time::Duration,
@@ -6013,6 +7679,7 @@ struct ReloadAdoptionContext<'a> {
     snapshot_task: &'a mut tokio::task::JoinHandle<()>,
     snapshot_refresh_rx: &'a mut mpsc::Receiver<LibrarySnapshotRefresh>,
     snapshot_refresh_tx: &'a mpsc::Sender<LibrarySnapshotRefresh>,
+    reflection_refresh_tx: &'a mpsc::Sender<BackgroundReflectionRefreshRequest>,
     status: &'a Arc<Mutex<status::RuntimeStatus>>,
     auto_refresh_retry_state: &'a Arc<std::sync::Mutex<AutoRefreshRetryState>>,
 }
@@ -6027,6 +7694,7 @@ async fn adopt_reloaded_configuration(
         config,
         snapshot_provider,
         availability_manager,
+        task_lockout_manager,
         refresh_state,
         refresh_interval,
         read_delay,
@@ -6036,6 +7704,7 @@ async fn adopt_reloaded_configuration(
         snapshot_task,
         snapshot_refresh_rx,
         snapshot_refresh_tx,
+        reflection_refresh_tx,
         status,
         auto_refresh_retry_state,
     } = context;
@@ -6079,6 +7748,21 @@ async fn adopt_reloaded_configuration(
 
     // Adopt the new configuration for subsequent event-loop work.
     *config = new_config;
+
+    status
+        .lock()
+        .await
+        .update_jellyfin_library_scan_config(&config.refresh.jellyfin_library_scan);
+
+    for master in &config.masters {
+        if let Err(error) =
+            refresh_jellyfin_task_history(master, &config.refresh.jellyfin_library_scan, status)
+                .await
+        {
+            warn!(master = %master.id, %error,
+                "Could not refresh Jellyfin scheduled-task history after configuration reload.");
+        }
+    }
 
     {
         let mut retry_state = auto_refresh_retry_state
@@ -6129,12 +7813,15 @@ async fn adopt_reloaded_configuration(
         LibrarySnapshotTask {
             snapshot_config: config.library_snapshots.clone(),
             retry_config: config.library_retry.clone(),
+            jellyfin_library_scan_config: config.refresh.jellyfin_library_scan.clone(),
             masters: config.masters.clone(),
             availability_manager: Arc::clone(availability_manager),
+            task_lockout_manager: Arc::clone(task_lockout_manager),
             availability_enabled: config.availability.enabled,
             status: status.clone(),
             retry_state: Arc::clone(auto_refresh_retry_state),
             refresh_tx: snapshot_refresh_tx.clone(),
+            reflection_refresh_tx: reflection_refresh_tx.clone(),
         },
         new_shutdown_rx,
     ));
@@ -6143,13 +7830,51 @@ async fn adopt_reloaded_configuration(
     Ok(())
 }
 
+fn playback_episode_refresh_threshold_reached(remaining: Option<usize>, threshold: usize) -> bool {
+    threshold > 0 && remaining.is_some_and(|count| count <= threshold)
+}
+
+/// Playback items, by master, that reached the episode threshold and have not
+/// been queued for a refresh yet.
+type PendingPlaybackRefresh =
+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+fn playback_view_selections<'a>(
+    runtime_views: &'a [runtime::RuntimeView],
+    master_id: &str,
+) -> Vec<selection::ViewSelection<'a>> {
+    runtime_views
+        .iter()
+        .filter(|view| view.application.master.id == master_id)
+        .map(|view| selection::ViewSelection {
+            library: &view.application.library,
+            index: &view.library_index,
+            selected: &view.application.selected,
+        })
+        .collect()
+}
+
+fn playback_item_needs_refresh(
+    runtime_views: &[runtime::RuntimeView],
+    master_id: &str,
+    item_id: &str,
+    threshold: usize,
+) -> bool {
+    let views = playback_view_selections(runtime_views, master_id);
+    playback_episode_refresh_threshold_reached(
+        selection::consecutive_selected_episodes(&views, item_id),
+        threshold,
+    )
+}
+
 async fn try_queue_playback_episode_refresh(
-    pending: &mut bool,
+    pending: &mut PendingPlaybackRefresh,
     retry_deadline: &mut Option<tokio::time::Instant>,
     refresh_state: &Arc<Mutex<RefreshState>>,
     refresh_tx: &mpsc::Sender<RefreshRequest>,
+    still_needed: impl Fn(&str, &str) -> bool,
 ) {
-    if !*pending {
+    if pending.is_empty() {
         *retry_deadline = None;
         return;
     }
@@ -6169,12 +7894,37 @@ async fn try_queue_playback_episode_refresh(
         return;
     }
 
-    match refresh_tx.try_send(RefreshRequest::Manual { force: false }) {
+    // Selections may have changed while the request waited.
+    pending.retain(|master_id, item_ids| {
+        item_ids.retain(|item_id| {
+            let needed = still_needed(master_id, item_id);
+            if !needed {
+                info!(
+                    master_id = %master_id,
+                    item_id = %item_id,
+                    "Dropped playback refresh request: the current selections no longer need it."
+                );
+            }
+            needed
+        });
+        !item_ids.is_empty()
+    });
+    if pending.is_empty() {
+        *retry_deadline = None;
+        return;
+    }
+
+    let master_ids: Vec<String> = pending.keys().cloned().collect();
+    let master_count = master_ids.len();
+
+    match refresh_tx.try_send(RefreshRequest::PlaybackEpisodeThreshold { master_ids }) {
         Ok(()) => {
             refresh_state.lock().await.active_since = Some(std::time::Instant::now());
-            *pending = false;
+            pending.clear();
             *retry_deadline = None;
-            info!("Queued whole-application refresh after playback episode threshold was reached.");
+            info!(
+                "Queued whole-application refresh after playback episode threshold was reached for {master_count} master(s)."
+            );
         }
         Err(mpsc::error::TrySendError::Full(_)) => {
             *retry_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
@@ -6183,7 +7933,7 @@ async fn try_queue_playback_episode_refresh(
             );
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {
-            *pending = false;
+            pending.clear();
             *retry_deadline = None;
             warn!(
                 "Playback-triggered refresh could not be queued because the refresh channel is closed."
@@ -6214,7 +7964,10 @@ async fn handle_periodic_refresh_deadline(
         drop(state);
 
         if refresh_tx
-            .try_send(RefreshRequest::Manual { force: false })
+            .try_send(RefreshRequest::Manual {
+                force: false,
+                origin: RefreshOrigin::Scheduled,
+            })
             .is_err()
         {
             let mut state = refresh_state.lock().await;
@@ -6266,7 +8019,10 @@ async fn handle_read_refresh_deadline(
         }
 
         if refresh_tx
-            .try_send(RefreshRequest::Manual { force: false })
+            .try_send(RefreshRequest::Manual {
+                force: false,
+                origin: RefreshOrigin::ReadActivity,
+            })
             .is_err()
         {
             let mut state = refresh_state.lock().await;
@@ -6336,6 +8092,29 @@ struct SnapshotRefreshContext<'a> {
 }
 
 async fn handle_snapshot_refresh(
+    mut snapshot_refresh: LibrarySnapshotRefresh,
+    context: SnapshotRefreshContext<'_>,
+    runtime_views: &mut [runtime::RuntimeView],
+    runtime_reflections: &mut [RuntimeReflection],
+) {
+    let operation = snapshot_refresh.operation.take();
+    let shutdown_requested = context.shutdown_requested;
+    history::run_in(operation, async {
+        apply_snapshot_refresh(
+            snapshot_refresh,
+            context,
+            runtime_views,
+            runtime_reflections,
+        )
+        .await;
+        if !shutdown_requested.load(Ordering::Relaxed) {
+            history::applied();
+        }
+    })
+    .await;
+}
+
+async fn apply_snapshot_refresh(
     snapshot_refresh: LibrarySnapshotRefresh,
     context: SnapshotRefreshContext<'_>,
     runtime_views: &mut [runtime::RuntimeView],
@@ -6447,6 +8226,7 @@ async fn handle_snapshot_refresh(
     }
 
     if master_unavailable {
+        history::problem("local media unavailable; cache reconciliation skipped");
         warn!(
             "Snapshot refresh for master '{}' was not fully applied because its local media is unavailable; cache reconciliation skipped.",
             snapshot_refresh.master_id
@@ -6490,11 +8270,15 @@ async fn handle_snapshot_refresh(
     {
         Ok(errors) => {
             let mut status_guard = status.lock().await;
+            for error in &errors {
+                history::problem(error);
+            }
             status_guard.reconciliation_error = (!errors.is_empty()).then(|| errors.join("; "));
         }
         Err(error) => {
             error!("Snapshot cache reconciliation task failed: {error}");
             let mut status_guard = status.lock().await;
+            history::problem(&error);
             status_guard.reconciliation_error = Some(error);
         }
     }
@@ -6539,8 +8323,11 @@ async fn main() -> Result<(), String> {
     } else {
         None
     };
-    init_logging(args.log_file.as_deref(), &args.log_level)
+    let log_control = init_logging(args.log_file.as_deref(), &args.log_level)
         .map_err(|error| format!("Failed to initialize logging: {error}"))?;
+
+    let startup_operation =
+        history::global().begin(history::Event::Startup, history::Trigger::Startup);
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let (shutdown_signal_tx, mut shutdown_signal_rx) = tokio::sync::watch::channel(false);
@@ -6898,6 +8685,7 @@ async fn main() -> Result<(), String> {
     let availability_manager = Arc::new(master_availability::MasterAvailabilityManager::new(
         config.availability.clone(),
     ));
+    let task_lockout_manager = Arc::new(task_lockout::TaskLockoutManager::default());
     for master in &config.masters {
         let paths = master
             .path_mappings
@@ -6946,6 +8734,7 @@ async fn main() -> Result<(), String> {
             manual_refresh_notify_tx: manual_refresh_notify_tx.clone(),
             refresh_state: Arc::clone(&refresh_state),
             availability: Arc::clone(&availability_manager),
+            log_control: Some(Arc::clone(&log_control)),
         },
     )));
 
@@ -7039,6 +8828,15 @@ async fn main() -> Result<(), String> {
                 library_saved_at,
                 master_metadata_saved_at,
             );
+            status_guard.update_jellyfin_library_scan_config(&config.refresh.jellyfin_library_scan);
+        }
+
+        if let Err(error) =
+            refresh_jellyfin_task_history(master, &config.refresh.jellyfin_library_scan, &status)
+                .await
+        {
+            warn!(master = %master.id, %error,
+                "Could not load Jellyfin scheduled-task history at startup.");
         }
 
         match &library_source {
@@ -7200,6 +8998,9 @@ async fn main() -> Result<(), String> {
                                 std::time::Instant::now(),
                             );
                         }
+                        history::run_blocking(Some(startup_operation.clone()), || {
+                            history::note("master offline; cache population skipped");
+                        });
                         warn!(
                             "Master '{}' is offline; startup will use saved inventory                                  where available and skip cache population.",
                             application.master.id
@@ -7403,14 +9204,17 @@ async fn main() -> Result<(), String> {
                     let population_io_stats = io_stats.clone();
                     let population_shutdown = Arc::clone(&shutdown_requested);
                     let population_lease = startup_lease;
+                    let history_operation = startup_operation.clone();
 
                     let (returned_application, population_result) =
                         tokio::task::spawn_blocking(move || {
                             let _population_lease = population_lease;
-                            let result = application.populate_cache_once_cancellable(
-                                &population_io_stats,
-                                Some(&population_shutdown),
-                            );
+                            let result = history::run_blocking(Some(history_operation), || {
+                                application.populate_cache_once_cancellable(
+                                    &population_io_stats,
+                                    Some(&population_shutdown),
+                                )
+                            });
                             (application, result)
                         })
                         .await
@@ -7490,11 +9294,12 @@ async fn main() -> Result<(), String> {
 
         let mount_path = Path::new(&application.view.mount);
 
-        let (filesystem_handle, session) = runtime::mount_view_blocking(
+        let (filesystem_handle, session) = runtime::mount_view_blocking_with_max_pending(
             view.id.clone(),
             mount_path.to_path_buf(),
             filesystem.clone(),
             config.effective_view_access(&application.view).clone(),
+            application.view.playback_gate.max_pending,
         )
         .await
         .map_err(|error| {
@@ -7612,13 +9417,15 @@ async fn main() -> Result<(), String> {
         let mut status_guard = status.lock().await;
         status_guard.state = status::ProcessState::Running;
     }
+    startup_operation.complete();
+    drop(startup_operation);
 
     let status_snapshot = {
         let status_guard = status.lock().await;
         status_guard.snapshot()
     };
 
-    io_stats.lock().expect("I/O stats mutex poisoned").log();
+    crate::io_stats::lock_stats(&io_stats).log();
 
     debug!("Runtime status: {:?}", status_snapshot);
 
@@ -7658,17 +9465,22 @@ async fn main() -> Result<(), String> {
     let (mut snapshot_shutdown_tx, snapshot_shutdown_rx) = tokio::sync::watch::channel(false);
 
     let (snapshot_refresh_tx, mut snapshot_refresh_rx) = mpsc::channel::<LibrarySnapshotRefresh>(8);
+    let (reflection_refresh_tx, mut reflection_refresh_rx) =
+        mpsc::channel::<BackgroundReflectionRefreshRequest>(8);
 
     let mut snapshot_task = tokio::spawn(run_library_snapshot_task(
         LibrarySnapshotTask {
             snapshot_config: config.library_snapshots.clone(),
             retry_config: config.library_retry.clone(),
+            jellyfin_library_scan_config: config.refresh.jellyfin_library_scan.clone(),
             masters: config.masters.clone(),
             availability_manager: Arc::clone(&availability_manager),
+            task_lockout_manager: Arc::clone(&task_lockout_manager),
             availability_enabled: config.availability.enabled,
             status: status.clone(),
             retry_state: Arc::clone(&auto_refresh_retry_state),
             refresh_tx: snapshot_refresh_tx.clone(),
+            reflection_refresh_tx: reflection_refresh_tx.clone(),
         },
         snapshot_shutdown_rx,
     ));
@@ -7676,9 +9488,13 @@ async fn main() -> Result<(), String> {
     let auto_refresh_task = tokio::spawn(run_auto_refresh_task(
         auto_refresh_request_rx,
         auto_refresh_refresh_tx,
-        Arc::clone(&availability_manager),
-        config.availability.enabled,
-        status.clone(),
+        AutoRefreshTaskContext {
+            reflection_refresh_tx: reflection_refresh_tx.clone(),
+            availability_manager: Arc::clone(&availability_manager),
+            task_lockout_manager: Arc::clone(&task_lockout_manager),
+            availability_enabled: config.availability.enabled,
+            status: status.clone(),
+        },
         Arc::clone(&auto_refresh_retry_state),
         auto_refresh_shutdown_rx,
     ));
@@ -7700,7 +9516,7 @@ async fn main() -> Result<(), String> {
         .expect("refresh read delay was validated");
 
     let mut read_refresh_deadline: Option<tokio::time::Instant> = None;
-    let mut playback_refresh_pending = false;
+    let mut playback_refresh_pending = PendingPlaybackRefresh::new();
     let mut playback_refresh_deadline: Option<tokio::time::Instant> = None;
 
     let mut fatal_error: Option<String> = None;
@@ -7708,7 +9524,7 @@ async fn main() -> Result<(), String> {
     // Deactivate masters that have had no file leases for their configured
     // `shutdown.idle_delay`. Wait for an ongoing refresh attempt to finish
     // before checking for idle masters, because refreshes for masters that do
-    // not use `before-operation` activation hold no lease.
+    // not use `before_operation` activation hold no lease.
     let _idle_supervisor = {
         let manager = Arc::clone(&availability_manager);
         let status = Arc::clone(&status);
@@ -7762,357 +9578,443 @@ async fn main() -> Result<(), String> {
     loop {
         tokio::select! {
 
-                 Some(snapshot_refresh) = snapshot_refresh_rx.recv() => {
-                     handle_snapshot_refresh(
-                        snapshot_refresh,
-                        SnapshotRefreshContext {
-                            config: &config,
-                            status: &status,
-                            io_stats: &io_stats,
-                            shutdown_requested: &shutdown_requested,
-                            availability_manager: &availability_manager,
-                        },
-                        &mut runtime_views,
-                        &mut runtime_reflections,
-                    ).await;
-                 }
-                Some(auto_refresh) = auto_refresh_refresh_rx.recv() => {
-                    handle_snapshot_refresh(
-                        auto_refresh,
-                        SnapshotRefreshContext {
-                            config: &config,
-                            status: &status,
-                            io_stats: &io_stats,
-                            shutdown_requested: &shutdown_requested,
-                            availability_manager: &availability_manager,
-                        },
-                        &mut runtime_views,
-                        &mut runtime_reflections,
-                    ).await;
-        }
-                _ = shutdown_signal_rx.changed() => {
-                     info!("Shutdown requested.");
-                     mark_shutdown(&status, &snapshot_shutdown_tx).await;
-                     break;
-                 }
-
-                 _ = async {
-                     if let Some(deadline) = refresh_deadline {
-                         tokio::time::sleep_until(deadline).await;
-                     } else {
-                         std::future::pending::<()>().await;
-                     }
-                 } => {
-                     handle_periodic_refresh_deadline(
-                         &refresh_state,
-                         &refresh_tx,
-                         &mut refresh_deadline,
-                         refresh_interval,
-                     )
-                     .await;
-                 }
-
-                 _ = async {
-                     match read_refresh_deadline {
-                         Some(deadline) => tokio::time::sleep_until(deadline).await,
-                         None => std::future::pending::<()>().await,
-                     }
-                 } => {
-                     handle_read_refresh_deadline(
-                         &refresh_state,
-                         &refresh_tx,
-                         &mut refresh_deadline,
-                         &mut read_refresh_deadline,
-                         refresh_interval,
-                     )
-                     .await;
-                 }
-
-                 _ = async {
-                     match playback_refresh_deadline {
-                         Some(deadline) => tokio::time::sleep_until(deadline).await,
-                         None => std::future::pending::<()>().await,
-                     }
-                 } => {
-                     playback_refresh_deadline = None;
-
-                     if config.refresh.playback_episode_refresh_threshold == 0 {
-                         playback_refresh_pending = false;
-                     } else {
-                         try_queue_playback_episode_refresh(
-                             &mut playback_refresh_pending,
-                             &mut playback_refresh_deadline,
-                             &refresh_state,
-                             &refresh_tx,
-                         )
-                         .await;
-                     }
-                 }
-
-                 Ok(()) = read_refresh_rx.changed() => {
-                     handle_read_refresh_notification(
-                         &mut read_refresh_rx,
-                         &refresh_state,
-                         read_delay,
-                         &mut refresh_deadline,
-                         &mut read_refresh_deadline,
-                         refresh_interval,
-                     )
-                     .await;
-                 }
-
-                 Some(observation) = playback_item_rx.recv() => {
-                     let threshold =
-                         config.refresh.playback_episode_refresh_threshold as usize;
-
-                     if threshold == 0 {
-                         playback_refresh_pending = false;
-                         playback_refresh_deadline = None;
-                     } else {
-                         for item_id in &observation.item_ids {
-                             let mut best_match: Option<(
-                                 usize,
-                                 Option<String>,
-                                 Option<String>,
-                             )> = None;
-                             let mut series_metadata: Option<(
-                                 Option<String>,
-                                 Option<String>,
-                             )> = None;
-
-                             // A master can be exposed through more than one
-                             // runtime view. Emit one observation per file and
-                             // retain the lowest valid remaining count.
-                             for view in runtime_views.iter().filter(|view| {
-                                 view.application.master.id == observation.master_id
-                             }) {
-                                 let Some(item) = view
-                                    .library_index
-                                    .get(&view.application.library, item_id)
-                                else {
-                                    continue;
-                                };
-
-                                 if series_metadata.is_none() {
-                                     series_metadata = Some((
-                                         item.series_name.clone(),
-                                         item.series_id.clone(),
-                                     ));
-                                 }
-
-                                 if let Some(remaining) =
-                                     selection::selected_series_episodes_remaining_indexed(
-                                        &view.application.library,
-                                        &view.library_index,
-                                        &view.application.selected,
-                                        item_id,
-                                    )
-                                 {
-                                     let replace = best_match
-                                         .as_ref()
-                                         .is_none_or(|(current, _, _)| remaining < *current);
-                                     if replace {
-                                         best_match = Some((
-                                             remaining,
-                                             item.series_name.clone(),
-                                             item.series_id.clone(),
-                                         ));
-                                     }
-                                 }
-                             }
-
-                             let remaining = best_match
-                                 .as_ref()
-                                 .map(|(remaining, _, _)| *remaining);
-                             let (series_name, series_id) = best_match
-                                 .as_ref()
-                                 .map(|(_, name, id)| (name.clone(), id.clone()))
-                                 .or(series_metadata)
-                                 .unwrap_or((None, None));
-                             let threshold_reached =
-                                 remaining.is_some_and(|count| count <= threshold);
-
-                             info!(
-                                 master_id = %observation.master_id,
-                                 item_id = %item_id,
-                                 selected_series_match = remaining.is_some(),
-                                 series_name = ?series_name,
-                                 series_id = ?series_id,
-                                 selected_episodes_remaining = ?remaining,
-                                 threshold,
-                                 threshold_reached,
-                                 "Playback episode refresh observation."
-                             );
-
-                             if threshold_reached {
-                                 playback_refresh_pending = true;
-                             }
-                         }
-
-                         try_queue_playback_episode_refresh(
-                             &mut playback_refresh_pending,
-                             &mut playback_refresh_deadline,
-                             &refresh_state,
-                             &refresh_tx,
-                         )
-                         .await;
-                     }
-                 }
-
-                 Some(request) = refresh_rx.recv() => {
-                     if matches!(&request, RefreshRequest::Manual { .. }) {
-                         // A dequeued manual refresh satisfies any pending playback trigger.
-                         playback_refresh_pending = false;
-                         playback_refresh_deadline = None;
-                         while playback_item_rx.try_recv().is_ok() {}
-                     } else if matches!(
-                         &request,
-                         RefreshRequest::ReloadFull { apply: true, .. }
-                     ) {
-                         // Preserve pending playback work until configuration adoption succeeds.
-                     } else if config.refresh.playback_episode_refresh_threshold > 0 {
-                         // The received request freed the capacity-one queue slot.
-                         try_queue_playback_episode_refresh(
-                             &mut playback_refresh_pending,
-                             &mut playback_refresh_deadline,
-                             &refresh_state,
-                             &refresh_tx,
-                         )
-                         .await;
-                     } else {
-                         playback_refresh_pending = false;
-                         playback_refresh_deadline = None;
-                     }
-
-                     match request {
-                          RefreshRequest::CacheReconcile { force } => {
-                              handle_cache_reconcile(
-                                  &config,
-                                  &runtime_views,
-                                  force,
-                                  &status,
-                              ).await;
-                          }
-                          RefreshRequest::Manual { force } => {
-                              let succeeded = handle_manual_refresh(
-                                  ManualRefreshContext {
-                                      config: &config,
-                                      refresh_state: &refresh_state,
-                                      status: &status,
-                                      io_stats: &io_stats,
-                                      shutdown_requested: &shutdown_requested,
-                                      availability_manager: &availability_manager,
-                                  },
-                                  &mut runtime_views,
-                                  &mut runtime_reflections,
-                                  force,
-                              ).await;
-
-                              if succeeded {
-                                  refresh_deadline = if refresh_interval.is_zero() {
-                                      None
-                                  } else {
-                                      Some(tokio::time::Instant::now() + refresh_interval)
-                                  };
-
-                                  let mut state = refresh_state.lock().await;
-                                  state.next_scheduled_refresh =
-                                      scheduled_refresh_system_time(refresh_interval);
-                              }
-                          }
-                          RefreshRequest::RefreshReflections { id, force } => {
-                              if !handle_refresh_reflections_request(
-                                  id,
-                                  force,
-                                  &config,
-                                  &runtime_views,
-                                  &mut runtime_reflections,
-                                  &status,
-                                  &availability_manager,
-                              )
-                              .await
-                              {
-                                  continue;
-                              }
-                          }
-                          RefreshRequest::ValidateCache => {
-                             handle_validate_cache(
-                                 &runtime_views,
-                                 &status,
-                                 &availability_manager,
-                             ).await;
-                         }
-                             RefreshRequest::MaintainCache => {
-                     handle_maintain_cache_blocking(&config, &runtime_views).await;
-                 }
-                                                                                                                                                                                                                         RefreshRequest::ReloadWhatIf { config_path } => {
-                 handle_reload_what_if(config_path, &runtime_views).await;
-                 }
-                           RefreshRequest::ReloadFull { apply, force } => {
-                     match handle_reload_full(
-                         apply,
-                         force,
-                         config_path.as_path(),
-                         &mut runtime_views,
-                         &mut runtime_reflections,
-                         &mut sessions,
-                         FullReloadContext {
-                             status: &status,
-                             read_refresh_tx: &read_refresh_tx,
-                             io_stats: &io_stats,
-                             availability_manager: &availability_manager,
-                             auto_refresh_request_tx: &auto_refresh_request_tx,
-                             auto_refresh_retry_state: &auto_refresh_retry_state,
-                         },
-                     )
-                     .await
-                     {
-                                                  Ok(Some((new_config, session_poll_apis, episode_refresh_poll_apis))) => {
-                             if let Err(error) = adopt_reloaded_configuration(
-                                 new_config,
-                                 session_poll_apis,
-                                 episode_refresh_poll_apis,
-                                 ReloadAdoptionContext {
-                                     config: &mut config,
-                                     snapshot_provider: &snapshot_provider,
+                         Some(request) = reflection_refresh_rx.recv() => {
+                             let registry = status.lock().await.namespace_scan_registry();
+                             let already_leased_master_ids = if request.already_leased {
+                                 HashSet::from([request.master_id.clone()])
+                             } else {
+                                 HashSet::new()
+                             };
+                             let failures = refresh_reflection_namespaces(
+                                 &ReflectionRefreshContext {
+                                     config: &config,
+                                     runtime_views: &runtime_views,
+                                     registry: &registry,
                                      availability_manager: &availability_manager,
-                                     refresh_state: &refresh_state,
-                                     refresh_interval: &mut refresh_interval,
-                                     read_delay: &mut read_delay,
-                                     refresh_deadline: &mut refresh_deadline,
-                                     read_refresh_deadline: &mut read_refresh_deadline,
-                                     snapshot_shutdown_tx: &mut snapshot_shutdown_tx,
-                                     snapshot_task: &mut snapshot_task,
-                                     snapshot_refresh_rx: &mut snapshot_refresh_rx,
-                                     snapshot_refresh_tx: &snapshot_refresh_tx,
-                                     status: &status,
-                                     auto_refresh_retry_state: &auto_refresh_retry_state,
                                  },
+                                 &mut runtime_reflections,
+                                 Some(&request.master_id),
+                                 None,
+                                 false,
+                                 already_leased_master_ids,
                              )
-                             .await
-                             {
-                                 error!("Fatal full reload failure: {error}");
-                                 fatal_error = Some(error);
-                                 break;
-                             }
-
-                             // The new runtime configuration is active. Discard
-                             // pending work and observations from the old one.
-                             playback_refresh_pending = false;
-                             playback_refresh_deadline = None;
-                             while playback_item_rx.try_recv().is_ok() {}
+                             .await;
+                             let _ = request.reply.send(
+                                 failures
+                                     .into_iter()
+                                     .map(|failure| failure.message)
+                                     .collect(),
+                             );
                          }
-                         Ok(None) => {}
-                         Err(error) => {
-                             error!("Fatal full reload failure: {error}");
-                             fatal_error = Some(error);
+
+                         Some(snapshot_refresh) = snapshot_refresh_rx.recv() => {
+                             handle_snapshot_refresh(
+                                snapshot_refresh,
+                                SnapshotRefreshContext {
+                                    config: &config,
+                                    status: &status,
+                                    io_stats: &io_stats,
+                                    shutdown_requested: &shutdown_requested,
+                                    availability_manager: &availability_manager,
+                                },
+                                &mut runtime_views,
+                                &mut runtime_reflections,
+                            ).await;
+                         }
+                        Some(auto_refresh) = auto_refresh_refresh_rx.recv() => {
+                            handle_snapshot_refresh(
+                                auto_refresh,
+                                SnapshotRefreshContext {
+                                    config: &config,
+                                    status: &status,
+                                    io_stats: &io_stats,
+                                    shutdown_requested: &shutdown_requested,
+                                    availability_manager: &availability_manager,
+                                },
+                                &mut runtime_views,
+                                &mut runtime_reflections,
+                            ).await;
+                }
+                        _ = shutdown_signal_rx.changed() => {
+                             info!("Shutdown requested.");
+                             mark_shutdown(&status, &snapshot_shutdown_tx).await;
                              break;
                          }
-                     }
-                 }
+
+                         _ = async {
+                             if let Some(deadline) = refresh_deadline {
+                                 tokio::time::sleep_until(deadline).await;
+                             } else {
+                                 std::future::pending::<()>().await;
+                             }
+                         } => {
+                             handle_periodic_refresh_deadline(
+                                 &refresh_state,
+                                 &refresh_tx,
+                                 &mut refresh_deadline,
+                                 refresh_interval,
+                             )
+                             .await;
+                         }
+
+                         _ = async {
+                             match read_refresh_deadline {
+                                 Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                 None => std::future::pending::<()>().await,
+                             }
+                         } => {
+                             handle_read_refresh_deadline(
+                                 &refresh_state,
+                                 &refresh_tx,
+                                 &mut refresh_deadline,
+                                 &mut read_refresh_deadline,
+                                 refresh_interval,
+                             )
+                             .await;
+                         }
+
+                         _ = async {
+                             match playback_refresh_deadline {
+                                 Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                 None => std::future::pending::<()>().await,
+                             }
+                         } => {
+                             playback_refresh_deadline = None;
+
+                             if config.refresh.playback_episode_refresh_threshold == 0 {
+                                 playback_refresh_pending.clear();
+                             } else {
+                                 try_queue_playback_episode_refresh(
+                                     &mut playback_refresh_pending,
+                                     &mut playback_refresh_deadline,
+                                     &refresh_state,
+                                     &refresh_tx,
+                                     |master_id, item_id| {
+                                        playback_item_needs_refresh(
+                                            &runtime_views,
+                                            master_id,
+                                            item_id,
+                                            config.refresh.playback_episode_refresh_threshold as usize,
+                                        )
+                                    },
+                                 )
+                                 .await;
+                             }
+                         }
+
+                         Ok(()) = read_refresh_rx.changed() => {
+                             handle_read_refresh_notification(
+                                 &mut read_refresh_rx,
+                                 &refresh_state,
+                                 read_delay,
+                                 &mut refresh_deadline,
+                                 &mut read_refresh_deadline,
+                                 refresh_interval,
+                             )
+                             .await;
+                         }
+
+                         Some(observation) = playback_item_rx.recv() => {
+                             let threshold =
+                                 config.refresh.playback_episode_refresh_threshold as usize;
+
+                             debug!(
+                                 master_id = %observation.master_id,
+                                 item_ids = ?observation.item_ids,
+                                 threshold,
+                                 "Playback episode refresh observation received by refresh coordinator."
+                             );
+
+                             if threshold == 0 {
+                                 playback_refresh_pending.clear();
+                                 playback_refresh_deadline = None;
+                             } else {
+                                 // A master can be exposed through more than one
+                                 // runtime view. Count once over all of their
+                                 // current selections.
+                                 let view_selections = playback_view_selections(
+                                     &runtime_views,
+                                     &observation.master_id,
+                                 );
+
+                                 for item_id in &observation.item_ids {
+                                     let remaining = selection::consecutive_selected_episodes(
+                                         &view_selections,
+                                         item_id,
+                                     );
+                                     let threshold_reached =
+                                         playback_episode_refresh_threshold_reached(remaining, threshold);
+
+                                     debug!(
+                                         master_id = %observation.master_id,
+                                         item_id = %item_id,
+                                         view_count = view_selections.len(),
+                                         consecutive_selected_episodes = ?remaining,
+                                         threshold,
+                                         threshold_reached,
+                                         "Playback episode refresh observation."
+                                     );
+
+                                     if threshold_reached {
+                                         match availability_manager
+                                             .episode_refresh_threshold_activation_enabled(
+                                                 &observation.master_id,
+                                             )
+                                         {
+                                             Ok(true) => {
+                                                 playback_refresh_pending
+                                                    .entry(observation.master_id.clone())
+                                                    .or_default()
+                                                    .insert(item_id.clone());
+                                             }
+                                             Ok(false) => {}
+                                             Err(error) => warn!(
+                                                 "Could not check episode-threshold activation for master '{}': {error}",
+                                                 observation.master_id
+                                             ),
+                                         }
+                                     }
+                                 }
+
+                                 try_queue_playback_episode_refresh(
+                                     &mut playback_refresh_pending,
+                                     &mut playback_refresh_deadline,
+                                     &refresh_state,
+                                     &refresh_tx,
+                                     |master_id, item_id| {
+                                        playback_item_needs_refresh(
+                                            &runtime_views,
+                                            master_id,
+                                            item_id,
+                                            config.refresh.playback_episode_refresh_threshold as usize,
+                                        )
+                                    },
+                                 )
+                                 .await;
+                             }
+                         }
+
+                         Some(request) = refresh_rx.recv() => {
+                             if matches!(&request, RefreshRequest::Manual { .. }) {
+                                 // A dequeued manual refresh satisfies any pending playback trigger.
+                                 playback_refresh_pending.clear();
+                                 playback_refresh_deadline = None;
+                                 while playback_item_rx.try_recv().is_ok() {}
+                             } else if matches!(
+                                 &request,
+                                 RefreshRequest::ReloadFull { apply: true, .. }
+                             ) {
+                                 // Preserve pending playback work until configuration adoption succeeds.
+                             } else if config.refresh.playback_episode_refresh_threshold > 0 {
+                                 // The received request freed the capacity-one queue slot.
+                                 try_queue_playback_episode_refresh(
+                                     &mut playback_refresh_pending,
+                                     &mut playback_refresh_deadline,
+                                     &refresh_state,
+                                     &refresh_tx,
+                                     |master_id, item_id| {
+                                        playback_item_needs_refresh(
+                                            &runtime_views,
+                                            master_id,
+                                            item_id,
+                                            config.refresh.playback_episode_refresh_threshold as usize,
+                                        )
+                                    },
+                                 )
+                                 .await;
+                             } else {
+                                 playback_refresh_pending.clear();
+                                 playback_refresh_deadline = None;
+                             }
+
+                             let episode_threshold_master_ids = match &request {
+                                 RefreshRequest::PlaybackEpisodeThreshold { master_ids } => {
+                                     master_ids.clone()
+                                 }
+                                 _ => Vec::new(),
+                             };
+                             let force = match &request {
+                                 RefreshRequest::Manual { force, .. } => *force,
+                                 _ => false,
+                             };
+
+                             match request {
+                                  RefreshRequest::CacheReconcile { force } => {
+                                      let operation = history::global()
+            .begin(history::Event::Reconcile, history::Trigger::Socket);
+        operation.run(handle_cache_reconcile(
+                                          &config,
+                                          &runtime_views,
+                                          force,
+                                          &status,
+                                      )).await;
+        operation.complete();
+                                  }
+                                  RefreshRequest::Manual { .. }
+                                  | RefreshRequest::PlaybackEpisodeThreshold { .. } => {
+                                      let origin = match &request {
+                                          RefreshRequest::Manual { origin, .. } => *origin,
+                                          RefreshRequest::PlaybackEpisodeThreshold { .. } => RefreshOrigin::ReadActivity,
+                                          _ => unreachable!("refresh request arm is exhaustive"),
+                                      };
+                                      let history_trigger = match (&request, origin) {
+                                          (RefreshRequest::PlaybackEpisodeThreshold { .. }, _) => history::Trigger::Playback,
+                                          (_, RefreshOrigin::Manual) => history::Trigger::Socket,
+                                          (_, RefreshOrigin::Scheduled) => history::Trigger::Schedule,
+                                          (_, RefreshOrigin::ReadActivity) => history::Trigger::ReadActivity,
+                                      };
+                                      let activation_trigger = match (&request, origin) {
+                                          (RefreshRequest::PlaybackEpisodeThreshold { .. }, _) => config::MasterTrigger::EpisodeRefreshThreshold,
+                                          (_, RefreshOrigin::Manual) => config::MasterTrigger::ManualRefresh,
+                                          (_, RefreshOrigin::Scheduled) => config::MasterTrigger::PeriodicSnapshot,
+                                          (_, RefreshOrigin::ReadActivity) => config::MasterTrigger::ReadActivity,
+                                      };
+                                      let operation = history::global()
+                                          .begin(history::Event::Refresh, history_trigger);
+                                      let succeeded = operation.run(handle_manual_refresh(
+                                          ManualRefreshContext {
+                                              config: &config,
+                                              activation_trigger,
+                                              refresh_state: &refresh_state,
+                                              status: &status,
+                                              io_stats: &io_stats,
+                                              shutdown_requested: &shutdown_requested,
+                                              availability_manager: &availability_manager,
+                                              task_lockout_manager: &task_lockout_manager,
+                                              episode_threshold_master_ids: &episode_threshold_master_ids,
+                                          },
+                                          &mut runtime_views,
+                                          &mut runtime_reflections,
+                                          force,
+                                          match origin {
+                                              RefreshOrigin::Manual => JellyfinLibraryScanTrigger::Manual,
+                                              RefreshOrigin::Scheduled | RefreshOrigin::ReadActivity => {
+                                                  JellyfinLibraryScanTrigger::Automatic
+                                              }
+                                          },
+                                      )).await;
+                                      operation.complete();
+
+                                      if succeeded {
+                                          refresh_deadline = if refresh_interval.is_zero() {
+                                              None
+                                          } else {
+                                              Some(tokio::time::Instant::now() + refresh_interval)
+                                          };
+
+                                          let mut state = refresh_state.lock().await;
+                                          state.next_scheduled_refresh =
+                                              scheduled_refresh_system_time(refresh_interval);
+                                      }
+                                  }
+                                  RefreshRequest::RefreshReflections { id, force } => {
+                                      let operation = history::global()
+                                          .begin(history::Event::Refresh, history::Trigger::Socket);
+                                      let handled = operation.run(handle_refresh_reflections_request(
+                                          id,
+                                          force,
+                                          &config,
+                                          &runtime_views,
+                                          &mut runtime_reflections,
+                                          &status,
+                                          &availability_manager,
+                                      ))
+                                      .await;
+                                      operation.complete();
+                                      if !handled {
+                                          continue;
+                                      }
+                                  }
+                                  RefreshRequest::ValidateCache => {
+                                     let operation = history::global()
+            .begin(history::Event::Validate, history::Trigger::Socket);
+        operation.run(handle_validate_cache(
+                                         &runtime_views,
+                                         &status,
+                                         &availability_manager,
+                                     )).await;
+        operation.complete();
+                                 }
+                                     RefreshRequest::MaintainCache => {
+                             handle_maintain_cache_blocking(&config, &runtime_views).await;
+                         }
+                                                                                                                                                                                                                                 RefreshRequest::ReloadWhatIf { config_path } => {
+                         let operation = history::global()
+                             .begin(history::Event::Reload, history::Trigger::Socket);
+                         operation.run(handle_reload_what_if(config_path, &runtime_views)).await;
+                         operation.complete();
+                         }
+                                   RefreshRequest::ReloadFull { apply, force } => {
+                             let operation = history::global()
+                                 .begin(history::Event::Reload, history::Trigger::Socket);
+                             let reload_result = operation.run(handle_reload_full(
+                                 apply,
+                                 force,
+                                 config_path.as_path(),
+                                 &mut runtime_views,
+                                 &mut runtime_reflections,
+                                 &mut sessions,
+                                 FullReloadContext {
+                                     status: &status,
+                                     read_refresh_tx: &read_refresh_tx,
+                                     io_stats: &io_stats,
+                                     availability_manager: &availability_manager,
+                                     auto_refresh_request_tx: &auto_refresh_request_tx,
+                                     auto_refresh_retry_state: &auto_refresh_retry_state,
+                                 },
+                             )).await;
+                             operation.complete();
+                             drop(operation);
+                             match reload_result
+                             {
+                                                          Ok(Some((new_config, session_poll_apis, episode_refresh_poll_apis))) => {
+                                     if let Err(error) = adopt_reloaded_configuration(
+                                         new_config,
+                                         session_poll_apis,
+                                         episode_refresh_poll_apis,
+                                         ReloadAdoptionContext {
+                                             config: &mut config,
+                                             snapshot_provider: &snapshot_provider,
+                                             availability_manager: &availability_manager,
+                                             task_lockout_manager: &task_lockout_manager,
+                                             refresh_state: &refresh_state,
+                                             refresh_interval: &mut refresh_interval,
+                                             read_delay: &mut read_delay,
+                                             refresh_deadline: &mut refresh_deadline,
+                                             read_refresh_deadline: &mut read_refresh_deadline,
+                                             snapshot_shutdown_tx: &mut snapshot_shutdown_tx,
+                                             snapshot_task: &mut snapshot_task,
+                                             snapshot_refresh_rx: &mut snapshot_refresh_rx,
+                                             snapshot_refresh_tx: &snapshot_refresh_tx,
+                                             reflection_refresh_tx: &reflection_refresh_tx,
+                                             status: &status,
+                                             auto_refresh_retry_state: &auto_refresh_retry_state,
+                                         },
+                                     )
+                                     .await
+                                     {
+                                         error!("Fatal full reload failure: {error}");
+                                         fatal_error = Some(error);
+                                         break;
+                                     }
+
+                                     // The new runtime configuration is active. Discard
+                                     // pending work and observations from the old one.
+                                     playback_refresh_pending.clear();
+                                     playback_refresh_deadline = None;
+                                     while playback_item_rx.try_recv().is_ok() {}
+                                 }
+                                 Ok(None) => {}
+                                 Err(error) => {
+                                     error!("Fatal full reload failure: {error}");
+                                     fatal_error = Some(error);
+                                     break;
+                                 }
+                             }
+                         }
+                                                                                                                                                                                                                                                                 }
+                                                                                                                                                                                                                                                             }
                                                                                                                                                                                                                                                          }
-                                                                                                                                                                                                                                                     }
-                                                                                                                                                                                                                                                 }
     }
 
     shutdown_requested.store(true, Ordering::SeqCst);
@@ -8384,6 +10286,7 @@ mod auto_refresh_retry_tests {
 #[cfg(test)]
 mod maintenance_dispatcher_tests {
     use super::*;
+    use crate::config::PlaybackGateConfig;
     #[test]
     fn reload_what_if_command_accepts_default_config_path() {
         let default_path = Path::new("/etc/jpc/config.yaml");
@@ -8582,6 +10485,7 @@ mod maintenance_dispatcher_tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![],
         };
 
@@ -8601,6 +10505,7 @@ mod maintenance_dispatcher_tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![],
         };
 
@@ -8614,6 +10519,7 @@ mod maintenance_dispatcher_tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".into(),
                 lockout: "1m".into(),
                 read_delay: "0s".into(),
@@ -8650,6 +10556,7 @@ mod maintenance_dispatcher_tests {
                 item("high", "High", "/media/high.mkv", 12),
             ],
             next_up: vec![],
+            currently_watching: Vec::new(),
         };
 
         let master_libraries = HashMap::from([("test_master".into(), library.clone())]);
@@ -8806,6 +10713,7 @@ mod maintenance_dispatcher_tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![],
             };
 
@@ -8821,6 +10729,7 @@ mod maintenance_dispatcher_tests {
                 limits: None,
                 uid: 1000,
                 gid: 1000,
+                playback_gate: PlaybackGateConfig::default(),
                 rules: vec![],
             };
 
@@ -8837,6 +10746,7 @@ mod maintenance_dispatcher_tests {
                 refresh: RefreshConfig {
                     read_trigger: crate::config::ReadTrigger::Disabled,
                     playback_episode_refresh_threshold: 0,
+                    jellyfin_library_scan: Default::default(),
                     interval: "1h".into(),
                     lockout: "1m".into(),
                     read_delay: "0s".into(),
@@ -8870,6 +10780,7 @@ mod maintenance_dispatcher_tests {
             let library = MediaLibrary {
                 items: vec![item],
                 next_up: vec![],
+                currently_watching: Vec::new(),
             };
 
             let master_libraries = HashMap::from([("test_master".into(), library.clone())]);
@@ -9365,6 +11276,58 @@ mod status_socket_regression_tests {
         assert!(!socket_path.exists());
     }
 
+    fn pending_refresh(master_ids: &[&str]) -> PendingPlaybackRefresh {
+        master_ids
+            .iter()
+            .map(|id| (id.to_string(), ["episode".to_string()].into()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn playback_episode_refresh_drops_requests_no_longer_needed() {
+        let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
+        let refresh_state = Arc::new(Mutex::new(RefreshState {
+            active_since: None,
+            last_completed: None,
+            lockout: Duration::ZERO,
+            next_scheduled_refresh: None,
+        }));
+        let mut pending = pending_refresh(&["master-a", "master-b"]);
+        let mut retry_deadline = None;
+
+        try_queue_playback_episode_refresh(
+            &mut pending,
+            &mut retry_deadline,
+            &refresh_state,
+            &refresh_tx,
+            |master_id, _| master_id == "master-b",
+        )
+        .await;
+
+        match refresh_rx.try_recv() {
+            Ok(RefreshRequest::PlaybackEpisodeThreshold { master_ids }) => {
+                assert_eq!(master_ids, vec!["master-b"]);
+            }
+            _ => panic!("expected a refresh for master-b only"),
+        }
+
+        refresh_state.lock().await.active_since = None;
+        pending = pending_refresh(&["master-a"]);
+        try_queue_playback_episode_refresh(
+            &mut pending,
+            &mut retry_deadline,
+            &refresh_state,
+            &refresh_tx,
+            |_, _| false,
+        )
+        .await;
+
+        assert!(pending.is_empty());
+        assert!(retry_deadline.is_none());
+        assert!(refresh_state.lock().await.active_since.is_none());
+        assert!(refresh_rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn playback_episode_refresh_success_clears_pending_and_marks_active() {
         let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
@@ -9374,7 +11337,7 @@ mod status_socket_regression_tests {
             lockout: Duration::ZERO,
             next_scheduled_refresh: None,
         }));
-        let mut pending = true;
+        let mut pending = pending_refresh(&["master-a"]);
         let mut retry_deadline = None;
 
         try_queue_playback_episode_refresh(
@@ -9382,16 +11345,19 @@ mod status_socket_regression_tests {
             &mut retry_deadline,
             &refresh_state,
             &refresh_tx,
+            |_, _| true,
         )
         .await;
 
-        assert!(!pending);
+        assert!(pending.is_empty());
         assert!(retry_deadline.is_none());
         assert!(refresh_state.lock().await.active_since.is_some());
-        assert!(matches!(
-            refresh_rx.recv().await,
-            Some(RefreshRequest::Manual { force: false })
-        ));
+        match refresh_rx.recv().await {
+            Some(RefreshRequest::PlaybackEpisodeThreshold { master_ids }) => {
+                assert_eq!(master_ids, vec!["master-a"]);
+            }
+            _ => panic!("unexpected refresh request"),
+        }
     }
 
     #[tokio::test]
@@ -9405,7 +11371,7 @@ mod status_socket_regression_tests {
             lockout: Duration::ZERO,
             next_scheduled_refresh: None,
         }));
-        let mut pending = true;
+        let mut pending = pending_refresh(&["master-a"]);
         let mut retry_deadline = None;
 
         try_queue_playback_episode_refresh(
@@ -9413,10 +11379,11 @@ mod status_socket_regression_tests {
             &mut retry_deadline,
             &refresh_state,
             &refresh_tx,
+            |_, _| true,
         )
         .await;
 
-        assert!(pending);
+        assert_eq!(pending, pending_refresh(&["master-a"]));
         let deadline = retry_deadline.expect("full queue should schedule a retry");
         assert!(deadline > tokio::time::Instant::now());
         assert!(refresh_state.lock().await.active_since.is_none());
@@ -9435,7 +11402,7 @@ mod status_socket_regression_tests {
             lockout: Duration::ZERO,
             next_scheduled_refresh: None,
         }));
-        let mut pending = true;
+        let mut pending = pending_refresh(&["master-a"]);
         let mut retry_deadline = None;
 
         try_queue_playback_episode_refresh(
@@ -9443,10 +11410,11 @@ mod status_socket_regression_tests {
             &mut retry_deadline,
             &refresh_state,
             &refresh_tx,
+            |_, _| true,
         )
         .await;
 
-        assert!(pending);
+        assert_eq!(pending, pending_refresh(&["master-a"]));
         let deadline = retry_deadline.expect("active refresh should schedule a retry");
         assert!(deadline > tokio::time::Instant::now());
         assert!(refresh_rx.try_recv().is_err());
@@ -9461,7 +11429,7 @@ mod status_socket_regression_tests {
             lockout: Duration::from_secs(30),
             next_scheduled_refresh: None,
         }));
-        let mut pending = true;
+        let mut pending = pending_refresh(&["master-a"]);
         let mut retry_deadline = None;
 
         try_queue_playback_episode_refresh(
@@ -9469,10 +11437,11 @@ mod status_socket_regression_tests {
             &mut retry_deadline,
             &refresh_state,
             &refresh_tx,
+            |_, _| true,
         )
         .await;
 
-        assert!(pending);
+        assert_eq!(pending, pending_refresh(&["master-a"]));
         let deadline = retry_deadline.expect("active lockout should schedule a retry");
         assert!(deadline > tokio::time::Instant::now());
         assert!(refresh_state.lock().await.active_since.is_none());
@@ -9490,7 +11459,7 @@ mod status_socket_regression_tests {
             lockout: Duration::ZERO,
             next_scheduled_refresh: None,
         }));
-        let mut pending = true;
+        let mut pending = pending_refresh(&["master-a"]);
         let mut retry_deadline = None;
 
         try_queue_playback_episode_refresh(
@@ -9498,10 +11467,11 @@ mod status_socket_regression_tests {
             &mut retry_deadline,
             &refresh_state,
             &refresh_tx,
+            |_, _| true,
         )
         .await;
 
-        assert!(!pending);
+        assert!(pending.is_empty());
         assert!(retry_deadline.is_none());
         assert!(refresh_state.lock().await.active_since.is_none());
     }
@@ -9543,6 +11513,7 @@ mod status_socket_regression_tests {
                 manual_refresh_notify_tx,
                 refresh_state,
                 availability,
+                log_control: None,
             },
         ));
 
@@ -10017,7 +11988,7 @@ mod auto_refresh_deactivation_integration_tests {
             |program: &str, args: Vec<String>, idle_delay: Option<String>| LifecycleCommandConfig {
                 command: command(program, args),
                 timeout: "2s".into(),
-                automatic: crate::config::AutomaticCommandPolicy::Always,
+                automatic: crate::config::AutomaticCommandPolicy::WhenTriggered,
                 manual: crate::config::ManualCommandPolicy::Disabled,
                 idle_delay,
                 ..Default::default()
@@ -10098,6 +12069,9 @@ mod auto_refresh_deactivation_integration_tests {
             idle_deactivations: 0,
             jellyfin_library_snapshot: SnapshotDatasetStatus::new(None),
             master_metadata_snapshot: SnapshotDatasetStatus::new(None),
+            jellyfin_library_scan: status::JellyfinLibraryScanStatus::default(),
+            media_info_repair: status::MediaInfoRepairStatus::default(),
+            jellyfin_followup_tasks: Vec::new(),
         });
 
         let snapshot_config = LibrarySnapshotConfig {
@@ -10136,11 +12110,13 @@ mod auto_refresh_deactivation_integration_tests {
         ));
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let (refresh_tx, mut refresh_rx) = mpsc::channel(2);
+        let (reflection_refresh_tx, _reflection_refresh_rx) = mpsc::channel(1);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let callback = make_auto_refresh_callback(
             &master,
             &snapshot_config,
             &retry_config,
+            &config::JellyfinLibraryScanConfig::default(),
             true,
             request_tx,
             Arc::clone(&retry_state),
@@ -10155,9 +12131,13 @@ mod auto_refresh_deactivation_integration_tests {
         let worker = tokio::spawn(run_auto_refresh_task(
             request_rx,
             refresh_tx,
-            Arc::clone(&manager),
-            true,
-            Arc::clone(&status),
+            AutoRefreshTaskContext {
+                reflection_refresh_tx,
+                availability_manager: Arc::clone(&manager),
+                task_lockout_manager: Arc::new(task_lockout::TaskLockoutManager::default()),
+                availability_enabled: true,
+                status: Arc::clone(&status),
+            },
             Arc::clone(&retry_state),
             shutdown_rx,
         ));
@@ -10309,5 +12289,547 @@ mod auto_refresh_deactivation_integration_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod live_playback_episode_refresh_integration_tests {
+    use super::*;
+    use crate::config::{
+        ActivationTrigger, AvailabilityConfig, FilesystemReadinessConfig, JellyfinConfig,
+        LibraryRetryConfig, MasterAvailabilityConfig, MasterConfig, MasterType, PathMapping,
+        ReadinessConfig, RefreshConfig,
+    };
+    use crate::jellyfin::MediaType;
+    use crate::master_availability::MasterAvailabilityManager;
+    use crate::playback_gate::{Admission, LivePlaybackPollerHarness};
+    use crate::selection::{
+        MediaLibraryIndex, SelectedMedia, ViewSelection, consecutive_selected_episodes,
+    };
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires provisioned Jellyfin fixtures and live integration-test server"]
+    async fn live_playback_episode_threshold_triggers_all_master_refresh()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let data_dir = std::env::var_os("JPC_JELLYFIN_TEST_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("tests/jellyfin/.data"));
+
+        let selected_version = std::env::var("JPC_JELLYFIN_VERSION").ok();
+        let versions =
+            crate::jellyfin_test_support::selected_versions(selected_version.as_deref())?;
+
+        for version in versions {
+            eprintln!("Testing live playback episode refresh against Jellyfin {version}");
+
+            let credentials: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                data_dir.join(format!("credentials-{version}.json")),
+            )?)?;
+
+            let base = credentials["url"]
+                .as_str()
+                .ok_or("credential URL missing")?;
+            let api_key = credentials["api_key"].as_str().ok_or("API key missing")?;
+            let user_id = credentials["user_id"].as_str().ok_or("user ID missing")?;
+            let username = credentials["username"].as_str().ok_or("username missing")?;
+            let password = credentials["password"].as_str().ok_or("password missing")?;
+
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()?;
+
+            let client_header = concat!(
+                "MediaBrowser Client=\"JPC Integration Tests\", ",
+                "Device=\"Local Test\", DeviceId=\"jpc-integration-tests\", ",
+                "Version=\"0.1.0\""
+            );
+
+            let auth: serde_json::Value = client
+                .post(format!("{base}/Users/AuthenticateByName"))
+                .header("Authorization", client_header)
+                .json(&serde_json::json!({
+                    "Username": username,
+                    "Pw": password
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+
+            let user_token = auth["AccessToken"].as_str().ok_or("AccessToken missing")?;
+
+            let items: serde_json::Value = client
+                .get(format!("{base}/Items"))
+                .header("Authorization", format!("MediaBrowser Token=\"{api_key}\""))
+                .query(&[
+                    ("UserId", user_id),
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Episode"),
+                    (
+                        "Fields",
+                        "Path,MediaSources,SeriesId,SeriesName,ParentIndexNumber,IndexNumber",
+                    ),
+                    ("Limit", "100"),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+
+            let episode_items = items["Items"]
+                .as_array()
+                .ok_or("Jellyfin episode Items array missing")?;
+
+            let find_episode = |suffix: &str| {
+                episode_items.iter().find(|item| {
+                    item["Path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with(suffix))
+                })
+            };
+
+            let episode_one =
+                find_episode("JPC Test Series S01E01.mp4").ok_or("JPC test episode E01 missing")?;
+
+            let episode_two =
+                find_episode("JPC Test Series S01E02.mp4").ok_or("JPC test episode E02 missing")?;
+
+            let episode_id = episode_two["Id"]
+                .as_str()
+                .ok_or("E02 item ID missing")?
+                .to_owned();
+
+            let episode_path = episode_two["Path"]
+                .as_str()
+                .ok_or("E02 path missing")?
+                .to_owned();
+
+            let source_id = episode_two["MediaSources"][0]["Id"]
+                .as_str()
+                .ok_or("E02 media source ID missing")?
+                .to_owned();
+
+            let episode_one_id = episode_one["Id"].as_str().ok_or("E01 item ID missing")?;
+
+            let play_session_id = format!(
+                "jpc-episode-refresh-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            );
+
+            let report = |endpoint: &'static str, paused: bool| {
+                let client = client.clone();
+                let url = format!("{base}{endpoint}");
+                let authorization = format!("{client_header}, Token=\"{user_token}\"");
+                let item_id = episode_id.clone();
+                let source_id = source_id.clone();
+                let play_session_id = play_session_id.clone();
+
+                async move {
+                    client
+                        .post(url)
+                        .header("Authorization", authorization)
+                        .json(&serde_json::json!({
+                            "ItemId": item_id,
+                            "MediaSourceId": source_id,
+                            "PlaySessionId": play_session_id,
+                            "PlayMethod": "DirectPlay",
+                            "CanSeek": true,
+                            "IsPaused": paused,
+                            "IsMuted": false,
+                            "PositionTicks": 10_000_000
+                        }))
+                        .send()
+                        .await?
+                        .error_for_status()?;
+
+                    Ok::<(), reqwest::Error>(())
+                }
+            };
+
+            let jellyfin_config = JellyfinConfig {
+                url: base.to_owned(),
+                api_key: api_key.to_owned(),
+                user_id: user_id.to_owned(),
+                request_timeout: Some("15s".into()),
+            };
+
+            let trigger_master_id = "live-episode-threshold";
+            let second_master_id = "live-episode-threshold-second";
+
+            let master_availability = MasterAvailabilityConfig {
+                enabled: true,
+                activation: vec![
+                    ActivationTrigger::PlaybackMatch,
+                    ActivationTrigger::EpisodeRefreshThreshold,
+                ],
+                ..Default::default()
+            };
+
+            let make_master = |id: &str| MasterConfig {
+                id: id.to_owned(),
+                master_type: MasterType::Jellyfin,
+                jellyfin: jellyfin_config.clone(),
+                path_mappings: vec![PathMapping {
+                    jellyfin: "/media".into(),
+                    local: data_dir.join("media").display().to_string(),
+                }],
+                exclude: Vec::new(),
+                availability: master_availability.clone(),
+            };
+
+            let trigger_master = make_master(trigger_master_id);
+            let second_master = make_master(second_master_id);
+
+            let manager = Arc::new(MasterAvailabilityManager::new(AvailabilityConfig {
+                enabled: true,
+                readiness: ReadinessConfig {
+                    filesystem: FilesystemReadinessConfig {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            }));
+
+            manager.register_master(trigger_master_id, master_availability.clone(), Vec::new());
+            manager.register_master(second_master_id, master_availability, Vec::new());
+
+            // Load the actual Jellyfin inventory and build the same indexed
+            // episode selection used by the production threshold calculation.
+            let library_api = crate::jellyfin::JellyfinApi::new(&jellyfin_config)?;
+            let library = library_api.load_library().await?;
+
+            let selected: Vec<SelectedMedia> = library
+                .items
+                .iter()
+                .filter(|item| matches!(item.item_type, MediaType::Episode))
+                .map(|item| SelectedMedia {
+                    item_id: item.id.clone(),
+                    path: item.path.clone(),
+                    item_type: item.item_type.clone(),
+                    priority: 100,
+                    rule_order: 0,
+                    item_order: 0,
+                    selected_by: vec!["live-episode-refresh-test".into()],
+                })
+                .collect();
+
+            let library_index = MediaLibraryIndex::new(&library);
+            let views = [ViewSelection {
+                library: &library,
+                index: &library_index,
+                selected: &selected,
+            }];
+
+            let remaining_e01 = consecutive_selected_episodes(&views, episode_one_id);
+            let remaining_e02 = consecutive_selected_episodes(&views, &episode_id);
+
+            assert_eq!(
+                remaining_e01,
+                Some(2),
+                "E01 should have two selected episodes remaining"
+            );
+            assert_eq!(
+                remaining_e02,
+                Some(1),
+                "E02 should have one selected episode remaining"
+            );
+
+            let threshold = 1usize;
+            assert!(
+                !playback_episode_refresh_threshold_reached(remaining_e01, threshold),
+                "E01 must remain above the refresh threshold"
+            );
+            assert!(
+                playback_episode_refresh_threshold_reached(remaining_e02, threshold),
+                "E02 must reach the refresh threshold"
+            );
+            assert!(
+                !playback_episode_refresh_threshold_reached(None, threshold),
+                "unknown episode history must not trigger refresh"
+            );
+            assert!(
+                !playback_episode_refresh_threshold_reached(Some(1), 0),
+                "a zero threshold must disable episode refresh"
+            );
+
+            // Start the real background /Sessions poller. Queue one exact
+            // reflection path and one deliberately incorrect path.
+            let session_api = crate::jellyfin::JellyfinApi::new(&jellyfin_config)?;
+            let episode_refresh_api = crate::jellyfin::JellyfinApi::new(&jellyfin_config)?;
+
+            let mut harness = LivePlaybackPollerHarness::start(
+                trigger_master_id,
+                session_api,
+                episode_refresh_api,
+                Arc::clone(&manager),
+                Duration::from_secs(45),
+                Duration::from_millis(200),
+            );
+
+            let (exact_admission, mut exact_receiver) = harness.defer_reflection_read_with_result(
+                trigger_master_id,
+                std::path::Path::new(&episode_path),
+            );
+
+            let exact_waiter = match exact_admission {
+                Admission::Queued(id) => id,
+                _ => {
+                    panic!("expected exact reflection read to queue; got non-queued admission")
+                }
+            };
+
+            let wrong_path = format!("{episode_path}.wrong");
+            let (wrong_admission, mut wrong_receiver) = harness.defer_reflection_read_with_result(
+                trigger_master_id,
+                std::path::Path::new(&wrong_path),
+            );
+
+            let wrong_waiter = match wrong_admission {
+                Admission::Queued(id) => id,
+                _ => {
+                    panic!("expected wrong-path reflection read to queue; got non-queued admission")
+                }
+            };
+
+            report("/Sessions/Playing", true).await?;
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1500), &mut exact_receiver)
+                    .await
+                    .is_err(),
+                "paused playback must not release the exact reflection read"
+            );
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut wrong_receiver)
+                    .await
+                    .is_err(),
+                "wrong-path reflection read must remain pending"
+            );
+
+            report("/Sessions/Playing/Progress", false).await?;
+
+            let resolved = tokio::time::timeout(Duration::from_secs(12), &mut exact_receiver)
+                .await
+                .expect("matching active playback did not release deferred read")
+                .expect("deferred-read result channel closed");
+
+            let (lease, _, _) =
+                resolved.unwrap_or_else(|error| panic!("matching playback read failed: {error}"));
+            drop(lease);
+
+            let observation = harness
+                .next_observation(Duration::from_secs(12))
+                .await
+                .expect("episode playback observation was not emitted");
+
+            assert_eq!(observation.master_id, trigger_master_id);
+            assert!(
+                observation.item_ids.iter().any(|id| id == &episode_id),
+                "poller observation did not contain the playing E02 item"
+            );
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut wrong_receiver)
+                    .await
+                    .is_err(),
+                "wrong-path reflection read must not be released by E02 playback"
+            );
+
+            harness.cancel_waiter(wrong_waiter);
+            drop(wrong_receiver);
+            let _ = exact_waiter;
+
+            // Derive the refresh decision from the item actually observed by
+            // the background poller, not from a fabricated playback event.
+            let observed_episode_id = observation
+                .item_ids
+                .iter()
+                .find(|id| *id == &episode_id)
+                .expect("observed episode ID missing");
+
+            let observed_remaining = consecutive_selected_episodes(&views, observed_episode_id);
+
+            assert!(
+                playback_episode_refresh_threshold_reached(observed_remaining, threshold),
+                "observed episode did not qualify for threshold refresh"
+            );
+
+            report("/Sessions/Playing/Stopped", false).await?;
+
+            // Run the real manual refresh handler. It loads every configured
+            // master, rather than using a mock refresh callback.
+            let config = Config {
+                masters: vec![trigger_master, second_master],
+                caches: Vec::new(),
+                cache_order: None,
+                views: Vec::new(),
+                refresh: RefreshConfig {
+                    playback_episode_refresh_threshold: threshold as u32,
+                    ..Default::default()
+                },
+                access: crate::config::AccessPolicy::default(),
+                availability: AvailabilityConfig {
+                    enabled: true,
+                    readiness: ReadinessConfig {
+                        filesystem: FilesystemReadinessConfig {
+                            enabled: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                reflections: Vec::new(),
+                share_cached_files_across_views: false,
+                library_snapshots: crate::config::LibrarySnapshotConfig::default(),
+                library_retry: LibraryRetryConfig {
+                    initial_delay: "10ms".into(),
+                    max_delay: "10ms".into(),
+                    multiplier: 2.0,
+                    max_attempts: 1,
+                    timeout: "15s".into(),
+                },
+                metrics: crate::config::MetricsConfig::default(),
+            };
+
+            let refresh_state = Arc::new(Mutex::new(RefreshState {
+                active_since: None,
+                last_completed: None,
+                lockout: Duration::ZERO,
+                next_scheduled_refresh: None,
+            }));
+
+            let io_stats = Arc::new(std::sync::Mutex::new(io_stats::IoStats::default()));
+
+            let status = Arc::new(Mutex::new(status::RuntimeStatus::new(Arc::clone(
+                &io_stats,
+            ))));
+
+            let shutdown_requested = Arc::new(AtomicBool::new(false));
+            let episode_threshold_master_ids = vec![trigger_master_id.to_owned()];
+
+            let mut runtime_views: Vec<runtime::RuntimeView> = Vec::new();
+            let mut runtime_reflections: Vec<RuntimeReflection> = Vec::new();
+
+            let refreshed = handle_manual_refresh(
+                ManualRefreshContext {
+                    config: &config,
+                    activation_trigger: config::MasterTrigger::EpisodeRefreshThreshold,
+                    refresh_state: &refresh_state,
+                    status: &status,
+                    io_stats: &io_stats,
+                    shutdown_requested: &shutdown_requested,
+                    availability_manager: &manager,
+                    task_lockout_manager: &Arc::new(task_lockout::TaskLockoutManager::default()),
+                    episode_threshold_master_ids: &episode_threshold_master_ids,
+                },
+                &mut runtime_views,
+                &mut runtime_reflections,
+                false,
+                JellyfinLibraryScanTrigger::Automatic,
+            )
+            .await;
+
+            assert!(
+                refreshed,
+                "application-wide refresh failed for one or more masters"
+            );
+
+            let status_guard = status.lock().await;
+            assert!(
+                matches!(
+                    status_guard
+                        .refresh
+                        .as_ref()
+                        .map(|refresh| &refresh.outcome),
+                    Some(status::RefreshOutcome::Succeeded)
+                ),
+                "application-wide refresh did not report success"
+            );
+            drop(status_guard);
+
+            eprintln!(
+                "  background poller -> exact E02 match -> threshold -> all-master refresh: PASS ({version})"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod jellyfin_task_history_tests {
+    use super::*;
+    use crate::config::{JellyfinConfig, JellyfinLibraryScanConfig, MasterConfig, MasterType};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn refresh_jellyfin_task_history_times_out_when_scheduled_tasks_stall() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        // Accept the scheduled-task request but never send an HTTP response.
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let master = MasterConfig {
+            id: "timeout_test_master".to_string(),
+            master_type: MasterType::Jellyfin,
+            jellyfin: JellyfinConfig {
+                url: format!("http://{address}"),
+                api_key: "test".to_string(),
+                user_id: "test-user".to_string(),
+                request_timeout: None,
+            },
+            path_mappings: Vec::new(),
+            exclude: Vec::new(),
+            availability: Default::default(),
+        };
+
+        let scan_config = JellyfinLibraryScanConfig {
+            enabled: false,
+            activation: Vec::new(),
+            poll_interval: String::new(),
+            timeout: String::new(),
+            min_interval: String::new(),
+            continue_on_failure: false,
+            media_info_repair: Default::default(),
+            followup_tasks: Vec::new(),
+        };
+
+        let io_stats: crate::io_stats::SharedIoStats = Default::default();
+        let status = Arc::new(Mutex::new(status::RuntimeStatus::new(io_stats)));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(6),
+            refresh_jellyfin_task_history(&master, &scan_config, &status),
+        )
+        .await;
+
+        server.abort();
+
+        let error = match result {
+            Ok(Err(error)) => error,
+            Ok(Ok(())) => panic!("stalled scheduled-task request unexpectedly succeeded"),
+            Err(_) => panic!("task-history refresh exceeded the 6-second test guard"),
+        };
+
+        assert!(
+            error.contains("Timed out after 3s refreshing Jellyfin scheduled-task history."),
+            "unexpected timeout error: {error}"
+        );
     }
 }

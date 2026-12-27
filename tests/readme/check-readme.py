@@ -162,18 +162,187 @@ def check_placeholders(lines: list[str]) -> list[str]:
     ]
 
 
+
+def check_jellyfin_docs(
+    readme_text: str,
+    config_sample: Path,
+    status_sample: Path,
+) -> list[str]:
+    import json
+    import re
+
+    failures: list[str] = []
+
+    def section(heading: str) -> str:
+        lines = readme_text.splitlines()
+        start = next(
+            (i for i, line in enumerate(lines) if line.strip() == heading),
+            None,
+        )
+        if start is None:
+            failures.append(f"README is missing heading: {heading}")
+            return ""
+
+        level = len(heading) - len(heading.lstrip("#"))
+        end = len(lines)
+        for i in range(start + 1, len(lines)):
+            match = re.match(r"^(#{1,6})\s", lines[i])
+            if match and len(match.group(1)) <= level:
+                end = i
+                break
+        return "\n".join(lines[start:end])
+
+    config_lines = config_sample.read_text().splitlines()
+    expected_config_entries = [
+        '    min_interval: "0"',
+        '      min_interval: "0"',
+        '        min_interval: "0"',
+    ]
+    for entry in expected_config_entries:
+        count = config_lines.count(entry)
+        if count != 1:
+            failures.append(
+                f"{config_sample}: expected exactly one line {entry!r}; found {count}"
+            )
+
+    config_sections = [
+        ("### Jellyfin library scan", "min_interval"),
+        ("#### Media-info repair", "min_interval"),
+        ("#### Follow-up Jellyfin tasks", "min_interval"),
+    ]
+    for heading, field in config_sections:
+        content = section(heading)
+        if field not in content:
+            failures.append(f"README section {heading!r} is missing {field}")
+
+    status_sections = [
+        (
+            "#### `jellyfin_library_scan`",
+            (
+                "min_interval", "last_duration_ms", "last_timed_out",
+                "jellyfin_last_duration_ms", "jellyfin_last_outcome",
+                "jellyfin_last_error", "skipped",
+            ),
+        ),
+        (
+            "#### `media_info_repair`",
+            (
+                "min_interval", "last_duration_ms", "last_timed_out",
+                "last_attempted",
+            ),
+        ),
+        (
+            "#### `jellyfin_followup_tasks[]`",
+            (
+                "min_interval", "last_duration_ms", "last_timed_out",
+                "jellyfin_last_duration_ms", "jellyfin_last_outcome",
+                "jellyfin_last_error",
+            ),
+        ),
+    ]
+    for heading, fields in status_sections:
+        content = section(heading)
+        for field in fields:
+            if field not in content:
+                failures.append(
+                    f"README section {heading!r} is missing {field}"
+                )
+
+    try:
+        status = json.loads(status_sample.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        failures.append(f"{status_sample}: cannot read valid JSON: {exc}")
+        return failures
+
+    masters = status.get("masters")
+    if not isinstance(masters, list) or not masters:
+        failures.append(f"{status_sample}: expected a non-empty masters array")
+        return failures
+
+    master = masters[0]
+    expected_fields = {
+        "jellyfin_library_scan": {
+            "enabled", "activation", "poll_interval", "timeout",
+            "min_interval", "continue_on_failure", "last_duration_ms",
+            "last_timed_out", "jellyfin_last_duration_ms",
+            "jellyfin_last_outcome", "jellyfin_last_error", "applicable",
+            "in_progress", "started_at", "last_attempt_at", "last_outcome",
+            "last_error", "last_completed_at", "last_success_at",
+        },
+        "media_info_repair": {
+            "enabled", "max_items", "require_master", "wake_master",
+            "min_interval", "last_duration_ms", "last_timed_out",
+            "unprobed_items", "last_attempt_at", "last_outcome",
+            "last_attempted", "last_requested", "last_repaired",
+            "skipped_after_retries", "last_error",
+        },
+    }
+
+    for object_name, expected in expected_fields.items():
+        obj = master.get(object_name)
+        if not isinstance(obj, dict):
+            failures.append(
+                f"{status_sample}: masters[0].{object_name} must be an object"
+            )
+            continue
+        actual = set(obj)
+        for field in sorted(expected - actual):
+            failures.append(
+                f"{status_sample}: {object_name} is missing {field}"
+            )
+        for field in sorted(actual - expected):
+            failures.append(
+                f"{status_sample}: {object_name} has unexpected field {field}"
+            )
+
+    followups = master.get("jellyfin_followup_tasks")
+    if not isinstance(followups, list) or not followups:
+        failures.append(
+            f"{status_sample}: expected a non-empty jellyfin_followup_tasks array"
+        )
+    else:
+        followup_fields = {
+            "task", "timeout", "min_interval", "continue_on_failure",
+            "require_master", "last_duration_ms", "last_timed_out",
+            "jellyfin_last_duration_ms", "jellyfin_last_outcome",
+            "jellyfin_last_error", "wake_master", "last_attempt_at",
+            "last_completed_at", "last_outcome", "last_error",
+        }
+        for index, task in enumerate(followups):
+            if not isinstance(task, dict):
+                failures.append(
+                    f"{status_sample}: follow-up entry {index} must be an object"
+                )
+                continue
+            actual = set(task)
+            for field in sorted(followup_fields - actual):
+                failures.append(
+                    f"{status_sample}: follow-up entry {index} is missing {field}"
+                )
+            for field in sorted(actual - followup_fields):
+                failures.append(
+                    f"{status_sample}: follow-up entry {index} has unexpected field {field}"
+                )
+
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--readme", default="README.md")
     parser.add_argument("--metrics", default="src/metrics.rs")
     parser.add_argument("--metrics-heading", default="### Exposed metric series")
+    parser.add_argument("--config-sample", default="config.full.sample.yaml")
+    parser.add_argument("--status-sample", default="status.sample.json")
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
 
     readme = Path(args.readme)
     metrics = Path(args.metrics)
+    config_sample = Path(args.config_sample)
+    status_sample = Path(args.status_sample)
 
-    for path in (readme, metrics):
+    for path in (readme, metrics, config_sample, status_sample):
         if not path.is_file():
             print(f"error: {path} not found", file=sys.stderr)
             return 2
@@ -184,6 +353,9 @@ def main() -> int:
     failures += check_fences(lines)
     failures += check_anchors(lines)
     failures += check_metrics(lines, metrics, args.metrics_heading)
+    failures += check_jellyfin_docs(
+        readme.read_text(), config_sample, status_sample
+    )
 
     if args.strict:
         failures += check_placeholders(lines)

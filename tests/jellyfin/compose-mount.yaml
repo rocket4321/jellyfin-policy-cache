@@ -1,0 +1,25 @@
+# Jellyfin whose media root is a JPC reflection mounted on the host.
+#
+# The host directory is bind-mounted with rslave propagation so a FUSE mount
+# created *under it* after the container starts becomes visible inside the
+# container. The directory's own mount must be shared (true on systemd hosts
+# and GitHub-hosted runners); Docker refuses rslave otherwise.
+services:
+  jellyfin:
+    image: ${JPC_JELLYFIN_IMAGE:?JPC_JELLYFIN_IMAGE is required}
+    container_name: ${JPC_JELLYFIN_MOUNT_CONTAINER:?JPC_JELLYFIN_MOUNT_CONTAINER is required}
+    ports:
+      - "127.0.0.1:${JPC_JELLYFIN_MOUNT_PORT:?JPC_JELLYFIN_MOUNT_PORT is required}:8096"
+    volumes:
+      - config:/config
+      - cache:/cache
+      - type: bind
+        source: ${JPC_MOUNT_BASE_DIR:?JPC_MOUNT_BASE_DIR is required}
+        target: /jpc-host
+        bind:
+          propagation: rslave
+    restart: "no"
+
+volumes:
+  config:
+  cache:

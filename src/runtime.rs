@@ -434,7 +434,7 @@ fn validate_allow_other_prerequisite(
                 "Cannot mount view/reflection '{view_id}' at '{}': this access policy requires \
                  FUSE allow_other, but /etc/fuse.conf could not be read ({error}). Add an \
                  uncommented 'user_allow_other' line to /etc/fuse.conf, or use the \
-                 'owner' or 'root-and-owner' access policy.",
+                 'owner' or 'root_and_owner' access policy.",
                 mount.display()
             ),
         )
@@ -447,7 +447,7 @@ fn validate_allow_other_prerequisite(
                 "Cannot mount view/reflection '{view_id}' at '{}': this access policy requires \
                  FUSE allow_other, but /etc/fuse.conf does not contain an active \
                  'user_allow_other' directive. Add an uncommented 'user_allow_other' line \
-                 to /etc/fuse.conf and restart JPC, or use the 'owner' or 'root-and-owner' \
+                 to /etc/fuse.conf and restart JPC, or use the 'owner' or 'root_and_owner' \
                  access policy.",
                 mount.display()
             ),
@@ -527,7 +527,7 @@ where
                 "Cannot start or reload this configuration: these mounts require FUSE \
                  allow_other, but /etc/fuse.conf could not be read ({error}). Add an \
                  uncommented 'user_allow_other' line to /etc/fuse.conf, or change their \
-                 effective access policies to 'owner' or 'root-and-owner'.\n\
+                 effective access policies to 'owner' or 'root_and_owner'.\n\
                  Affected mounts:\n{mount_list}"
             ),
         )
@@ -541,7 +541,7 @@ where
                  allow_other, but /etc/fuse.conf does not contain an active \
                  'user_allow_other' directive. Add an uncommented 'user_allow_other' \
                  line to /etc/fuse.conf and restart JPC, or change their effective \
-                 access policies to 'owner' or 'root-and-owner'.\n\
+                 access policies to 'owner' or 'root_and_owner'.\n\
                  Affected mounts:\n{mount_list}"
             ),
         ));
@@ -550,11 +550,12 @@ where
     Ok(())
 }
 
-pub fn mount_view(
+pub fn mount_view_with_max_pending(
     view_id: &str,
     mount: &std::path::Path,
     filesystem: filesystem::ViewFilesystem,
     access: config::AccessPolicy,
+    max_pending: usize,
 ) -> std::io::Result<(filesystem::ViewFilesystem, fuser::BackgroundSession)> {
     validate_allow_other_prerequisite(view_id, mount, &access)?;
 
@@ -585,7 +586,7 @@ pub fn mount_view(
 
     let filesystem_handle = filesystem.clone();
 
-    let playback_gate = crate::playback_gate::register_mount(view_id);
+    let playback_gate = crate::playback_gate::register_mount_with_max_pending(view_id, max_pending);
     filesystem_handle.set_mount_playback_gate(playback_gate);
 
     let session = fuser::spawn_mount(filesystem, mount, &mount_config)?;
@@ -599,9 +600,28 @@ pub async fn mount_view_blocking(
     filesystem: filesystem::ViewFilesystem,
     access: config::AccessPolicy,
 ) -> std::io::Result<(filesystem::ViewFilesystem, fuser::BackgroundSession)> {
-    tokio::task::spawn_blocking(move || mount_view(&view_id, &mount, filesystem, access))
-        .await
-        .map_err(std::io::Error::other)?
+    mount_view_blocking_with_max_pending(
+        view_id,
+        mount,
+        filesystem,
+        access,
+        config::DEFAULT_PLAYBACK_GATE_MAX_PENDING,
+    )
+    .await
+}
+
+pub async fn mount_view_blocking_with_max_pending(
+    view_id: String,
+    mount: std::path::PathBuf,
+    filesystem: filesystem::ViewFilesystem,
+    access: config::AccessPolicy,
+    max_pending: usize,
+) -> std::io::Result<(filesystem::ViewFilesystem, fuser::BackgroundSession)> {
+    tokio::task::spawn_blocking(move || {
+        mount_view_with_max_pending(&view_id, &mount, filesystem, access, max_pending)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 pub fn load_reload_config(
@@ -613,6 +633,7 @@ pub fn load_reload_config(
     let config: config::Config = serde_yaml::from_str(&yaml)?;
 
     config.validate_with_mount_checks(false)?;
+    config.warn_inactive_episode_refresh_threshold_triggers();
 
     Ok(config)
 }
@@ -1465,7 +1486,7 @@ mod tests {
         app::Application,
         config::{
             CacheConfig, Config, JellyfinConfig, MasterConfig, MasterType, PathMapping,
-            RefreshConfig, Rule, RuleType, ViewConfig,
+            PlaybackGateConfig, RefreshConfig, Rule, RuleType, ViewConfig,
         },
         filesystem::ViewFilesystem,
         io_stats::IoStats,
@@ -1568,6 +1589,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "view1".to_string(),
                 rule_type: RuleType::Pinned,
@@ -1602,6 +1624,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "view2".to_string(),
                 rule_type: RuleType::Pinned,
@@ -1630,6 +1653,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -1680,6 +1704,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let library2 = MediaLibrary {
@@ -1701,6 +1726,7 @@ mod tests {
                 play_count: 0,
             }],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = HashMap::new();
@@ -1938,6 +1964,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "view1".to_string(),
                 rule_type: RuleType::Pinned,
@@ -1970,6 +1997,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -2037,6 +2065,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut master_libraries = HashMap::new();
@@ -2662,6 +2691,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let result = build_master_file_inventory_with_force(&master, &library, false);
@@ -2734,6 +2764,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let inventory = build_master_file_inventory_with_force(&master, &library, true).unwrap();
@@ -2842,6 +2873,7 @@ mod tests {
             limits: None,
             uid: 1000,
             gid: 1000,
+            playback_gate: PlaybackGateConfig::default(),
             rules: vec![Rule {
                 name: "view1".to_string(),
                 rule_type: RuleType::Pinned,
@@ -2875,6 +2907,7 @@ mod tests {
             refresh: RefreshConfig {
                 read_trigger: crate::config::ReadTrigger::Disabled,
                 playback_episode_refresh_threshold: 0,
+                jellyfin_library_scan: Default::default(),
                 interval: "1h".to_string(),
                 lockout: "1m".to_string(),
                 read_delay: "0s".to_string(),
@@ -2959,6 +2992,7 @@ mod tests {
                 },
             ],
             next_up: Vec::new(),
+            currently_watching: Vec::new(),
         };
 
         let mut inventory = HashMap::new();
@@ -3080,8 +3114,15 @@ mod allow_other_prerequisite_tests {
     use std::cell::Cell;
 
     fn sample_config() -> Config {
-        serde_yaml::from_str(include_str!("../config.sample.yaml"))
-            .expect("sample configuration should deserialize")
+        let mut config: Config = serde_yaml::from_str(include_str!("../config.full.sample.yaml"))
+            .expect("sample configuration should deserialize");
+
+        // Preserve the mount-access fixture expected by these tests.
+        config.views[0].id = "view_secondary".to_string();
+        config.views[1].access = Some(AccessPolicy::Preset(AccessPreset::Owner));
+        config.reflections[0].id = "reflect_exfat".to_string();
+
+        config
     }
 
     fn non_root_status() -> String {
