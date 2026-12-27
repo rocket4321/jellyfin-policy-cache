@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/rocket4321/jellyfin-policy-cache/actions/workflows/ci.yml/badge.svg)](https://github.com/rocket4321/jellyfin-policy-cache/actions/workflows/ci.yml)
 [![Jellyfin Compatibility](https://github.com/rocket4321/jellyfin-policy-cache/actions/workflows/jellyfin-compatibility.yml/badge.svg)](https://github.com/rocket4321/jellyfin-policy-cache/actions/workflows/jellyfin-compatibility.yml)
-[![Latest Release](https://img.shields.io/github/v/release/rocket4321/jellyfin-policy-cache)](https://github.com/rocket4321/jellyfin-policy-cache/releases)
+[![Release](https://github.com/rocket4321/jellyfin-policy-cache/actions/workflows/release.yml/badge.svg)](https://github.com/rocket4321/jellyfin-policy-cache/actions/workflows/release.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 
 `jellyfin-policy-cache` is a Rust-based FUSE filesystem and cache manager for Jellyfin media libraries.
