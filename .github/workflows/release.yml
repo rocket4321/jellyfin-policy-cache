@@ -10,6 +10,12 @@ permissions:
 jobs:
   build-x86_64:
     runs-on: ubuntu-latest
+    container:
+      image: debian:12
+      options: --device=/dev/fuse --cap-add=SYS_ADMIN
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -23,8 +29,11 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fuse3 libfuse3-dev pkg-config
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            fuse3 libfuse3-dev binutils file
+          rm -rf /var/lib/apt/lists/*
 
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
@@ -38,25 +47,46 @@ jobs:
 
       - name: Test
         run: |
-          echo user_allow_other | sudo tee -a /etc/fuse.conf
+          echo "===== FUSE DEVICE CHECK ====="
+          if test -c /dev/fuse; then
+            ls -l /dev/fuse
+            echo "FUSE device is available."
+          else
+            echo "::error::/dev/fuse is missing or is not a character device."
+            ls -ld /dev/fuse 2>&1 || true
+            exit 1
+          fi
+          echo user_allow_other | tee -a /etc/fuse.conf
           cargo test --locked
 
       - name: Build, smoke-test, and package x86-64
         run: |
           set -euo pipefail
+          test "$(uname -m)" = "x86_64"
           cargo build --release --locked
 
           binary="target/release/jellyfin-policy-cache"
           "$binary" --version
           "$binary" --help > /dev/null
           file "$binary"
+          readelf -h "$binary" | grep -q "X86-64"
+
+          max_glibc="$(readelf --version-info "$binary" |
+            grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
+            sort -Vu | tail -n 1)"
+          test -n "$max_glibc"
+          echo "Maximum required GLIBC: $max_glibc"
+          if dpkg --compare-versions "${max_glibc#GLIBC_}" gt 2.36; then
+            echo "::error::x86-64 binary requires $max_glibc; Debian 12 provides GLIBC 2.36"
+            exit 1
+          fi
 
           name="jellyfin-policy-cache-${GITHUB_REF_NAME}-x86_64-linux"
           archive="$name.tar.gz"
           checksum="$archive.sha256"
 
           mkdir -p "dist/$name"
-          cp "$binary" README.md config.sample.yaml "dist/$name/"
+          cp "$binary" README.md config.basic.sample.yaml config.full.sample.yaml "dist/$name/"
           cp LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "dist/$name/"
 
           tar -C dist -czf "$archive" "$name"
@@ -70,7 +100,8 @@ jobs:
             "$name/LICENSE" \
             "$name/README.md" \
             "$name/THIRD-PARTY-LICENSES.html" \
-            "$name/config.sample.yaml" \
+            "$name/config.basic.sample.yaml" \
+            "$name/config.full.sample.yaml" \
             "$name/jellyfin-policy-cache" \
             | sort > expected.contents
           diff -u expected.contents actual.contents
@@ -121,7 +152,6 @@ jobs:
         with:
           toolchain: 1.98.1
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build and smoke-test in Debian 12 ARM64
         shell: bash
@@ -158,7 +188,7 @@ jobs:
 
           test -s release-assets/THIRD-PARTY-LICENSES.html
           mkdir -p "dist/$name"
-          cp "$binary" README.md config.sample.yaml "dist/$name/"
+          cp "$binary" README.md config.basic.sample.yaml config.full.sample.yaml "dist/$name/"
           cp LICENSE CHANGELOG.md release-assets/THIRD-PARTY-LICENSES.html "dist/$name/"
 
           tar -C dist -czf "$archive" "$name"
@@ -172,7 +202,8 @@ jobs:
             "$name/LICENSE" \
             "$name/README.md" \
             "$name/THIRD-PARTY-LICENSES.html" \
-            "$name/config.sample.yaml" \
+            "$name/config.basic.sample.yaml" \
+            "$name/config.full.sample.yaml" \
             "$name/jellyfin-policy-cache" \
             | sort > expected.contents
           diff -u expected.contents actual.contents
@@ -227,7 +258,7 @@ jobs:
           test -s dist/THIRD-PARTY-LICENSES.html
           (cd dist && sha256sum --check ./*.tar.gz.sha256)
 
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: |
             dist/*.tar.gz

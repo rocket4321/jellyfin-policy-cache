@@ -109,11 +109,38 @@ jobs:
       - name: Run JPC automatic staging-refresh deactivation lifecycle test (Checkpoint G)
         run: cargo test --locked live_jellyfin_auto_refresh_deactivation_lifecycle -- --ignored --nocapture
 
+      - name: Run JPC live episode-threshold all-master refresh test
+        run: cargo test --locked live_playback_episode_threshold_triggers_all_master_refresh -- --ignored --nocapture
+
+      - name: Allow the Jellyfin container to read the JPC FUSE mount
+        run: echo user_allow_other | sudo tee -a /etc/fuse.conf
+
+      - name: Run JPC live Jellyfin-on-reflection-mount test (Checkpoint H)
+        run: cargo test --locked live_jellyfin_library_on_jpc_reflection_mount -- --ignored --nocapture
+
+      - name: Run JPC live on-read-miss-only scan test (Checkpoint H variant)
+        run: cargo test --locked live_jellyfin_scan_with_on_read_miss_only_wakes_master -- --ignored --nocapture
+
+      - name: Run JPC live policy-loop test (Checkpoint I)
+        run: cargo test --locked live_jellyfin_policy_loop_nextup_selection_and_cache -- --ignored --nocapture
+
       - name: Show Jellyfin logs on failure
         if: failure()
         run: |
           docker compose -p "${{ matrix.target.compose_project }}" \
             -f tests/jellyfin/compose.yaml logs --no-color --tail=200
+
+      - name: Show reflection-mount Jellyfin logs on failure
+        if: failure()
+        run: |
+          docker compose -p "${{ matrix.target.compose_project }}-mount" \
+            -f tests/jellyfin/compose-mount.yaml logs --no-color --tail=200 || true
+
+      - name: Show policy-loop Jellyfin logs on failure
+        if: failure()
+        run: |
+          docker compose -p "${{ matrix.target.compose_project }}-policy" \
+            -f tests/jellyfin/compose-policy.yaml logs --no-color --tail=200 || true
 
       - name: Stop test Jellyfin and remove test volumes
         if: always()
