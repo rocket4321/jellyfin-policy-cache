@@ -4,8 +4,25 @@ All notable changes to jellyfin-policy-cache are documented here.
 
 ## [Unreleased]
 
+### Documentation
+
+- The README is now a short guide, with reference material in `docs/`. Release
+  archives include `docs/`.
+- Corrected: refresh removes unselected cache files; a view with a staging cache
+  can be playback-gated; the pending-request limit; socket command names; the
+  systemd sample description.
+
 ### Fixed
 
+- A refresh no longer wakes, reads or copies from a manually offline master,
+  and no longer clears the offline setting. The master is reported as skipped.
+  A policy cache shared with that master is not reconciled or populated during
+  that refresh.
+- Automatic master shutdown no longer clears a manual offline setting.
+- `master online` is no longer limited by activation triggers or by whether
+  availability orchestration is enabled.
+- A slow status-socket command, such as `master wake`, no longer blocks
+  `status`, `history` and other commands.
 - A playback refresh request that waited behind a running refresh or the
   lockout is now rechecked, and dropped if the current selections no longer
   need it.
@@ -22,6 +39,10 @@ All notable changes to jellyfin-policy-cache are documented here.
 
 ### Breaking changes
 
+- **`wake.automatic: when_started` is rejected.** It never woke a master. Use
+  `when_triggered` or `never`. `shutdown.automatic` still accepts it.
+- The default `availability.activation` is now
+  `[manual_activation, manual_refresh]`.
 - **Standardized YAML enum values on `snake_case`.** Configuration enum
   values that previously used hyphens must now use underscores. In particular,
   change the access preset `root-and-owner` to `root_and_owner`, automatic
@@ -41,7 +62,7 @@ All notable changes to jellyfin-policy-cache are documented here.
   configuration forms are not supported.
 - **Changed omitted master availability policy defaults.** When
   `master.availability.activation` is omitted, it defaults to
-  `[manual_refresh]`; when `master.availability.deactivation` is omitted,
+  `[manual_activation, manual_refresh]`; when `master.availability.deactivation` is omitted,
   it defaults to `[manual_deactivation]`. An explicitly configured empty
   list (`[]`) disables that entire policy category. A trigger not present
   in its corresponding list is denied. Manual command authorization remains

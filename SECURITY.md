@@ -113,7 +113,7 @@ readable only by the service account and administrators (for example, mode
 network restrictions. Because transport is unencrypted, a bearer token sent
 over HTTP can be observed by an attacker able to monitor that network path.
 Use a trusted private network or a properly configured TLS-terminating proxy
-when remote access is necessary. Review the README metrics section for the
+when remote access is necessary. Review the [metrics section](docs/OPERATIONS.md#http-metrics-interface) for the
 full listener, subnet, and token configuration behavior.
 
 ## Configured command execution

@@ -98,14 +98,14 @@ masters:
     exclude: []
     availability:
       enabled: false
-      activation: [manual_refresh]        # omitted defaults to manual_refresh; [] disables all
+      activation: [manual_activation, manual_refresh] # the default when omitted; [] disables all
       deactivation: [manual_deactivation] # omitted defaults to manual_deactivation; [] disables all
       wake:
         command:
           program: "/usr/local/bin/wake-master"
           args: []
         timeout: "30s"
-        automatic: never      # never | when_triggered | when_started
+        automatic: never      # never | when_triggered
         manual: enabled       # enabled | disabled
         verify_command: null
         idle_delay: null       # Wake does not support idle_delay.

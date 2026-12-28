@@ -16,7 +16,7 @@ Security problems must **not** be reported in public issues; see
 - Report a bug or an unclear part of the documentation.
 - Test against a Jellyfin version, distribution, or storage setup we have not
   tried, and tell us the result.
-- Improve the README, examples, or troubleshooting guidance.
+- Improve the README, documentation, examples, or troubleshooting guidance.
 - Add tests, especially for failure modes (full disks, unreachable masters,
   slow storage, unusual file names).
 - Fix an issue labeled `good first issue` or `help wanted`.
@@ -110,12 +110,12 @@ media mount, or deleted cache content.
 When you add or change an option, behavior, command, or metric:
 
 - Add validation and unit tests (accepted values, rejected values, defaults).
-- Update `README.md`, `config.basic.sample.yaml`, and `config.full.sample.yaml` (and `status.sample.json` if the
+- Update the documentation (`README.md` and `docs/`), `config.basic.sample.yaml`, and `config.full.sample.yaml` (and `status.sample.json` if the
   status output changed).
 - Add a line to `CHANGELOG.md` under *Unreleased*, and call out anything that
   can break an existing configuration.
 - If you add or remove a Prometheus metric, update the metric list and count in
-  the README. Keep the README's table of contents links and code fences valid;
+  `docs/OPERATIONS.md`. Keep documentation links and code fences valid;
   CI checks this.
 
 ## Tests we expect

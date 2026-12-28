@@ -132,14 +132,14 @@ with the production mount code and bind-mounted into the container with
   populate the staging cache.
 - **on_read_miss only** (`live_jellyfin_scan_with_on_read_miss_only_wakes_master`):
   the master lists only `on_read_miss`. Nothing is deferred, so the same scan
-  wakes the offline master. This pins the behavior described in the README
+  wakes the offline master. This pins the behavior described in the documentation
   `on_read_miss` operational warning.
 
 Requirements: Docker, `/dev/fuse`, `user_allow_other` in `/etc/fuse.conf`
 (non-root) and a shared host mount for the fixture directory. Each runs one
 Jellyfin version per process.
 
-Not covered: transcoding. See README Section 28.
+Not covered: transcoding. See [Known issues](#known-issues-and-untested-features).
 
 ### Checkpoint I: policy loop
 
@@ -201,3 +201,86 @@ scenarios (playback-gated and on_read_miss only) and Checkpoint I.
 
 These additions have not yet been recorded on GitHub-hosted runners, and the
 rolling `latest` target has not been run with them.
+
+## Compatibility summary
+
+JPC uses the Jellyfin MediaBrowser authorization scheme with API-key
+authentication. The oldest Jellyfin version verified by the compatibility
+tests is 10.7.7.
+
+The compatibility targets are maintained in one manifest:
+`tests/jellyfin/versions.json`. It defines the container images, expected
+versions, test ports, and authentication expectations used by the local
+runner and GitHub Actions workflow.
+
+The pinned compatibility targets are Jellyfin 10.7.7, 10.11.11, 12.0.0,
+and 12.3. A separate rolling `latest` target is tested by the weekly
+GitHub Actions schedule.
+
+The GitHub Actions workflow,
+`.github/workflows/jellyfin-compatibility.yml`, supports manual dispatch
+of the pinned matrix and a weekly scheduled run of the rolling `latest`
+image. Both hosted execution modes have completed successfully, including
+all three pinned targets and the rolling `latest` target.
+
+See [Jellyfin Compatibility](JELLYFIN_COMPATIBILITY.md) for the
+complete matrix, authentication behavior, test procedure, and results.
+
+Versions older than 10.7.7 and releases between the pinned versions
+have not been individually verified. The rolling `latest` result only
+establishes compatibility with the image version observed during that
+particular test run.
+
+## Known issues and untested features
+
+### Untested: Jellyfin transcoding
+
+JPC has not been tested with Jellyfin playback that transcodes (for example a
+client that cannot direct play, a bitrate limit, or a subtitle burn-in). The
+maintainer does not use transcoding, so there is no first-hand experience of
+how it interacts with the playback gate.
+
+What is verified: direct play and HTTP Range streaming through a JPC
+reflection mount match the playing session and release deferred reads (see
+[Jellyfin Compatibility](JELLYFIN_COMPATIBILITY.md)). What is unknown:
+whether a transcoding session's `NowPlayingItem.Path` and `PlayMethod`
+behave the same way, whether the transcoder's own reads (ffmpeg opening the
+file, possibly more than once or by seeking) are authorized by the session
+match, and how that interacts with read timeouts and staging.
+
+If you use transcoding with JPC, feedback is welcome: whether you want it
+supported, which clients and settings you use, and what you observe (gate and
+status output, plus the Jellyfin log for the session). Please open an issue.
+
+### Library scans through a reflection or view
+
+- A Jellyfin library scan reads uncached files through the mount. On a
+  playback-gated reflection those reads are held and then fail with a timeout
+  (`ETIMEDOUT`) after the playback gate timeout, so Jellyfin cannot probe
+  media information or extract thumbnails, trickplay images or chapter images
+  for uncached files. Items are still indexed by file name. Expect timeout
+  messages in the Jellyfin log during scans.
+- Writes to the mount fail (it is read-only). Jellyfin features that write next
+  to the media, such as saving local metadata, cannot do so.
+- A scan can wake an offline master when `on_read_miss` is enabled and the
+  reflection is not playback-gated; see the `on_read_miss` operational warning
+  in [Availability](AVAILABILITY.md#activation-triggers).
+- An item Jellyfin indexed without being able to probe it fails on its first
+  play from an offline master: Jellyfin probes the file before any playback
+  session exists, so the playback gate cannot match one. Enable
+  `refresh.jellyfin_library_scan.media_info_repair` ([refresh configuration](CONFIGURATION.md#jellyfin-library-scan)) so JPC has
+  Jellyfin re-probe such items while the master is online.
+
+### Not yet covered by automated tests
+
+These have no automated coverage today; behavior with them is unverified:
+
+- Jellyfin versions older than 10.7.7 and releases between the tested versions.
+- Transcoding (above).
+- More than one concurrent user or session, and media items that have more
+  than one version.
+- Users that are not administrators or are restricted by parental rating, and
+  a Jellyfin behind a reverse proxy with a base-URL prefix.
+- Very large libraries and library changes made while JPC is paging inventory.
+- File names with unusual Unicode normalization, specials (season 0),
+  multi-episode files, `.strm` items, BDMV folders and symlinks.
