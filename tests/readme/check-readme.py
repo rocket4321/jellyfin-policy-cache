@@ -25,6 +25,16 @@ import sys
 from pathlib import Path
 
 
+DOCUMENTS = [
+    "README.md",
+    "docs/CONFIGURATION.md",
+    "docs/AVAILABILITY.md",
+    "docs/OPERATIONS.md",
+    "docs/STATUS-REFERENCE.md",
+    "docs/JELLYFIN_COMPATIBILITY.md",
+]
+
+
 def github_slug(heading: str) -> str:
     """Approximate GitHub's heading-to-anchor rule."""
     text = heading.replace("`", "").strip().lower()
@@ -82,13 +92,33 @@ def collect_headings_and_links(lines: list[str]) -> tuple[dict[str, int], list[t
     return slugs, links
 
 
-def check_anchors(lines: list[str]) -> list[str]:
-    slugs, links = collect_headings_and_links(lines)
-    return [
-        f"line {number}: link to #{anchor} does not match any heading"
-        for number, anchor in links
-        if anchor not in slugs
-    ]
+def check_links(pages: dict[Path, list[str]]) -> list[str]:
+    """Check relative links, and anchors within and between documents."""
+    headings = {
+        path.resolve(): collect_headings_and_links(lines)[0]
+        for path, lines in pages.items()
+    }
+    errors: list[str] = []
+
+    for path, lines in pages.items():
+        in_fence = False
+        for number, line in enumerate(lines, start=1):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for link in re.findall(r"\]\(([^)\s]+)\)", line):
+                if "://" in link:
+                    continue
+                name, _, anchor = link.partition("#")
+                target = (path.parent / name if name else path).resolve()
+                if not target.exists():
+                    errors.append(f"{path}:{number}: {link} points to a missing file")
+                elif anchor and target in headings and anchor not in headings[target]:
+                    errors.append(f"{path}:{number}: {link} does not match any heading")
+
+    return errors
 
 
 def code_metric_names(metrics_path: Path) -> set[str]:
@@ -133,22 +163,22 @@ def check_metrics(lines: list[str], metrics_path: Path, heading: str) -> list[st
     block = readme_metric_block(lines, heading)
 
     if block is None:
-        return [f"README has no heading {heading!r}"]
+        return [f"documentation has no heading {heading!r}"]
 
     documented = set(re.findall(r"^(jpc_[A-Za-z0-9_]+)", block, re.MULTILINE))
     in_code = code_metric_names(metrics_path)
 
     for name in sorted(in_code - documented):
-        errors.append(f"metric {name} is exported by the code but missing from the README")
+        errors.append(f"metric {name} is exported by the code but missing from the documentation")
     for name in sorted(documented - in_code):
         errors.append(f"metric {name} is documented but not exported by the code")
 
     stated = re.findall(r"following (\d+) series", readme_text)
     if not stated:
-        errors.append("README does not state the metric series count ('following N series')")
+        errors.append("documentation does not state the metric series count ('following N series')")
     elif int(stated[0]) != len(documented):
         errors.append(
-            f"README says {stated[0]} series but lists {len(documented)} metric names"
+            f"documentation says {stated[0]} series but lists {len(documented)} metric names"
         )
 
     return errors
@@ -180,7 +210,7 @@ def check_jellyfin_docs(
             None,
         )
         if start is None:
-            failures.append(f"README is missing heading: {heading}")
+            failures.append(f"documentation is missing heading: {heading}")
             return ""
 
         level = len(heading) - len(heading.lstrip("#"))
@@ -213,7 +243,7 @@ def check_jellyfin_docs(
     for heading, field in config_sections:
         content = section(heading)
         if field not in content:
-            failures.append(f"README section {heading!r} is missing {field}")
+            failures.append(f"documentation section {heading!r} is missing {field}")
 
     status_sections = [
         (
@@ -245,7 +275,7 @@ def check_jellyfin_docs(
         for field in fields:
             if field not in content:
                 failures.append(
-                    f"README section {heading!r} is missing {field}"
+                    f"documentation section {heading!r} is missing {field}"
                 )
 
     try:
@@ -329,7 +359,7 @@ def check_jellyfin_docs(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--readme", default="README.md")
+    parser.add_argument("--readme", nargs="+", default=DOCUMENTS)
     parser.add_argument("--metrics", default="src/metrics.rs")
     parser.add_argument("--metrics-heading", default="### Exposed metric series")
     parser.add_argument("--config-sample", default="config.full.sample.yaml")
@@ -337,28 +367,29 @@ def main() -> int:
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
 
-    readme = Path(args.readme)
+    documents = [Path(item) for item in args.readme]
     metrics = Path(args.metrics)
     config_sample = Path(args.config_sample)
     status_sample = Path(args.status_sample)
 
-    for path in (readme, metrics, config_sample, status_sample):
+    for path in (*documents, metrics, config_sample, status_sample):
         if not path.is_file():
             print(f"error: {path} not found", file=sys.stderr)
             return 2
 
-    lines = split_lines(readme)
+    pages = {path: split_lines(path) for path in documents}
+    lines = [line for page in pages.values() for line in page]
     failures: list[str] = []
 
-    failures += check_fences(lines)
-    failures += check_anchors(lines)
+    for path, page in pages.items():
+        failures += [f"{path}: {error}" for error in check_fences(page)]
+    failures += check_links(pages)
     failures += check_metrics(lines, metrics, args.metrics_heading)
-    failures += check_jellyfin_docs(
-        readme.read_text(), config_sample, status_sample
-    )
+    failures += check_jellyfin_docs("\n".join(lines), config_sample, status_sample)
 
     if args.strict:
-        failures += check_placeholders(lines)
+        for path, page in pages.items():
+            failures += [f"{path}: {error}" for error in check_placeholders(page)]
 
     if failures:
         print(f"README check failed ({len(failures)} problem(s)):")
