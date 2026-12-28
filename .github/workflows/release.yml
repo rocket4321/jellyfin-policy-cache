@@ -95,6 +95,8 @@ jobs:
           mkdir -p "dist/$name"
           cp "$binary" README.md config.basic.sample.yaml config.full.sample.yaml "dist/$name/"
           cp LICENSE CHANGELOG.md THIRD-PARTY-LICENSES.html "dist/$name/"
+          cp SECURITY.md CONTRIBUTING.md jpc-systemd.sample.service "dist/$name/"
+          cp -r docs "dist/$name/"
 
           tar -C dist -czf "$archive" "$name"
           sha256sum "$archive" > "$checksum"
@@ -106,6 +108,15 @@ jobs:
             "$name/CHANGELOG.md" \
             "$name/LICENSE" \
             "$name/README.md" \
+            "$name/CONTRIBUTING.md" \
+            "$name/SECURITY.md" \
+            "$name/jpc-systemd.sample.service" \
+            "$name/docs/" \
+            "$name/docs/AVAILABILITY.md" \
+            "$name/docs/CONFIGURATION.md" \
+            "$name/docs/JELLYFIN_COMPATIBILITY.md" \
+            "$name/docs/OPERATIONS.md" \
+            "$name/docs/STATUS-REFERENCE.md" \
             "$name/THIRD-PARTY-LICENSES.html" \
             "$name/config.basic.sample.yaml" \
             "$name/config.full.sample.yaml" \
@@ -197,6 +208,8 @@ jobs:
           mkdir -p "dist/$name"
           cp "$binary" README.md config.basic.sample.yaml config.full.sample.yaml "dist/$name/"
           cp LICENSE CHANGELOG.md release-assets/THIRD-PARTY-LICENSES.html "dist/$name/"
+          cp SECURITY.md CONTRIBUTING.md jpc-systemd.sample.service "dist/$name/"
+          cp -r docs "dist/$name/"
 
           tar -C dist -czf "$archive" "$name"
           sha256sum "$archive" > "$checksum"
@@ -208,6 +221,15 @@ jobs:
             "$name/CHANGELOG.md" \
             "$name/LICENSE" \
             "$name/README.md" \
+            "$name/CONTRIBUTING.md" \
+            "$name/SECURITY.md" \
+            "$name/jpc-systemd.sample.service" \
+            "$name/docs/" \
+            "$name/docs/AVAILABILITY.md" \
+            "$name/docs/CONFIGURATION.md" \
+            "$name/docs/JELLYFIN_COMPATIBILITY.md" \
+            "$name/docs/OPERATIONS.md" \
+            "$name/docs/STATUS-REFERENCE.md" \
             "$name/THIRD-PARTY-LICENSES.html" \
             "$name/config.basic.sample.yaml" \
             "$name/config.full.sample.yaml" \
